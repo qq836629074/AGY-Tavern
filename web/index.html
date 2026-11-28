@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AGY-Tavern · Antigravity 本机酒馆控制台</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico?v=3" />
+  <link rel="stylesheet" href="/styles.css?v=19" />
+</head>
+<body>
+  <div id="appShell" class="app-shell">
+    <!-- Left Sidebar -->
+    <aside class="sidebar">
+      <div class="brand">
+        <img class="brand-icon-img" src="/app_icon.png?v=3" alt="AGY-Tavern" />
+        <div>
+          <h1>AGY-Tavern</h1>
+          <span>Antigravity 本机酒馆</span>
+        </div>
+        <button id="onboardingReplayBtn" class="brand-help-btn" type="button" title="重看新手上手引导" onclick="if(typeof startOnboardingTour==='function') startOnboardingTour({force:true})">?</button>
+      </div>
+
+      <div class="engine-switch" title="切换驱动引擎：反重力模式保持原样，API 直连模式解锁满血聊天前端">
+        <button id="engBtnAgy" class="engine-btn active" onclick="setEngineMode('antigravity')">🌌 反重力</button>
+        <button id="engBtnApi" class="engine-btn" onclick="setEngineMode('api')">⚡ API 直连</button>
+      </div>
+
+      <div id="modeCard" class="mode-card" title="仅控制当前选中剧场对应的单个对话，绝不影响其他日常或写代码对话">
+        <div>
+          <div class="mode-label">当前剧场跑团开关</div>
+          <div id="modeSub" class="mode-sub">按对话隔离 · 不影响其他聊天</div>
+        </div>
+        <button id="modeSwitch" class="switch" title="仅切换当前剧场对话的酒馆模式（不影响其他日常对话）"></button>
+      </div>
+
+      <nav class="nav-group">
+        <button class="nav-btn active" data-tab="stage">🎭 剧场大厅</button>
+        <button class="nav-btn" data-tab="codex">🧭 角色图鉴</button>
+        <button class="nav-btn" data-tab="scenarios">📜 剧本库</button>
+        <button class="nav-btn" data-tab="novels">📚 小说工坊</button>
+        <button class="nav-btn" data-tab="worldtree">🌳 世界树</button>
+        <button class="nav-btn" data-tab="characters">🪪 角色卡库</button>
+        <button class="nav-btn" data-tab="lorebooks">📖 世界书（Lorebook）</button>
+        <button class="nav-btn" data-tab="directives">📌 规则库</button>
+        <button class="nav-btn" data-tab="api">🔌 API 接入</button>
+        <button class="nav-btn" data-tab="settings">⚙️ 预设与人设</button>
+      </nav>
+
+      <div class="section-title">剧场存档列表</div>
+      <div id="sessionList" class="session-list"></div>
+
+      <div id="dropzone" class="dropzone">
+        <div>📥 拖拽或点击导入</div>
+        <small>支持角色卡(PNG/JSON)、世界书与 <strong>.txt 小说</strong></small>
+        <input id="fileInput" type="file" accept=".png,.json,.txt" style="display:none" />
+      </div>
+    </aside>
+
+    <!-- Center Main Stage -->
+    <main class="main-stage">
+      <header class="topbar" id="topbar"></header>
+      <div id="anBar" class="an-bar" style="display:none">
+        <label>📝 作者注释 (Author's Note)</label>
+        <input id="anInput" type="text" placeholder="输入高优先级剧情引导，如：这一幕节奏放慢，氛围偏悬疑暧昧..." />
+        <button id="anSaveBtn" class="btn sm primary">保存</button>
+      </div>
+      <section id="viewBody" class="view-body"></section>
+      <div id="actionDock" class="action-dock" style="display:none"></div>
+      <footer class="sync-footer">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span class="live-dot"></span>
+          <span id="syncFooterText">与 Antigravity 实时同步中 · 在反重力聊天框回复剧情，这里自动刷新楼层与状态</span>
+        </div>
+        <span id="syncClock">--:--:--</span>
+      </footer>
+    </main>
+
+    <!-- Right Inspector -->
+    <aside id="inspector" class="inspector"></aside>
+  </div>
+
+  <!-- Create Character Modal -->
+  <div id="charModal" class="modal-backdrop">
+    <div class="modal">
+      <h2 style="font-size:16px">✨ 新建角色卡</h2>
+      <div class="form-row"><label>角色名</label><input id="cName" type="text" placeholder="例如：林清晏" /></div>
+      <div class="form-row"><label>性格关键词</label><input id="cPers" type="text" placeholder="清冷、温柔、敏锐" /></div>
+      <div class="form-row"><label>外貌与背景设定</label><textarea id="cDesc" rows="3" placeholder="详细描述外貌、身份与背景..."></textarea></div>
+      <div class="form-row"><label>初始场景</label><input id="cScen" type="text" placeholder="雨夜的钟楼顶层..." /></div>
+      <div class="form-row"><label>开场白（可用 {{user}} / {{char}}）</label><textarea id="cGreet" rows="3" placeholder="角色的第一段剧情开场白..."></textarea></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+        <button class="btn" onclick="closeModal('charModal')">取消</button>
+        <button class="btn primary" onclick="submitNewChar()">创建角色卡</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Add Lore Entry Modal -->
+  <div id="loreModal" class="modal-backdrop">
+    <div class="modal">
+      <h2 style="font-size:16px">📖 新增世界书词条</h2>
+      <div class="form-row"><label>所属世界书</label><select id="lBook"></select></div>
+      <div class="form-row"><label>词条名称</label><input id="lComment" type="text" placeholder="例如：银月教团" /></div>
+      <div class="form-row"><label>主关键词（英文逗号分隔，支持 /正则/i）</label><input id="lKeys" type="text" placeholder="银月, 教团, 圣徽" /></div>
+      <div class="form-row"><label>次级限定词（可选，留空不启用）</label><input id="lSecKeys" type="text" placeholder="夜晚, 祭坛" /></div>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
+        <div class="form-row"><label>Sticky 黏着轮数</label><input id="lSticky" type="text" value="0" /></div>
+        <div class="form-row"><label>Cooldown 冷却轮数</label><input id="lCooldown" type="text" value="0" /></div>
+        <div class="form-row"><label>优先级 Order</label><input id="lOrder" type="text" value="100" /></div>
+      </div>
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
+        <input id="lConst" type="checkbox" /> 设为常驻词条（Constant，每轮必注入）
+      </label>
+      <div class="form-row"><label>词条内容</label><textarea id="lContent" rows="4" placeholder="命中后注入给模型的设定正文..."></textarea></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+        <button class="btn" onclick="closeModal('loreModal')">取消</button>
+        <button class="btn primary" onclick="submitNewLore()">添加词条</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Persona Editor Modal -->
+  <div id="personaModal" class="modal-backdrop">
+    <div class="modal">
+      <h2 id="pmTitle" style="font-size:16px">👤 编辑 / 新建玩家人设卡</h2>
+      <input id="pmId" type="hidden" />
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div class="form-row"><label>人设称呼（{{user}}）</label><input id="pmName" type="text" placeholder="例如：博士 / 企鹅物流新人" /></div>
+        <div class="form-row"><label>所属世界观标签</label><input id="pmWorld" type="text" placeholder="例如：明日方舟 · 泰拉" /></div>
+      </div>
+      <div class="form-row"><label>人设简介与身份背景</label><textarea id="pmDesc" rows="3" placeholder="描述你的身份、外貌、性格、与角色的关系..."></textarea></div>
+      <div class="form-row"><label>绑定默认文风预设</label><select id="pmPreset"></select></div>
+      <div class="form-row">
+        <label>绑定对应世界书（切换此人设或开局时自动挂载！）</label>
+        <div id="pmLoreChecks" style="display:flex;flex-direction:column;gap:4px;padding:6px 8px;border:1px solid var(--border);border-radius:8px;background:var(--bg-card);"></div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+        <button class="btn" onclick="closeModal('personaModal')">取消</button>
+        <button class="btn primary" onclick="submitPersonaModal()">保存人设卡</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Custom Opening Scene Modal -->
+  <div id="customOpenModal" class="modal-backdrop">
+    <div class="modal">
+      <h2 id="coTitle" style="font-size:16px">✨ 自定义开场场景</h2>
+      <input id="coCharId" type="hidden" />
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div class="form-row"><label>初始时间（可选，留空沿用角色卡）</label><input id="coTime" type="text" placeholder="例如：暴雨午夜 01:30" /></div>
+        <div class="form-row"><label>初始地点（可选，留空沿用角色卡）</label><input id="coLoc" type="text" placeholder="例如：龙门天台 / 罗德岛食堂" /></div>
+      </div>
+      <div class="form-row">
+        <label>自定义开场白（第 0 楼，可用 {{char}} / {{user}}）</label>
+        <textarea id="coText" rows="5" placeholder="写下你想要的开场画面或第一句剧情，例如：暴雨敲打着安全屋的落地窗，{{char}}把热可可推到{{user}}手边……"></textarea>
+      </div>
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
+        <input id="coSave" type="checkbox" /> 同时保存为该角色卡的备用开场白（下次可直接选用）
+      </label>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+        <button class="btn" onclick="closeModal('customOpenModal')">取消</button>
+        <button class="btn primary" onclick="submitCustomOpen()">▶ 用此开场开局</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Create Custom Scenario Modal -->
+  <div id="scenarioModal" class="modal-backdrop">
+    <div class="modal">
+      <h2 style="font-size:16px">📜 创建自定义剧本大纲（Omnimundia 模式）</h2>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div class="form-row"><label>剧本名称</label><input id="scName" type="text" placeholder="例如：伦蒂尼姆暗夜七日" /></div>
+        <div class="form-row"><label>世界观标签</label><input id="scWorld" type="text" placeholder="例如：明日方舟 · 泰拉" /></div>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div class="form-row"><label>搭档主角色卡</label><select id="scChar"></select></div>
+        <div class="form-row"><label>世界钟表/倒计时（如 48 小时，留空不启用）</label><input id="scClock" type="text" placeholder="距离危机爆发:48:小时" /></div>
+      </div>
+      <div class="form-row"><label>剧本梗概与核心冲突</label><textarea id="scSummary" rows="2" placeholder="一句话说明核心危机与目标..."></textarea></div>
+      <div class="form-row"><label>分幕大纲（每行一幕，导演会顺着推进但允许你自由破局）</label><textarea id="scActs" rows="4" placeholder="第一幕：潜入伦蒂尼姆外城并联络接头人&#10;第二幕：调查维多利亚贵族密谋&#10;第三幕：铁幕广场突围&#10;终幕：决战与结局揭晓"></textarea></div>
+      <div class="form-row"><label>暗处待登场人物池（每行一人，剧情遇上时自动收录！）</label><textarea id="scPool" rows="2" placeholder="号角（维多利亚军官，刚毅忠诚）&#10;曼弗雷德（萨卡兹将领，冷酷多疑）"></textarea></div>
+      <div class="form-row"><label>第一幕开场白（第 0 楼）</label><textarea id="scOpening" rows="3" placeholder="写下开局第一幕的场景与对话..."></textarea></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+        <button class="btn" onclick="closeModal('scenarioModal')">取消</button>
+        <button class="btn primary" onclick="submitNewScenario()">保存剧本</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit Player Codex Modal -->
+  <div id="playerEditModal" class="modal-backdrop">
+    <div class="modal">
+      <h2 style="font-size:16px">👤 编辑玩家栏档案</h2>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div class="form-row"><label id="peLblName">姓名</label><input id="peName" type="text" /></div>
+        <div class="form-row"><label id="peLblTitle">称号 / 身份</label><input id="peTitle" type="text" /></div>
+        <div class="form-row"><label id="peLblTrait">背景 / 种族</label><input id="peRace" type="text" /></div>
+        <div class="form-row"><label id="peLblFaction">所属阵营 / 单位</label><input id="peFaction" type="text" /></div>
+      </div>
+      <div class="form-row"><label id="peLblStatus">当前状态</label><input id="peStatus" type="text" placeholder="例如：状态正常 / 轻微疲惫" /></div>
+      <div class="form-row"><label id="peLblAppear">外貌与简介</label><textarea id="peAppear" rows="2"></textarea></div>
+      <div class="form-row"><label id="peLblAbil">能力 / 专长信息（每行一条：名称|等级|描述）</label><textarea id="peAbilities" rows="3" placeholder="例如：战术指挥|EX|全局统筹能力"></textarea></div>
+      <div class="form-row"><label id="peLblItems">物品信息（每行一件随身物品）</label><textarea id="peItems" rows="3"></textarea></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+        <button class="btn" onclick="closeModal('playerEditModal')">取消</button>
+        <button class="btn primary" onclick="submitPlayerEdit()">保存玩家档案</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Edit Character / Companion Modal -->
+  <div id="entityEditModal" class="modal-backdrop">
+    <div class="modal">
+      <h2 id="eeTitle" style="font-size:16px">🧭 编辑人物档案</h2>
+      <input id="eeId" type="hidden" />
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div class="form-row"><label>姓名</label><input id="eeName" type="text" /></div>
+        <div class="form-row"><label>所属栏位</label><select id="eeTier"><option value="character">👥 角色栏（初遇/中立/敌方）</option><option value="companion">💞 伙伴栏（亲密/信赖伙伴）</option><option value="offspring">👶 子嗣栏（与伴侣的孩子）</option></select></div>
+        <div class="form-row"><label id="eeLblRole">身份 / 阵营</label><input id="eeRole" type="text" /></div>
+        <div class="form-row"><label id="eeLblTrait">背景 / 种族</label><input id="eeRace" type="text" /></div>
+        <div class="form-row"><label id="eeLblAtt">当前态度</label><input id="eeAttitude" type="text" /></div>
+        <div class="form-row"><label>好感度 (-100~100，负数为反感/敌意)</label><input id="eeAff" type="text" placeholder="-100~100，例如 65 或 -40" /></div>
+        <div class="form-row"><label>别名（逗号分隔）</label><input id="eeAliases" type="text" /></div>
+        <div class="form-row"><label>另一半父母（子嗣栏填写）</label><input id="eeParent" type="text" placeholder="例如：伴侣姓名" /></div>
+        <div class="form-row"><label>成长 / 年龄阶段（子嗣栏填写）</label><input id="eeAgeStage" type="text" placeholder="例如：幼年期 / 少年期 / 成年" /></div>
+      </div>
+      <div class="form-row"><label id="eeLblTalent">继承天赋 / 特长（子嗣栏填写，可选）</label><input id="eeTalent" type="text" /></div>
+      <div class="form-row"><label id="eeLblSum">外貌与性格印象</label><textarea id="eeSummary" rows="2"></textarea></div>
+      <div class="form-row"><label id="eeLblStatus">当前动向</label><input id="eeStatus" type="text" /></div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div class="form-row"><label id="eeLblCClass">职业 / 擅长领域</label><input id="eeCombatClass" type="text" /></div>
+        <div class="form-row"><label id="eeLblCPower">战力 / 影响力评级</label><input id="eeCombatPower" type="text" /></div>
+      </div>
+      <div class="form-row"><label id="eeLblCSkills">核心技能 / 武装 / 专长</label><input id="eeCombatSkills" type="text" /></div>
+      <div class="form-row"><label>经历事件（每行一条）</label><textarea id="eeEvents" rows="3"></textarea></div>
+      <div id="eeCompanionFields" style="display:flex;flex-direction:column;gap:8px;padding-top:6px;border-top:1px dashed var(--border);">
+        <div style="font-size:12px;color:var(--pink);font-weight:600;">💞 伙伴栏专属信息（角色关系 & 物品信息）</div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+          <div class="form-row"><label>羁绊阶段</label><input id="eeBond" type="text" placeholder="例如：信赖搭档 / 生死之交 / 恋人" /></div>
+          <div class="form-row"><label>随身物品（逗号分隔）</label><input id="eeItems" type="text" placeholder="例如：源石抑制环, 热红茶包" /></div>
+        </div>
+        <div class="form-row"><label>对主角的看法与心声</label><input id="eeToPlayer" type="text" /></div>
+        <div class="form-row"><label>与其他角色的关系（每行一条）</label><textarea id="eeOthers" rows="2" placeholder="凯尔希：敬重的前辈&#10;陈：并肩作战的盟友"></textarea></div>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+        <button class="btn" onclick="closeModal('entityEditModal')">取消</button>
+        <button class="btn primary" onclick="submitEntityEdit()">保存档案</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Directive Editor Modal -->
+  <div id="directiveModal" class="modal-backdrop">
+    <div class="modal">
+      <h2 id="dmTitle" style="font-size:16px">📌 新增 / 编辑导演规则</h2>
+      <input id="dmId" type="hidden" />
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div class="form-row"><label>规则标题</label><input id="dmName" type="text" placeholder="例如：禁用龙王打脸浮夸腔" /></div>
+        <div class="form-row"><label>分类标签</label>
+          <select id="dmCategory">
+            <option value="文风">文风</option>
+            <option value="防OOC">防OOC</option>
+            <option value="系统">系统</option>
+            <option value="视角">视角</option>
+            <option value="自定义">自定义</option>
+          </select>
+        </div>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div class="form-row"><label>生效范围</label>
+          <select id="dmScope" onchange="toggleDirectiveScopeUI()">
+            <option value="global">🌐 全局通用（所有世界生效）</option>
+            <option value="world">📖 专属规则（仅指定世界/剧本生效）</option>
+          </select>
+        </div>
+        <div class="form-row" id="dmTargetRow"><label>绑定世界 / 剧本</label><select id="dmTarget"></select></div>
+      </div>
+      <div class="form-row"><label>规则正文（每次 turn-prep 自动注入，释放 Author's Note）</label><textarea id="dmContent" rows="4" placeholder="写明需要长期遵守的文风、系统弹窗或防 OOC 准则..."></textarea></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
+        <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
+          <input id="dmEnabled" type="checkbox" checked /> 立即启用此规则
+        </label>
+        <div style="display:flex;gap:8px;">
+          <button class="btn" onclick="closeModal('directiveModal')">取消</button>
+          <button class="btn primary" onclick="submitDirectiveModal()">保存规则</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- API Profile Editor Modal -->
+  <div id="apiProfileModal" class="modal-backdrop">
+    <div class="modal">
+      <h2 id="apTitle" style="font-size:16px">🔌 配置 API 接入方案</h2>
+      <input id="apId" type="hidden" />
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div class="form-row"><label>方案名称</label><input id="apName" type="text" placeholder="例如：DeepSeek V3 / 中转 Claude" /></div>
+        <div class="form-row"><label>协议类型</label>
+          <select id="apProvider" onchange="onApiProviderChange()">
+            <option value="openai_compat">OpenAI 兼容（通用/DeepSeek/中转/Ollama）</option>
+            <option value="gemini">Google Gemini 原生</option>
+            <option value="anthropic">Claude / Anthropic 原生</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-row"><label>API Base URL</label><input id="apBaseUrl" type="text" placeholder="https://api.openai.com/v1" /></div>
+      <div class="form-row"><label>API Key（仅存本机 data/api_config.json，留空保留已存密钥）</label><input id="apKey" type="password" placeholder="sk-..." /></div>
+      <div class="form-row">
+        <label>模型名称（可直接填写，或点右侧一键拉取）</label>
+        <div style="display:flex;gap:6px;">
+          <input id="apModel" type="text" style="flex:1;" placeholder="例如：deepseek-chat / gpt-4o / gemini-2.5-flash" />
+          <button class="btn sm" type="button" onclick="fetchModelsInModal()">🔍 拉取模型</button>
+        </div>
+        <div id="apModelList" style="margin-top:5px;"></div>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div class="form-row"><label>Temperature</label><input id="apTemp" type="text" value="0.85" /></div>
+        <div class="form-row"><label>最大输出 Tokens</label><input id="apMaxTokens" type="text" value="6144" /></div>
+        <div class="form-row"><label>携带历史轮数</label><input id="apCtxTurns" type="text" value="16" /></div>
+        <div class="form-row"><label>思考强度（推理模型专用）</label>
+          <select id="apEffort">
+            <option value="">默认不传</option>
+            <option value="none">none（关闭思考 · DeepSeek V4.1）</option>
+            <option value="low">low（极速省流）</option>
+            <option value="medium">medium</option>
+            <option value="high">high</option>
+            <option value="max">max</option>
+          </select>
+        </div>
+      </div>
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
+        <input id="apMetaSync" type="checkbox" checked /> 启用后台自动状态/图鉴/选项同步（模型输出末尾隐形附带 &lt;tavern_meta&gt;）
+      </label>
+      <div id="apTestOut" style="font-size:12px;color:var(--accent);min-height:16px;"></div>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
+        <button class="btn" type="button" onclick="testApiInModal()">⚡ 测试连接</button>
+        <div style="display:flex;gap:8px;">
+          <button class="btn" onclick="closeModal('apiProfileModal')">取消</button>
+          <button class="btn primary" onclick="submitApiProfileModal()">保存方案</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Custom Writing Preset Modal -->
+  <div id="presetModal" class="modal-backdrop">
+    <div class="modal">
+      <h2 id="prTitle" style="font-size:16px">✍️ 新建自定义文风预设</h2>
+      <input id="prId" type="hidden" />
+      <div class="form-row"><label>文风名称</label><input id="prName" type="text" placeholder="例如：克苏鲁冷峻纪实 / 日系轻小说吐槽风 / 古风武侠" /></div>
+      <div class="form-row"><label>系统总指令（System Instructions，控制叙事视角、节奏与核心原则）</label><textarea id="prSys" rows="4" placeholder="例如：采用第二人称沉浸叙事，严禁替主角做决定，保持冷峻细腻的心理描写……"></textarea></div>
+      <div class="form-row"><label>文风细则（Style Guidelines，控制遣词造句、对话质感与氛围）</label><textarea id="prStyle" rows="4" placeholder="例如：善用环境光影与感官细节烘托氛围，避免套路化比喻与说教感……"></textarea></div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+        <button class="btn" onclick="closeModal('presetModal')">取消</button>
+        <button class="btn primary" onclick="submitPresetModal()">保存文风预设</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Floating Chibi Gemini-niang AI Copilot Widget (API mode only, dsh-whale-widget style) -->
+  <button id="copilotFab" class="copilot-mascot" style="display:none" onclick="toggleCopilotDrawer()" title="点击呼出酒馆 AI 管家">
+    <span class="copilot-mascot-bubble" id="copilotMascotBubble">✨ AI 管家</span>
+    <img src="/gemini_copilot.png?v=1" alt="酒馆 AI 管家" class="copilot-mascot-img" draggable="false" />
+  </button>
+  <aside id="copilotDrawer" class="copilot-drawer">
+    <div class="copilot-head">
+      <div style="display:flex;align-items:center;gap:8px;min-width:0;">
+        <img src="/gemini_copilot.png?v=1" alt="AI 管家" class="copilot-head-avatar" draggable="false" />
+        <strong>酒馆 AI 管家</strong>
+        <span id="copilotModelBadge" class="tag green" style="font-size:11px;">⚡ API</span>
+      </div>
+      <div style="display:flex;gap:5px;">
+        <button class="btn sm" onclick="clearCopilotChat()" title="清空对话">🗑️</button>
+        <button class="btn sm" onclick="toggleCopilotDrawer(false)" title="收起面板">✕</button>
+      </div>
+    </div>
+    <div id="copilotMsgs" class="copilot-msgs"></div>
+    <div class="copilot-input-bar">
+      <textarea id="copilotInput" rows="2" placeholder="吩咐 AI 操作酒馆（如：写张角色卡、补世界书、加规则、改好感、蒸馏小说… Enter 发送）" onkeydown="onCopilotKeydown(event)"></textarea>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-top:6px;">
+        <span style="font-size:11px;color:var(--text-muted);">支持连续自动调用酒馆工具 · 修改实时生效</span>
+        <div style="display:flex;gap:6px;">
+          <button id="copilotStopBtn" class="btn sm danger" style="display:none" onclick="stopCopilotStream()">⏹ 停止</button>
+          <button id="copilotSendBtn" class="btn sm primary" onclick="sendCopilotMessage()">🚀 执行</button>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <div id="toast" class="toast"></div>
+  <script src="/manage_actions.js?v=1"></script>
+  <script src="/api_chat.js?v=14"></script>
+  <script src="/novel_api.js?v=4"></script>
+  <script src="/copilot_ui.js?v=8"></script>
+  <script src="/onboarding.js?v=2"></script>
+  <script src="/app.js?v=35"></script>
+</body>
+</html>

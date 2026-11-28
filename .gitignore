@@ -1,0 +1,25 @@
+# Personal secrets, live config & local saves (NEVER commit!)
+data/api_config.json
+data/config.json
+data/directives.json
+data/sessions/*
+!data/sessions/.gitkeep
+data/novels/*
+!data/novels/.gitkeep
+data/avatars/*
+!data/avatars/.gitkeep
+
+# Local portable runtime & Windows shortcuts with host paths
+runtime/
+*.lnk
+
+# Python & OS caches
+__pycache__/
+*.py[cod]
+*$py.class
+*.tmp
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,66 @@
+{
+  "id": "mistport_world",
+  "name": "雾港异闻录",
+  "scan_depth": 4,
+  "recursive_scanning": true,
+  "max_recursion_steps": 3,
+  "token_budget": 1800,
+  "entries": [
+    {
+      "uid": "w1",
+      "comment": "雾港雨夜氛围",
+      "content": "雾港是一座临海的古老小城，入秋后常年飘着带着海盐气息的细雨与淡蓝海雾。煤气灯与旧有轨电车的铃声总在夜色里显得遥远而温柔。",
+      "keys": [
+        "雾港",
+        "老街",
+        "夜雨",
+        "雨巷",
+        "海雾"
+      ],
+      "secondary_keys": [],
+      "selective": false,
+      "selective_logic": "AND_ANY",
+      "constant": false,
+      "enabled": true,
+      "order": 90,
+      "position": "before_char",
+      "depth": 4,
+      "sticky": 1,
+      "cooldown": 2,
+      "delay": 0,
+      "probability": 100,
+      "case_sensitive": false,
+      "exclude_recursion": false,
+      "prevent_recursion": true
+    },
+    {
+      "uid": "w2",
+      "comment": "午夜电车（限定次级关键词）",
+      "content": "传说雾港在午夜十二点整会驶过一班无号电车，车厢里坐着的都是想要重返过去一小时的旅人。只有持有旧书馆印章的乘客才能在下一站安全下车。",
+      "keys": [
+        "电车",
+        "列车"
+      ],
+      "secondary_keys": [
+        "午夜",
+        "十二点",
+        "子夜",
+        "夜"
+      ],
+      "selective": true,
+      "selective_logic": "AND_ANY",
+      "constant": false,
+      "enabled": true,
+      "order": 110,
+      "position": "before_char",
+      "depth": 4,
+      "sticky": 2,
+      "cooldown": 0,
+      "delay": 0,
+      "probability": 100,
+      "case_sensitive": false,
+      "exclude_recursion": false,
+      "prevent_recursion": false
+    }
+  ]
+}

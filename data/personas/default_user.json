@@ -1,0 +1,9 @@
+{
+  "id": "default_user",
+  "name": "旅人",
+  "world": "雾港旧书馆",
+  "description": "随性敏锐的来访者，擅长观察细节，喜欢在雨夜探访不寻常的地方。",
+  "default_lorebooks": ["mistport_world"],
+  "default_preset": "galgame_sweet",
+  "tags": ["雾港", "都市奇幻"]
+}

@@ -1,0 +1,2429 @@
+"""Tree-based RP session manager with branches, swipes, SL save slots, state, and author's notes."""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import json
+import os
+import re
+import threading
+import time
+import uuid
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from .chapter_grounding import (
+    get_chapter_grounding_for_turn,
+    normalize_grounding_level,
+    resolve_source_novel_id,
+)
+from .codex_parser import (
+    clean_str,
+    find_existing_entity_key,
+    infer_initial_affection,
+    merge_entity_record,
+    merge_player_updates,
+    parse_entity_spec,
+)
+from .codex_schema import detect_genre_id, resolve_codex_schema
+from .dice import DEFAULT_DC, extract_stat_bonus, roll_check, roll_raw_d100
+from .lorebook import evaluate_lorebooks
+from .memory import (
+    match_entities,
+    normalize_fact,
+    recall_older_floors,
+    split_facts_by_tier,
+)
+from .models import (
+    expand_macros,
+    normalize_character_card,
+    normalize_lorebook,
+    safe_id_path,
+    slugify,
+)
+
+_STORE_RLOCK = threading.RLock()
+_LOCK_TLS = threading.local()
+_LOCK_STALE_SECONDS = 12.0
+_LOCK_WAIT_SECONDS = 5.0
+COMPACT_HINT_TURNS = 16
+COMPACT_HINT_REPEAT = 5
+_MAX_REGEX_PATTERN_LEN = 300
+_MAX_REGEX_TEXT_LEN = 50000
+
+
+def now_iso() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+class TavernStore:
+    def __init__(self, root: Path):
+        self.root = root
+        self.data_dir = root / "data"
+        self.chars_dir = self.data_dir / "characters"
+        self.lore_dir = self.data_dir / "lorebooks"
+        self.personas_dir = self.data_dir / "personas"
+        self.presets_dir = self.data_dir / "presets"
+        self.scenarios_dir = self.data_dir / "scenarios"
+        self.sessions_dir = self.data_dir / "sessions"
+        self.avatars_dir = self.data_dir / "avatars"
+        self.config_path = self.data_dir / "config.json"
+        self.directives_path = self.data_dir / "directives.json"
+
+        for d in (
+            self.chars_dir,
+            self.lore_dir,
+            self.personas_dir,
+            self.presets_dir,
+            self.scenarios_dir,
+            self.sessions_dir,
+            self.avatars_dir,
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+
+        if not self.directives_path.exists():
+            default_dirs = self.data_dir / "directives.default.json"
+            init_dirs: list[Any] = []
+            if default_dirs.exists():
+                try:
+                    raw_d = self._read_json(default_dirs)
+                    if isinstance(raw_d, list):
+                        init_dirs = raw_d
+                except Exception:
+                    init_dirs = []
+            self._write_json(self.directives_path, init_dirs)
+
+        if not self.config_path.exists():
+            default_cfg = self.data_dir / "config.default.json"
+            init_cfg: dict[str, Any] = {
+                "tavern_mode": False,
+                "active_session": None,
+                "active_persona": "default_user",
+                "default_preset": "galgame_sweet",
+                "bindings": {},
+            }
+            if default_cfg.exists():
+                try:
+                    raw_c = self._read_json(default_cfg)
+                    if isinstance(raw_c, dict):
+                        init_cfg.update(raw_c)
+                except Exception:
+                    pass
+            self._write_json(self.config_path, init_cfg)
+
+    @contextlib.contextmanager
+    def _store_lock(self):
+        """Reentrant in-process RLock + lightweight cross-process lockfile for safe concurrent writes."""
+        lock_key = str(self.data_dir.resolve())
+        depths: dict[str, int] = getattr(_LOCK_TLS, "depths", None)
+        if depths is None:
+            depths = {}
+            _LOCK_TLS.depths = depths
+
+        with _STORE_RLOCK:
+            cur_depth = depths.get(lock_key, 0)
+            if cur_depth > 0:
+                depths[lock_key] = cur_depth + 1
+                try:
+                    yield
+                finally:
+                    depths[lock_key] = cur_depth
+                return
+
+            self.data_dir.mkdir(parents=True, exist_ok=True)
+            lock_path = self.data_dir / ".tavern.lock"
+            acquired_file = False
+            deadline = time.monotonic() + _LOCK_WAIT_SECONDS
+            while True:
+                try:
+                    fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    try:
+                        os.write(fd, f"{os.getpid()}:{time.time():.3f}".encode("ascii"))
+                    finally:
+                        os.close(fd)
+                    acquired_file = True
+                    break
+                except FileExistsError:
+                    try:
+                        age = time.time() - lock_path.stat().st_mtime
+                        if age > _LOCK_STALE_SECONDS:
+                            lock_path.unlink(missing_ok=True)
+                            continue
+                    except OSError:
+                        continue
+                    if time.monotonic() >= deadline:
+                        # Last-resort stale override to prevent permanent deadlock
+                        try:
+                            lock_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        break
+                    time.sleep(0.015)
+
+            depths[lock_key] = 1
+            try:
+                yield
+            finally:
+                depths[lock_key] = 0
+                if acquired_file:
+                    try:
+                        lock_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+    @staticmethod
+    def _read_json(path: Path) -> dict[str, Any]:
+        return json.loads(path.read_text(encoding="utf-8"))
+
+    @staticmethod
+    def _write_json(path: Path, data: Any) -> None:
+        """Crash-safe atomic JSON write (same-dir temp file + fsync + os.replace)."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(data, ensure_ascii=False, indent=2)
+        tmp_path = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            for attempt in range(4):
+                try:
+                    os.replace(tmp_path, path)
+                    break
+                except PermissionError:
+                    if attempt == 3:
+                        raise
+                    time.sleep(0.02 * (attempt + 1))
+        except Exception:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
+            raise
+
+    def get_config(self) -> dict[str, Any]:
+        cfg = self._read_json(self.config_path)
+        if "bindings" not in cfg or not isinstance(cfg["bindings"], dict):
+            cfg["bindings"] = {}
+        return cfg
+
+    def save_config(self, cfg: dict[str, Any]) -> None:
+        with self._store_lock():
+            self._write_json(self.config_path, cfg)
+
+    # ---------- Global & World Directives (规则库 / 导演准则) ----------
+
+    def list_directives(self) -> list[dict[str, Any]]:
+        if not self.directives_path.exists():
+            return []
+        try:
+            raw = json.loads(self.directives_path.read_text(encoding="utf-8"))
+            items = raw if isinstance(raw, list) else []
+        except Exception:
+            items = []
+        items.sort(key=lambda x: (0 if x.get("scope") == "global" else 1, int(x.get("order", 100)), x.get("id", "")))
+        return items
+
+    def _save_directives(self, items: list[dict[str, Any]]) -> None:
+        self._write_json(self.directives_path, items)
+
+    def upsert_directive(
+        self,
+        title: str,
+        content: str,
+        scope: str = "global",
+        target: str = "",
+        category: str = "文风",
+        enabled: bool = True,
+        order: int = 100,
+        dir_id: str | None = None,
+    ) -> dict[str, Any]:
+        title = title.strip()
+        content = content.strip()
+        if not title or not content:
+            raise ValueError("规则标题与正文不能为空")
+        scope = "world" if str(scope).strip().lower() == "world" else "global"
+        target = str(target or "").strip() if scope == "world" else ""
+        category = str(category or "通用").strip() or "通用"
+
+        with self._store_lock():
+            items = self.list_directives()
+            existing = next((x for x in items if dir_id and x.get("id") == dir_id), None)
+            if existing:
+                existing.update(
+                    {
+                        "title": title,
+                        "content": content,
+                        "scope": scope,
+                        "target": target,
+                        "category": category,
+                        "enabled": bool(enabled),
+                        "order": int(order),
+                        "updated_at": now_iso(),
+                    }
+                )
+                rec = existing
+            else:
+                rec = {
+                    "id": dir_id or f"dir_{uuid.uuid4().hex[:8]}",
+                    "title": title,
+                    "content": content,
+                    "scope": scope,
+                    "target": target,
+                    "category": category,
+                    "enabled": bool(enabled),
+                    "order": int(order),
+                    "updated_at": now_iso(),
+                }
+                items.append(rec)
+            self._save_directives(items)
+            return rec
+
+    def toggle_directive(self, dir_id: str, enabled: bool | None = None) -> dict[str, Any]:
+        with self._store_lock():
+            items = self.list_directives()
+            for item in items:
+                if item.get("id") == dir_id:
+                    item["enabled"] = (not bool(item.get("enabled", True))) if enabled is None else bool(enabled)
+                    item["updated_at"] = now_iso()
+                    self._save_directives(items)
+                    return item
+            raise KeyError(f"Directive not found: {dir_id}")
+
+    def delete_directive(self, dir_id: str) -> bool:
+        with self._store_lock():
+            items = self.list_directives()
+            new_items = [x for x in items if x.get("id") != dir_id]
+            if len(new_items) == len(items):
+                return False
+            self._save_directives(new_items)
+            return True
+
+    def get_active_directives(self, session: dict[str, Any]) -> list[dict[str, Any]]:
+        """Return enabled global directives + world directives matching current session."""
+        char_id = str(session.get("character_id") or "")
+        scen_id = str(session.get("scenario_id") or "")
+        targets = {t for t in (char_id, scen_id) if t}
+        active: list[dict[str, Any]] = []
+        for d in self.list_directives():
+            if not d.get("enabled", True):
+                continue
+            scope = d.get("scope", "global")
+            if scope == "global":
+                active.append(d)
+            elif scope == "world":
+                t = str(d.get("target") or "").strip()
+                if not t or t in targets:
+                    active.append(d)
+        return active
+
+    def get_binding(self, conv_id: str | None) -> dict[str, Any]:
+        cfg = self.get_config()
+        if conv_id and conv_id in cfg["bindings"]:
+            return cfg["bindings"][conv_id]
+        return {"tavern_mode": False, "session_id": None}
+
+    def set_binding(
+        self,
+        conv_id: str | None,
+        session_id: str | None,
+        tavern_mode: bool,
+        reset_turns: bool = False,
+    ) -> dict[str, Any]:
+        with self._store_lock():
+            cfg = self.get_config()
+            if conv_id:
+                prev = cfg["bindings"].get(conv_id, {})
+                same_sess = prev.get("session_id") == session_id
+                prev_turns = 0 if (reset_turns or not same_sess) else int(prev.get("turns_in_conv", 0))
+                prev_lore_map = {} if (reset_turns or not same_sess) else dict(prev.get("recent_lore_injected") or {})
+                prev_dir_map = {} if (reset_turns or not same_sess) else dict(prev.get("seen_directives") or {})
+                cfg["bindings"][conv_id] = {
+                    "tavern_mode": bool(tavern_mode),
+                    "session_id": session_id,
+                    "turns_in_conv": prev_turns,
+                    "recent_lore_injected": prev_lore_map,
+                    "seen_directives": prev_dir_map,
+                }
+                if session_id:
+                    cfg["active_session"] = session_id
+            else:
+                cfg["tavern_mode"] = bool(tavern_mode)
+                if session_id is not None:
+                    cfg["active_session"] = session_id
+            self.save_config(cfg)
+            return cfg
+
+    def bump_conv_turns(
+        self,
+        conv_id: str | None,
+        injected_lore_keys: list[str] | None = None,
+        seen_directives: dict[str, str] | None = None,
+    ) -> int:
+        if not conv_id:
+            return 0
+        with self._store_lock():
+            cfg = self.get_config()
+            b = cfg["bindings"].get(conv_id)
+            if not b:
+                return 0
+            new_turn = int(b.get("turns_in_conv", 0)) + 1
+            b["turns_in_conv"] = new_turn
+            lore_map = dict(b.get("recent_lore_injected") or {})
+            for k in injected_lore_keys or []:
+                lore_map[k] = new_turn
+            # Prune stale lore dedup records older than 6 turns
+            b["recent_lore_injected"] = {
+                k: t for k, t in lore_map.items() if new_turn - int(t) <= 6
+            }
+            if seen_directives:
+                d_map = dict(b.get("seen_directives") or {})
+                d_map.update(seen_directives)
+                b["seen_directives"] = d_map
+            self.save_config(cfg)
+            return new_turn
+
+    def reset_conv_turns(self, conv_id: str | None) -> None:
+        """Reset per-conversation turn counter after a full turn-prep (e.g. post-/compact)."""
+        if not conv_id:
+            return
+        with self._store_lock():
+            cfg = self.get_config()
+            b = cfg["bindings"].get(conv_id)
+            if not b:
+                return
+            b["turns_in_conv"] = 0
+            b["recent_lore_injected"] = {}
+            self.save_config(cfg)
+
+    @staticmethod
+    def _should_hint_compact(turns_in_conv: int, floor: int) -> bool:
+        """Suggest /compact at 16 turns since last full turn-prep (then every 5 turns), or every 30 floors if unbound."""
+        if turns_in_conv > 0:
+            return turns_in_conv >= COMPACT_HINT_TURNS and (turns_in_conv - COMPACT_HINT_TURNS) % COMPACT_HINT_REPEAT == 0
+        return floor >= 30 and floor % 30 == 0
+
+    def resolve_session_id(self, session_id: str | None = None, conv_id: str | None = None) -> str | None:
+        if session_id:
+            return session_id
+        cfg = self.get_config()
+        if conv_id:
+            b = cfg["bindings"].get(conv_id)
+            if b and b.get("session_id"):
+                return b["session_id"]
+            return None
+        return cfg.get("active_session")
+
+    # ---- Characters, Lorebooks, Personas, Presets ----
+
+    def list_items(self, folder: Path) -> list[dict[str, Any]]:
+        items = []
+        for p in sorted(folder.glob("*.json")):
+            try:
+                obj = self._read_json(p)
+                items.append(
+                    {
+                        "id": p.stem,
+                        "name": obj.get("name", p.stem),
+                        "path": str(p),
+                        "tags": obj.get("tags", []),
+                    }
+                )
+            except Exception:
+                continue
+        return items
+
+    def get_character(self, char_id: str) -> dict[str, Any]:
+        path = safe_id_path(self.chars_dir, char_id, ".json")
+        if not path.exists():
+            raise FileNotFoundError(f"Character not found: {char_id}")
+        return self._read_json(path)
+
+    def get_lorebook(self, book_id: str) -> dict[str, Any]:
+        path = safe_id_path(self.lore_dir, book_id, ".json")
+        if not path.exists():
+            raise FileNotFoundError(f"Lorebook not found: {book_id}")
+        return self._read_json(path)
+
+    def get_persona(self, persona_id: str) -> dict[str, Any]:
+        path = safe_id_path(self.personas_dir, persona_id, ".json")
+        if not path.exists():
+            return {"id": persona_id, "name": "旅人", "description": ""}
+        return self._read_json(path)
+
+    def get_preset(self, preset_id: str) -> dict[str, Any]:
+        path = safe_id_path(self.presets_dir, preset_id, ".json")
+        if not path.exists():
+            return {
+                "id": preset_id,
+                "name": "Default",
+                "system_instructions": "",
+                "style_guidelines": "",
+            }
+        return self._read_json(path)
+
+    def get_scenario(self, scenario_id: str) -> dict[str, Any]:
+        path = safe_id_path(self.scenarios_dir, scenario_id, ".json")
+        if not path.exists():
+            raise FileNotFoundError(f"Scenario not found: {scenario_id}")
+        return self._read_json(path)
+
+    def save_scenario(self, data: dict[str, Any]) -> dict[str, Any]:
+        sc = copy.deepcopy(data)
+        sc_id = slugify(str(sc.get("id") or sc.get("name") or "scenario"))
+        sc["id"] = sc_id
+        sc["name"] = str(sc.get("name") or sc_id).strip()
+        sc["world"] = str(sc.get("world") or "通用世界观").strip()
+        sc["summary"] = str(sc.get("summary") or "").strip()
+        acts = []
+        for idx, raw_act in enumerate(sc.get("acts") or []):
+            if isinstance(raw_act, str):
+                raw_act = {"title": raw_act, "goal": raw_act}
+            aid = str(raw_act.get("id") or f"act{idx + 1}")
+            acts.append(
+                {
+                    "id": aid,
+                    "title": str(raw_act.get("title") or f"第{idx + 1}幕").strip(),
+                    "goal": str(raw_act.get("goal") or "").strip(),
+                    "hints": str(raw_act.get("hints") or "").strip(),
+                    "status": "active" if idx == 0 else "pending",
+                }
+            )
+        sc["acts"] = acts
+        sc["director_rules"] = [str(r).strip() for r in (sc.get("director_rules") or []) if str(r).strip()]
+        sc["cast_pool"] = [str(c).strip() for c in (sc.get("cast_pool") or []) if str(c).strip()]
+        with self._store_lock():
+            self._write_json(safe_id_path(self.scenarios_dir, sc_id, ".json"), sc)
+        return sc
+
+    def delete_character(self, char_id: str) -> bool:
+        with self._store_lock():
+            path = safe_id_path(self.chars_dir, char_id, ".json")
+            existed = path.exists()
+            if existed:
+                path.unlink()
+            try:
+                av = safe_id_path(self.avatars_dir, char_id, ".png")
+                av.unlink(missing_ok=True)
+            except ValueError:
+                pass
+            return existed
+
+    def delete_scenario(self, scenario_id: str) -> bool:
+        with self._store_lock():
+            path = safe_id_path(self.scenarios_dir, scenario_id, ".json")
+            existed = path.exists()
+            if existed:
+                path.unlink()
+            return existed
+
+    def delete_lorebook(self, book_id: str) -> bool:
+        with self._store_lock():
+            path = safe_id_path(self.lore_dir, book_id, ".json")
+            existed = path.exists()
+            if existed:
+                path.unlink()
+            return existed
+
+    def delete_lore_entry(self, book_id: str, uid: str) -> bool:
+        with self._store_lock():
+            book = self.get_lorebook(book_id)
+            entries = list(book.get("entries") or [])
+            new_entries = [e for e in entries if str(e.get("uid")) != str(uid)]
+            if len(new_entries) == len(entries):
+                return False
+            book["entries"] = new_entries
+            self._write_json(safe_id_path(self.lore_dir, book_id, ".json"), book)
+            return True
+
+    def save_preset(self, data: dict[str, Any]) -> dict[str, Any]:
+        name = str(data.get("name") or "").strip()
+        if not name:
+            raise ValueError("文风预设名称不能为空")
+        pid = slugify(str(data.get("id") or name))
+        preset = {
+            "id": pid,
+            "name": name,
+            "system_instructions": str(data.get("system_instructions") or "").strip(),
+            "style_guidelines": str(data.get("style_guidelines") or "").strip(),
+            "custom": True,
+        }
+        with self._store_lock():
+            self._write_json(safe_id_path(self.presets_dir, pid, ".json"), preset)
+        return preset
+
+    def delete_preset(self, preset_id: str) -> bool:
+        with self._store_lock():
+            all_presets = list(self.presets_dir.glob("*.json"))
+            if len(all_presets) <= 1:
+                raise ValueError("至少需要保留一套文风预设")
+            path = safe_id_path(self.presets_dir, preset_id, ".json")
+            existed = path.exists()
+            if existed:
+                path.unlink()
+            cfg = self.get_config()
+            if cfg.get("default_preset") == preset_id:
+                rem = sorted(self.presets_dir.glob("*.json"))
+                cfg["default_preset"] = rem[0].stem if rem else "galgame_sweet"
+                self.save_config(cfg)
+            return existed
+
+    @staticmethod
+    def default_player_profile(persona: dict[str, Any], genre_id: str = "urban") -> dict[str, Any]:
+        pid = persona.get("id", "")
+        is_doc = pid == "doctor" or "博士" in str(persona.get("name", ""))
+        if genre_id == "arknights" or is_doc:
+            return {
+                "basic": {
+                    "name": str(persona.get("name") or "博士"),
+                    "title": str(persona.get("world") or "罗德岛战术指挥官"),
+                    "race": "未知（失忆）",
+                    "faction": "罗德岛制药",
+                    "appearance": str(persona.get("description") or "").strip(),
+                    "status": "状态正常",
+                },
+                "abilities": [
+                    {"name": "战术指挥", "level": "EX", "desc": "极高的战场全局统筹与临机应变能力"},
+                    {"name": "战场洞察", "level": "A", "desc": "快速识破敌阵弱点与局势异动"},
+                ],
+                "item_notes": {},
+            }
+        default_trait = {"urban": "普通都市人", "xianxia": "待测灵根", "fantasy": "人类", "scifi": "未改造"}.get(genre_id, "普通人")
+        default_faction = {"urban": "自由职业 / 平民", "xianxia": "散修", "fantasy": "自由冒险者", "scifi": "独立佣兵"}.get(genre_id, "自由身")
+        return {
+            "basic": {
+                "name": str(persona.get("name") or "旅人"),
+                "title": str(persona.get("world") or "主角"),
+                "race": default_trait,
+                "faction": default_faction,
+                "appearance": str(persona.get("description") or "").strip(),
+                "status": "状态良好",
+            },
+            "abilities": [],
+            "item_notes": {},
+        }
+
+    def get_session_codex_schema(self, session: dict[str, Any]) -> dict[str, Any]:
+        char = None
+        try:
+            char = self.get_character(session["character_id"])
+        except Exception:
+            pass
+        persona = self.get_persona(session.get("persona_id", "default_user"))
+        preset = self.get_preset(session.get("preset_id", "galgame_sweet"))
+        books = []
+        for bid in session.get("lorebook_ids") or []:
+            try:
+                books.append(self.get_lorebook(bid))
+            except Exception:
+                pass
+        return resolve_codex_schema(
+            session=session,
+            character=char,
+            scenario=session.get("scenario"),
+            persona=persona,
+            preset=preset,
+            lorebooks=books,
+        )
+
+    def set_codex_genre(self, genre_id: str, session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            if genre_id == "auto":
+                session.pop("codex_genre", None)
+            else:
+                session["codex_genre"] = genre_id
+            self.save_session(session)
+            return self.get_session_codex_schema(session)
+
+    def set_dice_enabled(self, enabled: bool, session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
+        """Toggle d100 dice check mode for a session (default is OFF)."""
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            session["dice_enabled"] = bool(enabled)
+            if session["dice_enabled"]:
+                if not isinstance(session.get("next_raw_d100"), int):
+                    session["next_raw_d100"] = roll_raw_d100()
+            else:
+                session.pop("pending_check", None)
+                session.pop("next_raw_d100", None)
+            self.save_session(session)
+            out: dict[str, Any] = {"session_id": session["id"], "dice_enabled": session["dice_enabled"]}
+            if session["dice_enabled"]:
+                out["next_raw_d100"] = session["next_raw_d100"]
+            return out
+
+    def ensure_player_profile(self, session: dict[str, Any]) -> dict[str, Any]:
+        persona = self.get_persona(session.get("persona_id", "default_user"))
+        prof = session.get("player_profile")
+        if not isinstance(prof, dict):
+            schema = self.get_session_codex_schema(session)
+            prof = self.default_player_profile(persona, genre_id=schema.get("id", "urban"))
+            session["player_profile"] = prof
+        prof.setdefault("basic", {})
+        prof["basic"].setdefault("name", persona.get("name", "旅人"))
+        prof["basic"].setdefault("title", persona.get("world", "通用世界观"))
+        prof["basic"].setdefault("race", "未知")
+        prof["basic"].setdefault("faction", "未知")
+        prof["basic"].setdefault("appearance", persona.get("description", ""))
+        prof["basic"].setdefault("status", "状态正常")
+        prof.setdefault("abilities", [])
+        prof.setdefault("item_notes", {})
+        return prof
+
+    @staticmethod
+    def parse_npc_spec(spec: str) -> dict[str, Any]:
+        return parse_entity_spec(spec, default_tier="character")
+
+    @staticmethod
+    def parse_companion_spec(spec: str) -> dict[str, Any]:
+        return parse_entity_spec(spec, default_tier="companion")
+
+    @staticmethod
+    def parse_child_spec(spec: str) -> dict[str, Any]:
+        return parse_entity_spec(spec, default_tier="offspring")
+
+    def import_character(self, src_path: Path, card_id: str | None = None) -> dict[str, Any]:
+        import shutil
+        from .models import extract_png_character_json
+
+        is_png = src_path.suffix.lower() == ".png"
+        if is_png:
+            raw = extract_png_character_json(src_path)
+        else:
+            raw = self._read_json(src_path)
+        card = normalize_character_card(raw, card_id=card_id)
+        with self._store_lock():
+            if is_png:
+                avatar_dest = safe_id_path(self.avatars_dir, card["id"], ".png")
+                shutil.copy2(src_path, avatar_dest)
+                card["avatar"] = f"/api/avatars/{card['id']}.png"
+            out_path = safe_id_path(self.chars_dir, card["id"], ".json")
+            self._write_json(out_path, card)
+        return card
+
+    def import_lorebook(self, src_path: Path, book_id: str | None = None) -> dict[str, Any]:
+        raw = self._read_json(src_path)
+        book = normalize_lorebook(raw, default_name=book_id or src_path.stem)
+        if book_id:
+            book["id"] = slugify(book_id)
+        with self._store_lock():
+            out_path = safe_id_path(self.lore_dir, book["id"], ".json")
+            self._write_json(out_path, book)
+        return book
+
+    # ---- Session Tree Operations ----
+
+    def session_path(self, session_id: str) -> Path:
+        return safe_id_path(self.sessions_dir, session_id, ".json")
+
+    def get_session(self, session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
+        sid = self.resolve_session_id(session_id=session_id, conv_id=conv_id)
+        if not sid:
+            raise RuntimeError("No active tavern session for this conversation. Start one with `start`.")
+        path = self.session_path(sid)
+        if not path.exists():
+            raise FileNotFoundError(f"Session not found: {sid}")
+        return self._read_json(path)
+
+    def save_session(self, session: dict[str, Any]) -> None:
+        with self._store_lock():
+            session["updated_at"] = now_iso()
+            self._write_json(self.session_path(session["id"]), session)
+
+    def delete_session(self, session_id: str) -> bool:
+        """Safely delete a session file and cascade-clean active_session & orphan bindings."""
+        with self._store_lock():
+            path = self.session_path(session_id)
+            existed = path.exists()
+            if existed:
+                path.unlink()
+            cfg = self.get_config()
+            changed = False
+            if cfg.get("active_session") == session_id:
+                cfg["active_session"] = None
+                changed = True
+            bindings = cfg.get("bindings") or {}
+            orphan_keys = [
+                k for k, v in bindings.items()
+                if isinstance(v, dict) and v.get("session_id") == session_id
+            ]
+            for k in orphan_keys:
+                bindings.pop(k, None)
+                changed = True
+            if changed:
+                cfg["bindings"] = bindings
+                self.save_config(cfg)
+            return existed
+
+    def start_session(
+        self,
+        char_id: str | None = None,
+        greeting_index: int = 0,
+        custom_opening: str | None = None,
+        custom_time: str | None = None,
+        custom_location: str | None = None,
+        save_as_greeting: bool = False,
+        lorebook_ids: list[str] | None = None,
+        cast_ids: list[str] | None = None,
+        persona_id: str | None = None,
+        preset_id: str | None = None,
+        scenario_id: str | None = None,
+        start_act: str | None = None,
+        session_id: str | None = None,
+        conv_id: str | None = None,
+    ) -> dict[str, Any]:
+        cfg = self.get_config()
+        live_scenario = copy.deepcopy(self.get_scenario(scenario_id)) if scenario_id else None
+        selected_act_obj = None
+        if live_scenario:
+            acts = live_scenario.get("acts") or []
+            if start_act and acts:
+                found_idx = next((i for i, a in enumerate(acts) if a.get("id") == start_act), None)
+                if found_idx is not None:
+                    for i, a in enumerate(acts):
+                        a["status"] = "done" if i < found_idx else ("active" if i == found_idx else "pending")
+                    selected_act_obj = acts[found_idx]
+            if selected_act_obj is None and acts:
+                selected_act_obj = next((a for a in acts if a.get("status") == "active"), acts[0])
+
+            char_id = char_id or live_scenario.get("recommended_char") or "ak_amiya"
+            if not cast_ids and live_scenario.get("recommended_cast"):
+                cast_ids = list(live_scenario["recommended_cast"])
+            if not persona_id and live_scenario.get("recommended_persona"):
+                persona_id = live_scenario["recommended_persona"]
+            if not preset_id and live_scenario.get("recommended_preset"):
+                preset_id = live_scenario["recommended_preset"]
+            if not lorebook_ids and live_scenario.get("recommended_lorebooks"):
+                lorebook_ids = list(live_scenario["recommended_lorebooks"])
+            if not custom_opening:
+                if selected_act_obj and selected_act_obj.get("opening"):
+                    custom_opening = selected_act_obj["opening"]
+                elif live_scenario.get("opening"):
+                    custom_opening = live_scenario["opening"]
+
+        if not char_id:
+            raise ValueError("char_id or scenario_id with recommended_char is required.")
+        char = self.get_character(char_id)
+        full_cast = [char["id"]]
+        for extra in cast_ids or []:
+            if extra and extra not in full_cast:
+                self.get_character(extra)
+                full_cast.append(extra)
+        pid = persona_id or cfg.get("active_persona", "default_user")
+        prid = preset_id or cfg.get("default_preset", "galgame_sweet")
+        persona = self.get_persona(pid)
+
+        init_state = copy.deepcopy(char.get("initial_state") or {})
+        if live_scenario and isinstance(live_scenario.get("initial_state"), dict):
+            sc_init = copy.deepcopy(live_scenario["initial_state"])
+            sc_custom = sc_init.pop("custom", None)
+            init_state.update(sc_init)
+            if isinstance(sc_custom, dict):
+                merged_custom = dict(init_state.get("custom") or {})
+                merged_custom.update(sc_custom)
+                init_state["custom"] = merged_custom
+        if selected_act_obj:
+            if selected_act_obj.get("time"):
+                init_state["time"] = selected_act_obj["time"]
+            if selected_act_obj.get("location"):
+                init_state["location"] = selected_act_obj["location"]
+            merged_custom = dict(init_state.get("custom") or {})
+            merged_custom["当前章节"] = selected_act_obj.get("title", "")
+            init_state["custom"] = merged_custom
+        if live_scenario and isinstance(live_scenario.get("clock"), dict):
+            clk = live_scenario["clock"]
+            if clk.get("label"):
+                merged_custom = dict(init_state.get("custom") or {})
+                merged_custom[clk["label"]] = f"{clk.get('current', 0)}{clk.get('unit', '')}"
+                init_state["custom"] = merged_custom
+        if custom_time and custom_time.strip():
+            init_state["time"] = custom_time.strip()
+        if custom_location and custom_location.strip():
+            init_state["location"] = custom_location.strip()
+
+        if custom_opening and custom_opening.strip():
+            opening_raw = custom_opening.strip()
+            if save_as_greeting:
+                alts = list(char.get("alternate_greetings") or [])
+                if opening_raw not in alts and opening_raw != char.get("first_mes"):
+                    alts.append(opening_raw)
+                    char["alternate_greetings"] = alts
+                    with self._store_lock():
+                        self._write_json(safe_id_path(self.chars_dir, char["id"], ".json"), char)
+        else:
+            greetings = [char["first_mes"]] + list(char.get("alternate_greetings", []))
+            if greeting_index < 0 or greeting_index >= len(greetings):
+                greeting_index = 0
+            opening_raw = greetings[greeting_index] or f"*{char['name']}微微抬眼望向你。*"
+        opening = expand_macros(opening_raw, char["name"], persona["name"], init_state)
+
+        sid_prefix = live_scenario["id"] if live_scenario else char["id"]
+        sid = session_id or f"{sid_prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
+        self.session_path(sid)  # Validate ID before creating session
+        root_node_id = "n0"
+        root_node = {
+            "id": root_node_id,
+            "parent": None,
+            "floor": 0,
+            "role": "assistant",
+            "speaker_id": char["id"],
+            "title": (live_scenario["name"][:14] if live_scenario else "故事序幕"),
+            "swipes": [opening],
+            "active_swipe": 0,
+            "choices": list(
+                (live_scenario.get("initial_choices") if live_scenario else None)
+                or char.get("initial_choices")
+                or []
+            ),
+            "check_result": None,
+            "discovered_npcs": [],
+            "promoted_companions": [],
+            "married_partners": [],
+            "born_children": [],
+            "state": init_state,
+            "timed_effects": {},
+            "triggered_lore": [],
+            "timestamp": now_iso(),
+        }
+
+        detected_genre = detect_genre_id(
+            character=char,
+            scenario=live_scenario,
+            persona=persona,
+            preset=self.get_preset(prid),
+        )
+        session = {
+            "id": sid,
+            "character_id": char["id"],
+            "cast_ids": full_cast,
+            "persona_id": pid,
+            "preset_id": prid,
+            "scenario_id": live_scenario["id"] if live_scenario else None,
+            "scenario": live_scenario,
+            "codex_genre": detected_genre,
+            "dice_enabled": False,
+            "player_profile": self.default_player_profile(persona, genre_id=detected_genre),
+            "lorebook_ids": lorebook_ids or [],
+            "bound_conv_id": conv_id,
+            "author_note": "",
+            "author_note_depth": 2,
+            "memory_summary": "",
+            "key_facts": [],
+            "entities": {},
+            "chapters": [],
+            "created_at": now_iso(),
+            "updated_at": now_iso(),
+            "active_branch": "main",
+            "branches": {"main": root_node_id},
+            "nodes": {root_node_id: root_node},
+            "saves": {},
+        }
+        root_node["codex_snapshot"] = self._make_codex_snapshot(session)
+        with self._store_lock():
+            self.save_session(session)
+            self.set_binding(conv_id=conv_id, session_id=sid, tavern_mode=True)
+        return session
+
+    def get_branch_chain(self, session: dict[str, Any], branch: str | None = None) -> list[dict[str, Any]]:
+        bname = branch or session["active_branch"]
+        head_id = session["branches"][bname]
+        chain = []
+        cur = head_id
+        while cur is not None:
+            node = session["nodes"][cur]
+            chain.append(node)
+            cur = node.get("parent")
+        chain.reverse()
+        return chain
+
+    @staticmethod
+    def node_text(node: dict[str, Any]) -> str:
+        swipes = node.get("swipes") or [""]
+        idx = min(max(0, int(node.get("active_swipe", 0))), len(swipes) - 1)
+        return swipes[idx]
+
+    def current_head(self, session: dict[str, Any]) -> dict[str, Any]:
+        head_id = session["branches"][session["active_branch"]]
+        return session["nodes"][head_id]
+
+    def prepare_turn(
+        self,
+        user_input: str,
+        session_id: str | None = None,
+        conv_id: str | None = None,
+        recent_turns: int = 12,
+        freeze_probability: bool = False,
+    ) -> dict[str, Any]:
+        """Run SillyTavern lorebook scan & assemble the full RP prompt context for the current turn."""
+        session = self.get_session(session_id=session_id, conv_id=conv_id)
+        char = self.get_character(session["character_id"])
+        cast_ids = list(session.get("cast_ids") or [session["character_id"]])
+        cast_chars: list[dict[str, Any]] = []
+        for cid_item in cast_ids:
+            try:
+                cast_chars.append(self.get_character(cid_item))
+            except FileNotFoundError:
+                continue
+        if not cast_chars:
+            cast_chars = [char]
+
+        persona = self.get_persona(session["persona_id"])
+        preset = self.get_preset(session["preset_id"])
+
+        chain = self.get_branch_chain(session)
+        head = chain[-1]
+        current_state = copy.deepcopy(head.get("state") or {})
+        next_floor = head["floor"] + 1
+
+        # Collect lorebooks: ALL active cast members' character_books + session-linked lorebooks
+        books: list[dict[str, Any]] = []
+        seen_books: set[str] = set()
+        for cobj in cast_chars:
+            cb = cobj.get("character_book")
+            if cb and cb.get("id") not in seen_books:
+                books.append(cb)
+                seen_books.add(cb.get("id", ""))
+        for bid in session.get("lorebook_ids", []):
+            if bid in seen_books:
+                continue
+            try:
+                books.append(self.get_lorebook(bid))
+                seen_books.add(bid)
+            except FileNotFoundError:
+                continue
+
+        history_texts = [self.node_text(n) for n in chain] + [user_input]
+        triggered, updated_effects = evaluate_lorebooks(
+            lorebooks=books,
+            recent_messages=history_texts,
+            current_floor=next_floor,
+            timed_effects=head.get("timed_effects") or {},
+            freeze_probability=freeze_probability,
+        )
+
+        # Expand macros across lorebook hits and character fields
+        for entry in triggered:
+            entry["content"] = expand_macros(
+                entry["content"], char["name"], persona["name"], current_state
+            )
+
+        recent_window = [
+            {
+                "floor": n["floor"],
+                "role": n["role"],
+                "speaker": char["name"] if n["role"] == "assistant" else persona["name"],
+                "content": self.node_text(n),
+            }
+            for n in chain[-recent_turns:]
+        ]
+
+        entities = session.get("entities") or {}
+        raw_facts = session.get("key_facts") or []
+
+        # Tier-2/3: Split importance/pinned facts & match dynamic Entity Memory Cards
+        pinned_facts, recalled_cold_facts = split_facts_by_tier(raw_facts, query_text=user_input)
+        entity_scan = user_input + "\n" + (self.node_text(head) if head else "")
+        triggered_entities = match_entities(entities, entity_scan)
+
+        # Tier-3 Memory Recall (alias-aware BM25 over older floors outside recent window)
+        recalled_memories = recall_older_floors(
+            chain=chain,
+            query_text=user_input,
+            exclude_recent=recent_turns,
+            top_k=3,
+            entities=entities,
+            raw_facts=raw_facts,
+        )
+        for hit in recalled_memories:
+            hit["speaker"] = char["name"] if hit["role"] == "assistant" else persona["name"]
+
+        binding = self.get_binding(conv_id) if conv_id else {}
+        turns_in_conv = int(binding.get("turns_in_conv", 0))
+        recent_lore_map = dict(binding.get("recent_lore_injected") or {})
+        seen_dir_map = dict(binding.get("seen_directives") or {})
+
+        # Delta Lorebook Deduplication: separate freshly needed lore from recently injected lore
+        fresh_lore: list[dict[str, Any]] = []
+        carried_over_lore: list[dict[str, Any]] = []
+        for e in triggered:
+            ekey = e["entry_key"]
+            last_t = recent_lore_map.get(ekey)
+            if last_t is not None and (turns_in_conv - int(last_t)) < 4:
+                carried_over_lore.append(e)
+            else:
+                fresh_lore.append(e)
+
+        # Delta Directive Freshness: surface any newly added/edited directives in full even in --delta mode
+        active_dirs = self.get_active_directives(session)
+        fresh_directives: list[dict[str, Any]] = []
+        carried_directives: list[dict[str, Any]] = []
+        for d in active_dirs:
+            did = str(d.get("id") or "")
+            ver = str(d.get("updated_at") or "")
+            if seen_dir_map.get(did) == ver and turns_in_conv > 0:
+                carried_directives.append(d)
+            else:
+                fresh_directives.append(d)
+
+        needs_summary_reminder = next_floor >= 10 and (next_floor % 10 in (0, 1))
+        compact_hint = turns_in_conv >= COMPACT_HINT_TURNS
+
+        dice_on = bool(session.get("dice_enabled", False))
+        next_raw_d100: int | None = None
+        if dice_on:
+            cur_pre = session.get("next_raw_d100")
+            if isinstance(cur_pre, int) and 1 <= cur_pre <= 100:
+                next_raw_d100 = cur_pre
+            else:
+                with self._store_lock():
+                    fresh_sess = self.get_session(session_id=session["id"])
+                    if isinstance(fresh_sess.get("next_raw_d100"), int) and 1 <= fresh_sess["next_raw_d100"] <= 100:
+                        next_raw_d100 = fresh_sess["next_raw_d100"]
+                    else:
+                        next_raw_d100 = roll_raw_d100()
+                        fresh_sess["next_raw_d100"] = next_raw_d100
+                        self.save_session(fresh_sess)
+
+        return {
+            "session_id": session["id"],
+            "branch": session["active_branch"],
+            "next_floor": next_floor,
+            "turns_in_conv": turns_in_conv,
+            "dice_enabled": dice_on,
+            "next_raw_d100": next_raw_d100,
+            "needs_summary_reminder": needs_summary_reminder,
+            "compact_hint": compact_hint,
+            "character": {
+                "id": char["id"],
+                "name": char["name"],
+                "description": expand_macros(char["description"], char["name"], persona["name"], current_state),
+                "personality": expand_macros(char["personality"], char["name"], persona["name"], current_state),
+                "scenario": expand_macros(char["scenario"], char["name"], persona["name"], current_state),
+                "mes_example": expand_macros(char["mes_example"], char["name"], persona["name"], current_state),
+                "system_prompt": expand_macros(char["system_prompt"], char["name"], persona["name"], current_state),
+                "post_history_instructions": expand_macros(
+                    char["post_history_instructions"], char["name"], persona["name"], current_state
+                ),
+            },
+            "group_cast": [
+                {
+                    "id": cobj["id"],
+                    "name": cobj["name"],
+                    "personality": expand_macros(cobj["personality"], cobj["name"], persona["name"], current_state),
+                    "description": expand_macros(cobj["description"], cobj["name"], persona["name"], current_state),
+                    "mes_example": expand_macros(cobj["mes_example"], cobj["name"], persona["name"], current_state),
+                }
+                for cobj in cast_chars
+                if cobj["id"] != char["id"]
+            ],
+            "persona": persona,
+            "preset": preset,
+            "scenario": session.get("scenario"),
+            "codex_schema": self.get_session_codex_schema(session),
+            "player_profile": self.ensure_player_profile(session),
+            "known_companions": [
+                {
+                    "name": e["name"],
+                    "role": e.get("role", ""),
+                    "bond": (e.get("relations") or {}).get("bond") or e.get("attitude", "伙伴"),
+                    "affection": int(e.get("affection", 65)),
+                    "married": bool((e.get("relations") or {}).get("married", False)),
+                }
+                for e in entities.values()
+                if e.get("kind", "NPC") == "NPC" and e.get("tier") == "companion"
+            ],
+            "known_offspring": [
+                {
+                    "name": e["name"],
+                    "parent_name": e.get("parent_name", ""),
+                    "age_stage": e.get("age_stage", "幼年期"),
+                }
+                for e in entities.values()
+                if e.get("tier") == "offspring"
+            ],
+            "known_npcs": [
+                {
+                    "name": e["name"],
+                    "role": e.get("role", ""),
+                    "attitude": e.get("attitude", "中立"),
+                    "affection": int(e.get("affection", 0)),
+                }
+                for e in entities.values()
+                if e.get("kind", "NPC") == "NPC" and e.get("tier", "character") not in ("companion", "offspring")
+            ],
+            "current_state": current_state,
+            "memory_summary": session.get("memory_summary", ""),
+            "pinned_facts": pinned_facts,
+            "recalled_facts": recalled_cold_facts,
+            "triggered_entities": triggered_entities,
+            "chapters": session.get("chapters", []),
+            "recalled_memories": recalled_memories,
+            "active_directives": active_dirs,
+            "fresh_directives": fresh_directives,
+            "carried_directives": carried_directives,
+            "author_note": expand_macros(
+                session.get("author_note", ""), char["name"], persona["name"], current_state
+            ),
+            "author_note_depth": session.get("author_note_depth", 2),
+            "triggered_lore": triggered,
+            "fresh_lore": fresh_lore,
+            "carried_over_lore": carried_over_lore,
+            "pending_timed_effects": updated_effects,
+            "chapter_grounding": get_chapter_grounding_for_turn(self.root, session, recent_window, user_input),
+            "recent_history": recent_window,
+            "user_input": user_input,
+        }
+
+    def commit_turn(
+        self,
+        user_input: str,
+        assistant_reply: str,
+        state_patch: dict[str, Any] | None = None,
+        summary_update: str | None = None,
+        facts_add: list[Any] | None = None,
+        entities_upsert: list[dict[str, Any]] | None = None,
+        chapter_note: str | None = None,
+        choices: list[str] | None = None,
+        check_result: dict[str, Any] | None = None,
+        preroll_check: dict[str, Any] | None = None,
+        node_title: str | None = None,
+        npcs_spec: list[str] | None = None,
+        remove_npcs: list[str] | None = None,
+        companions_spec: list[str] | None = None,
+        marry_spec: list[str] | None = None,
+        children_spec: list[str] | None = None,
+        char_aff_spec: list[str] | None = None,
+        player_abilities: list[str] | None = None,
+        player_info: list[str] | None = None,
+        act_next: bool = False,
+        act_done: str | None = None,
+        clock_delta: int | None = None,
+        session_id: str | None = None,
+        conv_id: str | None = None,
+        as_swipe: bool = False,
+        summary_only: bool = False,
+    ) -> dict[str, Any]:
+        """Commit user message + assistant reply + updated RPG state into the session tree."""
+        with self._store_lock():
+            return self._commit_turn_unlocked(
+                user_input=user_input,
+                assistant_reply=assistant_reply,
+                state_patch=state_patch,
+                summary_update=summary_update,
+                facts_add=facts_add,
+                entities_upsert=entities_upsert,
+                chapter_note=chapter_note,
+                choices=choices,
+                check_result=check_result,
+                preroll_check=preroll_check,
+                node_title=node_title,
+                npcs_spec=npcs_spec,
+                remove_npcs=remove_npcs,
+                companions_spec=companions_spec,
+                marry_spec=marry_spec,
+                children_spec=children_spec,
+                char_aff_spec=char_aff_spec,
+                player_abilities=player_abilities,
+                player_info=player_info,
+                act_next=act_next,
+                act_done=act_done,
+                clock_delta=clock_delta,
+                session_id=session_id,
+                conv_id=conv_id,
+                as_swipe=as_swipe,
+                summary_only=summary_only,
+            )
+
+    def _commit_turn_unlocked(
+        self,
+        user_input: str,
+        assistant_reply: str,
+        state_patch: dict[str, Any] | None = None,
+        summary_update: str | None = None,
+        facts_add: list[Any] | None = None,
+        entities_upsert: list[dict[str, Any]] | None = None,
+        chapter_note: str | None = None,
+        choices: list[str] | None = None,
+        check_result: dict[str, Any] | None = None,
+        preroll_check: dict[str, Any] | None = None,
+        node_title: str | None = None,
+        npcs_spec: list[str] | None = None,
+        remove_npcs: list[str] | None = None,
+        companions_spec: list[str] | None = None,
+        marry_spec: list[str] | None = None,
+        children_spec: list[str] | None = None,
+        char_aff_spec: list[str] | None = None,
+        player_abilities: list[str] | None = None,
+        player_info: list[str] | None = None,
+        act_next: bool = False,
+        act_done: str | None = None,
+        clock_delta: int | None = None,
+        session_id: str | None = None,
+        conv_id: str | None = None,
+        as_swipe: bool = False,
+        summary_only: bool = False,
+    ) -> dict[str, Any]:
+        session = self.get_session(session_id=session_id, conv_id=conv_id)
+        pending_chk = session.pop("pending_check", None)
+        char = self.get_character(session["character_id"])
+        branch = session["active_branch"]
+        head_id = session["branches"][branch]
+        head = session["nodes"][head_id]
+        if check_result is None and pending_chk:
+            check_result = pending_chk
+        elif check_result is None and isinstance(preroll_check, dict):
+            raw_pre = session.pop("next_raw_d100", None)
+            if not isinstance(raw_pre, int) or not (1 <= raw_pre <= 100):
+                raw_pre = roll_raw_d100()
+            p_stat = str(preroll_check.get("stat") or "综合").strip() or "综合"
+            p_dc = int(preroll_check.get("dc") or DEFAULT_DC)
+            p_act = str(preroll_check.get("action") or (user_input.strip()[:24] if user_input else "自由行动")).strip()
+            is_wc = bool(session.get("scenario_id") or ("世界卡" in (char.get("tags") or [])))
+            p_bonus = extract_stat_bonus(
+                head.get("state") or {},
+                p_stat,
+                player_profile=session.get("player_profile"),
+                is_world_card=is_wc,
+            )
+            check_result = roll_check(
+                action=p_act,
+                stat_name=p_stat,
+                stat_bonus=p_bonus,
+                difficulty=p_dc,
+                raw_roll=raw_pre,
+            )
+
+        # Apply character regex post-processing scripts if defined (guarded against oversized patterns/inputs)
+        reply_clean = assistant_reply
+        if len(reply_clean) <= _MAX_REGEX_TEXT_LEN:
+            for rule in char.get("regex_scripts", []):
+                pattern = rule.get("findRegex") or rule.get("pattern")
+                repl = rule.get("replaceString", rule.get("replace", ""))
+                if pattern and len(str(pattern)) <= _MAX_REGEX_PATTERN_LEN:
+                    try:
+                        reply_clean = re.sub(str(pattern), str(repl), reply_clean)
+                    except (re.error, TypeError):
+                        pass
+
+        # Compute lorebook timed effects cleanly (freeze probability to avoid double-rolling vs prep)
+        prep = self.prepare_turn(
+            user_input,
+            session_id=session["id"],
+            conv_id=conv_id,
+            freeze_probability=True,
+        )
+        prev_state = copy.deepcopy(head.get("state") or {})
+        new_state = copy.deepcopy(prev_state)
+        affection_delta = 0
+
+        if state_patch:
+            for k, v in state_patch.items():
+                if k == "affection_delta":
+                    affection_delta = int(v)
+                    cur_aff = int(new_state.get("affection", 50))
+                    new_state["affection"] = max(-100, min(100, cur_aff + affection_delta))
+                elif k == "affection":
+                    affection_delta = int(v) - int(new_state.get("affection", 50))
+                    new_state["affection"] = max(-100, min(100, int(v)))
+                elif k == "inventory_add":
+                    inv = list(new_state.get("inventory", []))
+                    items = v if isinstance(v, list) else [v]
+                    for it in items:
+                        if it not in inv:
+                            inv.append(it)
+                    new_state["inventory"] = inv
+                elif k == "inventory_remove":
+                    inv = list(new_state.get("inventory", []))
+                    items = v if isinstance(v, list) else [v]
+                    new_state["inventory"] = [x for x in inv if x not in items]
+                elif k == "custom" and isinstance(v, dict):
+                    custom = dict(new_state.get("custom", {}))
+                    custom.update(v)
+                    new_state["custom"] = custom
+                else:
+                    new_state[k] = v
+
+        if summary_update is not None:
+            session["memory_summary"] = summary_update
+
+        if facts_add:
+            cur_facts = [normalize_fact(f) for f in (session.get("key_facts") or [])]
+            by_text = {f["text"]: f for f in cur_facts if f["text"]}
+            for raw_f in facts_add:
+                nf = normalize_fact(raw_f, default_floor=head["floor"] + 2)
+                if not nf["text"]:
+                    continue
+                if nf["text"] in by_text:
+                    # Merge aliases & keep higher importance / pinned
+                    ex = by_text[nf["text"]]
+                    ex["importance"] = max(ex["importance"], nf["importance"])
+                    ex["pinned"] = ex["pinned"] or nf["pinned"]
+                    ex["aliases"] = list(dict.fromkeys(ex["aliases"] + nf["aliases"]))
+                else:
+                    cur_facts.append(nf)
+                    by_text[nf["text"]] = nf
+            session["key_facts"] = cur_facts[-80:]
+
+        all_entities_to_upsert = list(entities_upsert or [])
+        for spec in npcs_spec or []:
+            if spec and spec.strip():
+                parsed_npc = self.parse_npc_spec(spec)
+                if parsed_npc.get("name"):
+                    all_entities_to_upsert.append(parsed_npc)
+        for cspec in companions_spec or []:
+            if cspec and cspec.strip():
+                parsed_comp = self.parse_companion_spec(cspec)
+                if parsed_comp.get("name"):
+                    all_entities_to_upsert.append(parsed_comp)
+        for mspec in marry_spec or []:
+            if mspec and mspec.strip():
+                mparts = [p.strip() for p in mspec.split("|")]
+                mname = mparts[0]
+                mnote = mparts[1] if len(mparts) > 1 and mparts[1] else "与主角正式缔结誓约，结为伴侣"
+                if mname:
+                    all_entities_to_upsert.append(
+                        {
+                            "name": mname,
+                            "kind": "NPC",
+                            "tier": "companion",
+                            "attitude": "挚爱伴侣",
+                            "affection": 95,
+                            "relations": {"bond": "配偶 / 伴侣", "married": True, "to_player": mnote, "others": []},
+                            "events": [f"💍 {mnote}"],
+                            "auto_discovered": True,
+                        }
+                    )
+        for chspec in children_spec or []:
+            if chspec and chspec.strip():
+                parsed_child = self.parse_child_spec(chspec)
+                if parsed_child.get("name"):
+                    all_entities_to_upsert.append(parsed_child)
+
+        newly_discovered_npcs: list[str] = []
+        promoted_companions: list[str] = []
+        married_partners: list[str] = []
+        born_children: list[str] = []
+        updated_entity_ids: set[str] = set()
+        if all_entities_to_upsert:
+            ents = dict(session.get("entities") or {})
+            target_floor = head["floor"] + 2
+            for item in all_entities_to_upsert:
+                if not isinstance(item, dict) or not item.get("name"):
+                    continue
+                rec, flags = merge_entity_record(ents, item, target_floor=target_floor)
+                if rec.get("id"):
+                    updated_entity_ids.add(str(rec["id"]))
+                if rec.get("kind") == "NPC":
+                    if flags["newly_born"]:
+                        born_children.append(rec["name"])
+                    elif flags["newly_married"]:
+                        married_partners.append(rec["name"])
+                    elif flags["promoted_companion"]:
+                        promoted_companions.append(rec["name"])
+                    elif flags["is_new"]:
+                        newly_discovered_npcs.append(rec["name"])
+            session["entities"] = ents
+
+        # Auto-remove dead / permanently departed NPCs from Codex (supports exact ID, name, or alias)
+        removed_npcs: list[str] = []
+        if remove_npcs:
+            ents = dict(session.get("entities") or {})
+            for raw_rm in remove_npcs:
+                target_name = str(raw_rm or "").strip()
+                if not target_name:
+                    continue
+                if target_name in ents:
+                    removed_npcs.append(ents[target_name].get("name") or target_name)
+                    ents.pop(target_name, None)
+                    continue
+                matched_id = find_existing_entity_key(ents, name=target_name)
+                if matched_id and matched_id in ents:
+                    removed_npcs.append(ents[matched_id].get("name") or matched_id)
+                    ents.pop(matched_id, None)
+            session["entities"] = ents
+
+        # Per-character affection updates (-100..100):
+        # "角色名:+5" / "角色名:-3" (relative delta), "角色名:80" or "角色名=-40" or "角色名:=-40" (absolute value)
+        affection_changes: list[dict[str, Any]] = []
+        aff_only_names: list[str] = []
+        if char_aff_spec:
+            ents = dict(session.get("entities") or {})
+            target_floor = head["floor"] + 2
+            for raw_ca in char_aff_spec:
+                s = raw_ca.strip()
+                if not s:
+                    continue
+                m = re.match(r"^(.+?)\s*([:：]?=|[:：])\s*([+-]?\d+)$", s)
+                if not m:
+                    continue
+                cname, sep, val_str = m.group(1).strip(), m.group(2), m.group(3).strip()
+                is_abs = ("=" in sep) or (not val_str.startswith(("+", "-")))
+                matched_id = find_existing_entity_key(ents, name=cname)
+                if matched_id is None:
+                    init_a = max(-100, min(100, int(val_str))) if is_abs else 0
+                    rec, _ = merge_entity_record(ents, {"name": cname, "tier": "character", "affection": init_a}, target_floor=target_floor)
+                    matched_id = rec["id"]
+                    newly_discovered_npcs.append(rec["name"])
+                ent_t = ents[matched_id]
+                cur_a = int(ent_t.get("affection", 0))
+                if is_abs:
+                    new_a = max(-100, min(100, int(val_str)))
+                else:
+                    new_a = max(-100, min(100, cur_a + int(val_str)))
+                actual_delta = new_a - cur_a
+                ent_t["affection"] = new_a
+                ent_t["last_floor"] = target_floor
+                affection_changes.append({"name": ent_t["name"], "affection": new_a, "delta": actual_delta})
+                if str(matched_id) not in updated_entity_ids and ent_t["name"] not in aff_only_names:
+                    aff_only_names.append(ent_t["name"])
+            session["entities"] = ents
+
+        # Update player profile abilities / basic info uniformly via codex_parser
+        p_prof = self.ensure_player_profile(session)
+        merge_player_updates(p_prof, player_info=player_info, player_abilities=player_abilities)
+        # Auto-sync numeric skill levels from state.custom (e.g. "绘画38 / 唱歌45 / 书法55") into matching player abilities
+        custom_now = new_state.get("custom") or {}
+        if isinstance(custom_now, dict) and p_prof.get("abilities"):
+            ab_by_name = {a.get("name"): a for a in p_prof["abilities"] if isinstance(a, dict) and a.get("name")}
+            for cv in custom_now.values():
+                for tok in re.split(r"[/／,，、]", str(cv or "")):
+                    m_sk = re.match(r"^\s*([\u4e00-\u9fffA-Za-z]+?)\s*(?:Lv\.?)?(\d+)\s*$", tok.strip())
+                    if m_sk and m_sk.group(1) in ab_by_name:
+                        ab_by_name[m_sk.group(1)]["level"] = f"Lv.{m_sk.group(2)}"
+
+        # Advance live Scenario Spine (acts & world clock)
+        sc = session.get("scenario")
+        scenario_progress = None
+        if isinstance(sc, dict):
+            acts = sc.get("acts") or []
+            if act_done:
+                for a in acts:
+                    if a.get("id") == act_done:
+                        a["status"] = "done"
+                if not any(a.get("status") == "active" for a in acts):
+                    for a in acts:
+                        if a.get("status") == "pending":
+                            a["status"] = "active"
+                            break
+            elif act_next:
+                advanced = False
+                for idx, a in enumerate(acts):
+                    if a.get("status") == "active":
+                        a["status"] = "done"
+                        if idx + 1 < len(acts):
+                            acts[idx + 1]["status"] = "active"
+                        advanced = True
+                        break
+                if not advanced:
+                    for a in acts:
+                        if a.get("status") == "pending":
+                            a["status"] = "active"
+                            break
+            if clock_delta is not None and isinstance(sc.get("clock"), dict):
+                clk = sc["clock"]
+                mx = int(clk.get("max", 100))
+                cur = int(clk.get("current", 0))
+                clk["current"] = max(0, min(mx, cur + int(clock_delta)))
+                if clk.get("label"):
+                    custom_map = dict(new_state.get("custom") or {})
+                    custom_map[clk["label"]] = f"{clk['current']}{clk.get('unit', '')}"
+                    new_state["custom"] = custom_map
+            cur_act = next((a for a in acts if a.get("status") == "active"), None)
+            if cur_act:
+                custom_map = dict(new_state.get("custom") or {})
+                custom_map["当前章节"] = cur_act.get("title", "")
+                new_state["custom"] = custom_map
+            scenario_progress = {
+                "active_act": cur_act["title"] if cur_act else "全章完结",
+                "clock": sc.get("clock"),
+            }
+
+        if chapter_note:
+            chapters = list(session.get("chapters") or [])
+            chapters.append(
+                {
+                    "floor": head["floor"] + 2,
+                    "note": chapter_note.strip(),
+                    "recorded_at": now_iso(),
+                }
+            )
+            session["chapters"] = chapters[-25:]
+
+        triggered_names = [e["comment"] for e in prep["triggered_lore"]]
+        recalled_floors = [f"F{m['floor']}" for m in prep.get("recalled_memories", [])]
+
+        fresh_keys = [e["entry_key"] for e in prep.get("fresh_lore", [])]
+        seen_dirs = {
+            str(d.get("id") or ""): str(d.get("updated_at") or "")
+            for d in prep.get("active_directives", [])
+            if d.get("id")
+        }
+
+        if bool(session.get("dice_enabled", False)):
+            if not isinstance(session.get("next_raw_d100"), int) or not (1 <= session["next_raw_d100"] <= 100):
+                session["next_raw_d100"] = roll_raw_d100()
+        else:
+            session.pop("next_raw_d100", None)
+
+        if as_swipe and head["role"] == "assistant":
+            # Add an alternate swipe on the current assistant floor (preserving per-swipe choices & states)
+            prev_len = len(head.get("swipes") or [])
+            sw_choices = list(head.get("swipe_choices") or [])
+            sw_states = list(head.get("swipe_states") or [])
+            while len(sw_choices) < prev_len:
+                sw_choices.append(list(head.get("choices") or []))
+            while len(sw_states) < prev_len:
+                sw_states.append(copy.deepcopy(head.get("state") or {}))
+
+            new_choices = [str(c).strip() for c in (choices or []) if str(c).strip()]
+            head["swipes"].append(reply_clean)
+            sw_choices.append(new_choices)
+            sw_states.append(copy.deepcopy(new_state))
+            head["swipe_choices"] = sw_choices
+            head["swipe_states"] = sw_states
+            head["active_swipe"] = len(head["swipes"]) - 1
+            head["state"] = new_state
+            head["choices"] = new_choices
+            if node_title:
+                head["title"] = node_title
+            if triggered_names:
+                head["triggered_lore"] = triggered_names
+            if check_result is not None:
+                head["check_result"] = check_result
+            head["timestamp"] = now_iso()
+            parent_node = session["nodes"].get(head.get("parent")) if head.get("parent") else None
+            self._attach_codex_snapshot(session, head, parent_node)
+            self.save_session(session)
+            turns_in_conv = self.bump_conv_turns(
+                conv_id,
+                injected_lore_keys=fresh_keys,
+                seen_directives=seen_dirs,
+            )
+            c_hint = self._should_hint_compact(turns_in_conv, head["floor"])
+            out_sw: dict[str, Any] = {
+                "session_id": session["id"],
+                "branch": branch,
+                "floor": head["floor"],
+                "turns_in_conv": turns_in_conv,
+                "compact_hint": c_hint,
+                "dice_enabled": bool(session.get("dice_enabled", False)),
+                "next_raw_d100": session.get("next_raw_d100"),
+                "check_result": check_result,
+                "swipe_index": head["active_swipe"],
+                "swipe_count": len(head["swipes"]),
+                "state": new_state,
+                "affection_delta": affection_delta,
+                "triggered_lore": triggered_names,
+            }
+            if c_hint:
+                out_sw["compact_tip"] = (
+                    f"当前对话已累计 {turns_in_conv or head['floor'] // 2} 轮，请在回复末尾附一行轻提示建议用户使用 /compact 省流（本地引擎保记忆）。"
+                )
+            return out_sw
+
+        # Append user node then assistant node
+        u_id = f"n_{uuid.uuid4().hex[:8]}"
+        a_id = f"n_{uuid.uuid4().hex[:8]}"
+        u_floor = head["floor"] + 1
+        a_floor = head["floor"] + 2
+
+        session["nodes"][u_id] = {
+            "id": u_id,
+            "parent": head_id,
+            "floor": u_floor,
+            "role": "user",
+            "title": (user_input.strip()[:16] + ("…" if len(user_input.strip()) > 16 else "")),
+            "swipes": [user_input],
+            "active_swipe": 0,
+            "check_result": check_result,
+            "state": prev_state,
+            "timed_effects": head.get("timed_effects") or {},
+            "triggered_lore": [],
+            "timestamp": now_iso(),
+        }
+        auto_title = node_title or (
+            f"{check_result['emoji']}{check_result['label']} · {new_state.get('mood', '推进')}"
+            if check_result
+            else f"{new_state.get('location', '剧情')[:8]} · {new_state.get('mood', '')}".strip(" ·")
+        )
+        a_node = {
+            "id": a_id,
+            "parent": u_id,
+            "floor": a_floor,
+            "role": "assistant",
+            "title": auto_title,
+            "swipes": [reply_clean],
+            "active_swipe": 0,
+            "summary_only": bool(summary_only),
+            "choices": [str(c).strip() for c in (choices or []) if str(c).strip()],
+            "check_result": check_result,
+            "discovered_npcs": newly_discovered_npcs,
+            "removed_npcs": removed_npcs,
+            "promoted_companions": promoted_companions,
+            "married_partners": married_partners,
+            "born_children": born_children,
+            "affection_changes": affection_changes,
+            "state": new_state,
+            "timed_effects": prep["pending_timed_effects"],
+            "triggered_lore": triggered_names,
+            "timestamp": now_iso(),
+        }
+        self._attach_codex_snapshot(session, a_node, head)
+        session["nodes"][a_id] = a_node
+        session["branches"][branch] = a_id
+        self.save_session(session)
+        turns_in_conv = self.bump_conv_turns(
+            conv_id,
+            injected_lore_keys=fresh_keys,
+            seen_directives=seen_dirs,
+        )
+
+        c_hint = self._should_hint_compact(turns_in_conv, a_floor)
+        out_res: dict[str, Any] = {
+            "session_id": session["id"],
+            "branch": branch,
+            "floor": a_floor,
+            "turns_in_conv": turns_in_conv,
+            "compact_hint": c_hint,
+            "dice_enabled": bool(session.get("dice_enabled", False)),
+            "next_raw_d100": session.get("next_raw_d100"),
+            "check_result": check_result,
+            "swipe_index": 0,
+            "swipe_count": 1,
+            "state": new_state,
+            "affection_delta": affection_delta,
+            "triggered_lore": triggered_names,
+            "recalled_floors": recalled_floors,
+            "triggered_entities": [e["name"] for e in prep.get("triggered_entities", [])],
+            "newly_discovered_npcs": newly_discovered_npcs,
+            "removed_npcs": removed_npcs,
+            "promoted_companions": promoted_companions,
+            "married_partners": married_partners,
+            "born_children": born_children,
+            "affection_changes": affection_changes,
+            "scenario_progress": scenario_progress,
+        }
+        if c_hint:
+            out_res["compact_tip"] = (
+                f"当前对话已累计 {turns_in_conv or a_floor // 2} 轮，请在回复末尾附一行轻提示建议用户使用 /compact 省流（本地引擎保记忆）。"
+            )
+        if out_res["dice_enabled"] and check_result is None:
+            dry_turns = self._turns_since_last_dice(session, branch)
+            if dry_turns >= 4:
+                out_res["dice_tip"] = (
+                    f"🎲 已连续 {dry_turns} 轮未触发检定（当前预掷点数 next_raw_d100={out_res['next_raw_d100']}）。"
+                    "下轮遇到关键说服、试探套话、才艺/专业发挥或场面博弈时，请果断在 turn-commit 加 "
+                    "--use-preroll --roll-action \"...\" --roll-stat \"...\" --roll-dc 45 一步核销；"
+                    "严禁因点数偏低而找借口跳过检定（低点翻车与代价成功同样精彩）！"
+                )
+        if aff_only_names:
+            ents_now = session.get("entities") or {}
+            missing_meta = []
+            for nm in aff_only_names:
+                e_chk = ents_now.get(find_existing_entity_key(ents_now, name=nm) or "")
+                if not e_chk:
+                    continue
+                miss_flds = []
+                if not e_chk.get("race"):
+                    miss_flds.append("背景=")
+                if not (e_chk.get("combat") or {}).get("power"):
+                    miss_flds.append("评级=")
+                if not (e_chk.get("combat") or {}).get("skills"):
+                    miss_flds.append("技能=")
+                if miss_flds:
+                    missing_meta.append(f"{nm}({'/'.join(miss_flds)})")
+            extra_m = f"（其中 {'、'.join(missing_meta)} 仍为空，若剧情已揭晓请一并补齐）" if missing_meta else ""
+            out_res["codex_tip"] = (
+                f"本轮仅更新了 {'、'.join(aff_only_names)} 的好感数值，下轮涉及关键互动时请顺手加 --npc / --companion 刷新其 动向= 与 事件={extra_m}。"
+            )
+        return out_res
+
+    def _turns_since_last_dice(self, session: dict[str, Any], branch: str, max_scan: int = 24) -> int:
+        """Count consecutive assistant turns on `branch` since the last recorded dice check."""
+        nodes = session.get("nodes") or {}
+        cur = (session.get("branches") or {}).get(branch)
+        dry = 0
+        steps = 0
+        while cur and cur in nodes and steps < max_scan * 3:
+            node = nodes[cur]
+            if node.get("role") == "assistant" and (node.get("floor") or 0) > 0:
+                if node.get("check_result"):
+                    break
+                dry += 1
+                if dry >= max_scan:
+                    break
+            cur = node.get("parent")
+            steps += 1
+        return dry
+
+    def update_player_profile(
+        self,
+        patch: dict[str, Any],
+        session_id: str | None = None,
+        conv_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            prof = self.ensure_player_profile(session)
+            if isinstance(patch.get("basic"), dict):
+                prof["basic"].update(patch["basic"])
+            if isinstance(patch.get("abilities"), list):
+                prof["abilities"] = patch["abilities"]
+            if isinstance(patch.get("item_notes"), dict):
+                prof["item_notes"].update(patch["item_notes"])
+            if isinstance(patch.get("inventory"), list):
+                head = self.current_head(session)
+                head.setdefault("state", {})["inventory"] = [str(x).strip() for x in patch["inventory"] if str(x).strip()]
+            session["player_profile"] = prof
+            self.save_session(session)
+            return prof
+
+    def set_entity_tier(
+        self,
+        entity_id: str,
+        tier: str,
+        bond: str | None = None,
+        to_player: str | None = None,
+        session_id: str | None = None,
+        conv_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            ents = session.get("entities") or {}
+            if entity_id not in ents:
+                raise ValueError(f"Entity not found: {entity_id}")
+            ent = ents[entity_id]
+            ent["tier"] = tier if tier in ("character", "companion", "offspring") else "character"
+            ent["manual_tier_lock"] = (ent["tier"] == "character")
+            rel = dict(ent.get("relations") or {})
+            if bond is not None:
+                rel["bond"] = bond
+            elif ent["tier"] == "companion" and not rel.get("bond"):
+                rel["bond"] = "信赖伙伴"
+            if to_player is not None:
+                rel["to_player"] = to_player
+            ent["relations"] = rel
+            ent.setdefault("combat", {"class": ent.get("role") or "待探明", "power": "未知", "skills": "待观察", "condition": "良好"})
+            ent.setdefault("events", [])
+            ent.setdefault("items", [])
+            self.save_session(session)
+            return ent
+
+    def marry_companion(
+        self,
+        entity_id: str,
+        vow: str = "与主角正式缔结誓约，结为伴侣",
+        session_id: str | None = None,
+        conv_id: str | None = None,
+    ) -> dict[str, Any]:
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            head = self.current_head(session)
+            ents = session.get("entities") or {}
+            if entity_id not in ents:
+                raise ValueError(f"Entity not found: {entity_id}")
+            ent = ents[entity_id]
+            ent["tier"] = "companion"
+            ent["attitude"] = "挚爱伴侣"
+            ent["affection"] = max(95, int(ent.get("affection", 95)))
+            rel = dict(ent.get("relations") or {})
+            rel["bond"] = "配偶 / 伴侣"
+            rel["married"] = True
+            if vow:
+                rel["to_player"] = vow
+            ent["relations"] = rel
+            evs = list(ent.get("events") or [])
+            tag_ev = f"F{head['floor']} · 💍 {vow}"
+            if tag_ev not in evs:
+                evs.append(tag_ev)
+            ent["events"] = evs[-30:]
+            self.save_session(session)
+            return ent
+
+    def promote_entity_to_character(
+        self,
+        entity_id: str,
+        add_to_cast: bool = True,
+        session_id: str | None = None,
+        conv_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Promote an auto-discovered NPC entity into a permanent SillyTavern Character Card."""
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            ents = session.get("entities") or {}
+            if entity_id not in ents:
+                raise ValueError(f"Entity not found: {entity_id}")
+            ent = ents[entity_id]
+            card_id = slugify(f"npc_{ent['name']}")
+            sc_name = (session.get("scenario") or {}).get("name") or session["id"]
+            card = normalize_character_card(
+                {
+                    "name": ent["name"],
+                    "personality": ent.get("attitude") or "在剧情中自然邂逅的角色",
+                    "description": f"身份/阵营：{ent.get('role') or '未知'}\n外貌与印象：{ent.get('summary') or '暂无'}\n最新动向：{ent.get('status') or '无'}",
+                    "scenario": f"出自剧本《{sc_name}》第 F{ent.get('first_floor', 0)} 楼。",
+                    "first_mes": f"*{ent['name']}朝你投来一道审视的目光。*「又见面了，{{{{user}}}}。」",
+                    "tags": ["剧情收录", sc_name[:12], ent.get("kind") or "NPC"],
+                },
+                card_id=card_id,
+            )
+            self._write_json(safe_id_path(self.chars_dir, card["id"], ".json"), card)
+            ent["promoted_card_id"] = card["id"]
+            self.save_session(session)
+            if add_to_cast:
+                self.add_cast_member(card["id"], session_id=session["id"])
+            return card
+
+    def upsert_entity(self, entity: dict[str, Any], session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            head = self.current_head(session)
+            ents = dict(session.get("entities") or {})
+            raw_name = str(entity.get("name") or "").strip()
+            existing_key = find_existing_entity_key(ents, name=raw_name, explicit_id=entity.get("id"))
+            eid = existing_key or slugify(str(entity.get("id") or raw_name))
+            prev_e = ents.get(eid, {})
+            aliases = entity.get("aliases") or []
+            if isinstance(aliases, str):
+                aliases = [a.strip() for a in aliases.split(",") if a.strip()]
+            merged_aliases = list(dict.fromkeys((prev_e.get("aliases") or []) + aliases))
+            prev_combat = dict(prev_e.get("combat") or {})
+            in_combat = entity.get("combat") if isinstance(entity.get("combat"), dict) else {}
+            combat = {
+                "class": str(in_combat.get("class") if "class" in in_combat else prev_combat.get("class") or entity.get("role") or "待探明").strip(),
+                "power": str(in_combat.get("power") if "power" in in_combat else prev_combat.get("power") or "未知").strip(),
+                "skills": str(in_combat.get("skills") if "skills" in in_combat else prev_combat.get("skills") or "待观察").strip(),
+                "condition": str(in_combat.get("condition") if "condition" in in_combat else prev_combat.get("condition") or "良好").strip(),
+            }
+            prev_rel = dict(prev_e.get("relations") or {})
+            in_rel = entity.get("relations") if isinstance(entity.get("relations"), dict) else {}
+            relations = {
+                "bond": str(in_rel.get("bond") if "bond" in in_rel else prev_rel.get("bond") or "初识").strip(),
+                "married": bool(in_rel.get("married", prev_rel.get("married", False))),
+                "to_player": str(in_rel.get("to_player") if "to_player" in in_rel else prev_rel.get("to_player") or "").strip(),
+                "others": list(in_rel["others"]) if isinstance(in_rel.get("others"), list) else list(prev_rel.get("others") or []),
+            }
+            events = list(entity["events"]) if isinstance(entity.get("events"), list) else list(prev_e.get("events") or [])
+            items = list(entity["items"]) if isinstance(entity.get("items"), list) else list(prev_e.get("items") or [])
+            record = {
+                "id": eid,
+                "name": str(entity["name"]).strip(),
+                "kind": str(entity.get("kind") or prev_e.get("kind") or "NPC"),
+                "tier": str(entity.get("tier") or prev_e.get("tier") or "character"),
+                "role": str(entity.get("role") if "role" in entity else prev_e.get("role") or "").strip(),
+                "race": str(entity.get("race") if "race" in entity else prev_e.get("race") or "未知").strip(),
+                "parent_name": str(entity.get("parent_name") if "parent_name" in entity else prev_e.get("parent_name") or "").strip(),
+                "age_stage": str(entity.get("age_stage") if "age_stage" in entity else prev_e.get("age_stage") or "").strip(),
+                "talent": str(entity.get("talent") if "talent" in entity else prev_e.get("talent") or "").strip(),
+                "affection": max(
+                    -100,
+                    min(
+                        100,
+                        int(entity["affection"])
+                        if entity.get("affection") is not None
+                        else (
+                            int(prev_e["affection"])
+                            if prev_e.get("affection") is not None
+                            else infer_initial_affection(
+                                attitude=str(entity.get("attitude") or ""),
+                                bond=str(in_rel.get("bond") or ""),
+                                tier=str(entity.get("tier") or "character"),
+                            )
+                        ),
+                    ),
+                ),
+                "aliases": merged_aliases,
+                "summary": str(entity.get("summary") if "summary" in entity else prev_e.get("summary") or "").strip(),
+                "attitude": str(entity.get("attitude") or prev_e.get("attitude") or "中立").strip(),
+                "status": str(entity.get("status") if "status" in entity else prev_e.get("status") or "").strip(),
+                "combat": combat,
+                "events": events,
+                "relations": relations,
+                "items": items,
+                "auto_discovered": bool(entity.get("auto_discovered", prev_e.get("auto_discovered", False))),
+                "promoted_card_id": prev_e.get("promoted_card_id"),
+                "first_floor": prev_e.get("first_floor", head["floor"]),
+                "last_floor": head["floor"],
+            }
+            ents[eid] = record
+            session["entities"] = ents
+            head.pop("codex_ref", None)
+            head["codex_snapshot"] = self._make_codex_snapshot(session)
+            self.save_session(session)
+            return record
+
+    def delete_entity(self, entity_id: str, session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
+        """Remove an entity from the active session's Codex (and refresh head snapshot)."""
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            ents = dict(session.get("entities") or {})
+            target_key = entity_id if entity_id in ents else find_existing_entity_key(ents, name=entity_id)
+            if not target_key or target_key not in ents:
+                raise ValueError(f"Entity not found: {entity_id}")
+            removed_name = ents[target_key].get("name") or target_key
+            ents.pop(target_key, None)
+            session["entities"] = ents
+            head = self.current_head(session)
+            head.pop("codex_ref", None)
+            head["codex_snapshot"] = self._make_codex_snapshot(session)
+            self.save_session(session)
+            return {"removed_id": target_key, "removed_name": removed_name}
+
+    def delete_tree_node(self, node_id: str, session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
+        """Delete a World Tree node and all its descendants; safely re-anchor affected branches to parent."""
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            nodes = session.get("nodes") or {}
+            if node_id not in nodes:
+                raise ValueError(f"World Tree node not found: {node_id}")
+            target = nodes[node_id]
+            parent_id = target.get("parent")
+            if not parent_id or parent_id not in nodes:
+                raise ValueError("序幕根节点 (F0) 不可删除；如需重新开始请新建会话或删除整个存档。")
+
+            # Collect target + all descendants
+            to_delete: set[str] = {node_id}
+            changed = True
+            while changed:
+                changed = False
+                for nid, nobj in nodes.items():
+                    if nid not in to_delete and nobj.get("parent") in to_delete:
+                        to_delete.add(nid)
+                        changed = True
+
+            # Preserve codex snapshots for any surviving node whose codex_ref pointed into deleted subtree
+            for nid, nobj in nodes.items():
+                if nid not in to_delete and nobj.get("codex_ref") in to_delete:
+                    _, resolved = self._resolve_node_codex_snapshot(session, nobj)
+                    if isinstance(resolved, dict):
+                        nobj["codex_snapshot"] = copy.deepcopy(resolved)
+                        nobj.pop("codex_ref", None)
+
+            for nid in to_delete:
+                nodes.pop(nid, None)
+
+            # Re-anchor any branch whose head was inside the deleted subtree to parent_id
+            for bname, hid in list((session.get("branches") or {}).items()):
+                if hid in to_delete:
+                    session["branches"][bname] = parent_id
+
+            # Remove any SL save slots whose target node was deleted so load_slot can never corrupt the session
+            removed_saves: list[str] = []
+            for sname, sobj in list((session.get("saves") or {}).items()):
+                if isinstance(sobj, dict) and sobj.get("node_id") in to_delete:
+                    session["saves"].pop(sname, None)
+                    removed_saves.append(sname)
+
+            head = self.current_head(session)
+            self._restore_codex_from_node(session, head)
+            self.save_session(session)
+            return {
+                "deleted_count": len(to_delete),
+                "removed_saves": removed_saves,
+                "branch": session["active_branch"],
+                "head_id": head["id"],
+                "floor": head["floor"],
+            }
+
+    def search_memory(self, query: str, session_id: str | None = None, conv_id: str | None = None, top_k: int = 5) -> list[dict[str, Any]]:
+        session = self.get_session(session_id=session_id, conv_id=conv_id)
+        char = self.get_character(session["character_id"])
+        persona = self.get_persona(session["persona_id"])
+        chain = self.get_branch_chain(session)
+        hits = recall_older_floors(
+            chain=chain,
+            query_text=query,
+            exclude_recent=0,
+            top_k=top_k,
+            min_score=1.0,
+            entities=session.get("entities") or {},
+            raw_facts=session.get("key_facts") or [],
+        )
+        for h in hits:
+            h["speaker"] = char["name"] if h["role"] == "assistant" else persona["name"]
+        return hits
+
+    # ---- SL Save / Load / Rewind / Branch / Swipe ----
+
+    def _make_codex_snapshot(self, session: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "entities": copy.deepcopy(session.get("entities") or {}),
+            "player_profile": copy.deepcopy(self.ensure_player_profile(session)),
+            "scenario": copy.deepcopy(session.get("scenario")),
+        }
+
+    @staticmethod
+    def _resolve_node_codex_snapshot(
+        session: dict[str, Any], node: dict[str, Any] | None
+    ) -> tuple[str | None, dict[str, Any] | None]:
+        """Resolve a node's effective Codex snapshot (supports CoW `codex_ref` & user-node parent fallback)."""
+        nodes = session.get("nodes") or {}
+        cur = node
+        visited: set[str] = set()
+        while isinstance(cur, dict):
+            nid = str(cur.get("id") or "")
+            if nid in visited:
+                break
+            visited.add(nid)
+            snap = cur.get("codex_snapshot")
+            if isinstance(snap, dict):
+                return nid, snap
+            ref_id = cur.get("codex_ref")
+            if ref_id and ref_id in nodes:
+                cur = nodes[ref_id]
+                continue
+            # User nodes don't store snapshots; inherit from immediate parent assistant node
+            if cur.get("role") == "user" and cur.get("parent") in nodes:
+                cur = nodes[cur["parent"]]
+                continue
+            break
+        return None, None
+
+    def _attach_codex_snapshot(
+        self,
+        session: dict[str, Any],
+        node: dict[str, Any],
+        prev_node: dict[str, Any] | None,
+    ) -> None:
+        """Copy-on-Write Codex snapshot: store lightweight `codex_ref` if unchanged vs ancestor."""
+        snap = self._make_codex_snapshot(session)
+        ref_id, prev_snap = self._resolve_node_codex_snapshot(session, prev_node)
+        if prev_snap is not None and ref_id and prev_snap == snap:
+            node.pop("codex_snapshot", None)
+            node["codex_ref"] = ref_id
+        else:
+            node.pop("codex_ref", None)
+            node["codex_snapshot"] = snap
+
+    def _restore_codex_from_node(self, session: dict[str, Any], target_node: dict[str, Any]) -> None:
+        """Keep Codex (entities/player/scenario) strictly synchronized with the chosen World Tree node."""
+        _, snap = self._resolve_node_codex_snapshot(session, target_node)
+        if isinstance(snap, dict):
+            if isinstance(snap.get("entities"), dict):
+                session["entities"] = copy.deepcopy(snap["entities"])
+            if isinstance(snap.get("player_profile"), dict):
+                session["player_profile"] = copy.deepcopy(snap["player_profile"])
+            if snap.get("scenario") is not None:
+                session["scenario"] = copy.deepcopy(snap["scenario"])
+            return
+        # Legacy fallback for older nodes created before per-node codex snapshots:
+        # prune entities & events from floors strictly after target_node['floor']
+        t_floor = int(target_node.get("floor", 0))
+        cleaned_ents: dict[str, Any] = {}
+        for eid, ent in (session.get("entities") or {}).items():
+            ff = int(ent.get("first_floor", 0))
+            if ff > t_floor:
+                continue
+            ent_copy = copy.deepcopy(ent)
+            kept_evs = []
+            for ev in ent_copy.get("events") or []:
+                m = re.match(r"^F(\d+)\b", str(ev).strip())
+                if m and int(m.group(1)) > t_floor:
+                    continue
+                kept_evs.append(ev)
+            ent_copy["events"] = kept_evs
+            cleaned_ents[eid] = ent_copy
+        session["entities"] = cleaned_ents
+
+    def _find_node_at_floor(self, session: dict[str, Any], floor: int) -> dict[str, Any]:
+        chain = self.get_branch_chain(session)
+        for node in chain:
+            if node["floor"] == floor:
+                return node
+        raise ValueError(f"Floor {floor} not found in branch '{session['active_branch']}'")
+
+    def rewind(self, floor: int, session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            target = self._find_node_at_floor(session, floor)
+            session["branches"][session["active_branch"]] = target["id"]
+            self._restore_codex_from_node(session, target)
+            self.save_session(session)
+            return {"branch": session["active_branch"], "floor": target["floor"], "state": target["state"]}
+
+    def create_branch(self, branch_name: str, from_floor: int | None = None, session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            bname = slugify(branch_name)
+            if bname in session["branches"]:
+                raise ValueError(f"Branch already exists: {bname}")
+            target = (
+                self._find_node_at_floor(session, from_floor)
+                if from_floor is not None
+                else self.current_head(session)
+            )
+            session["branches"][bname] = target["id"]
+            session["active_branch"] = bname
+            self._restore_codex_from_node(session, target)
+            self.save_session(session)
+            return {"branch": bname, "floor": target["floor"], "state": target["state"]}
+
+    def checkout_branch(self, branch_name: str, session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            if branch_name not in session["branches"]:
+                raise ValueError(f"Unknown branch: {branch_name}. Available: {list(session['branches'])}")
+            session["active_branch"] = branch_name
+            head = self.current_head(session)
+            self._restore_codex_from_node(session, head)
+            self.save_session(session)
+            return {"branch": branch_name, "floor": head["floor"], "state": head["state"]}
+
+    def save_slot(self, slot_name: str, note: str = "", session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            head = self.current_head(session)
+            slot = {
+                "slot": slot_name,
+                "note": note,
+                "branch": session["active_branch"],
+                "node_id": head["id"],
+                "floor": head["floor"],
+                "memory_summary": session.get("memory_summary", ""),
+                "author_note": session.get("author_note", ""),
+                "state": copy.deepcopy(head.get("state") or {}),
+                "entities": copy.deepcopy(session.get("entities") or {}),
+                "player_profile": copy.deepcopy(self.ensure_player_profile(session)),
+                "scenario": copy.deepcopy(session.get("scenario")),
+                "saved_at": now_iso(),
+            }
+            session["saves"][slot_name] = slot
+            self.save_session(session)
+            return slot
+
+    def load_slot(self, slot_name: str, session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            if slot_name not in session["saves"]:
+                raise ValueError(f"Save slot not found: {slot_name}. Available: {list(session['saves'])}")
+            slot = session["saves"][slot_name]
+            target_nid = slot.get("node_id")
+            if not target_nid or target_nid not in (session.get("nodes") or {}):
+                raise ValueError(f"存档槽「{slot_name}」指向的楼层节点已被删除，无法读取（建议清理该旧存档槽）。")
+            session["active_branch"] = slot["branch"]
+            session["branches"][slot["branch"]] = target_nid
+            session["memory_summary"] = slot.get("memory_summary", "")
+            session["author_note"] = slot.get("author_note", "")
+            if "entities" in slot and isinstance(slot["entities"], dict):
+                session["entities"] = copy.deepcopy(slot["entities"])
+            if "player_profile" in slot and isinstance(slot["player_profile"], dict):
+                session["player_profile"] = copy.deepcopy(slot["player_profile"])
+            if "scenario" in slot and slot["scenario"] is not None:
+                session["scenario"] = copy.deepcopy(slot["scenario"])
+            self.save_session(session)
+            return slot
+
+    def select_swipe(self, index: int, session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            head = self.current_head(session)
+            swipes = head.get("swipes") or []
+            if index < 0 or index >= len(swipes):
+                raise ValueError(f"Swipe index {index} out of range (0..{len(swipes)-1})")
+            head["active_swipe"] = index
+            sw_choices = head.get("swipe_choices")
+            if isinstance(sw_choices, list) and index < len(sw_choices):
+                head["choices"] = list(sw_choices[index] or [])
+            sw_states = head.get("swipe_states")
+            if isinstance(sw_states, list) and index < len(sw_states) and isinstance(sw_states[index], dict):
+                head["state"] = copy.deepcopy(sw_states[index])
+            self.save_session(session)
+            return {"floor": head["floor"], "active_swipe": index, "content": swipes[index]}
+
+    def set_chapter_grounding(
+        self,
+        level: str,
+        session_id: str | None = None,
+        conv_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Set per-session chapter grounding level ('off' | 'compact' | 'rich')."""
+        norm = normalize_grounding_level(level)
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            session["chapter_grounding"] = norm
+            self.save_session(session)
+            return {"session_id": session["id"], "chapter_grounding": norm}
+
+    def count_syncable_scenario_acts(self, session: dict[str, Any]) -> int:
+        """Count how many new acts exist in the disk scenario template that aren't yet in this session."""
+        sid = session.get("scenario_id")
+        sc_cur = session.get("scenario")
+        if not sid or not isinstance(sc_cur, dict):
+            return 0
+        try:
+            tpl = self.get_scenario(str(sid))
+        except Exception:
+            return 0
+        cur_ids = {str(a.get("id") or "") for a in (sc_cur.get("acts") or []) if isinstance(a, dict)}
+        return sum(1 for a in (tpl.get("acts") or []) if isinstance(a, dict) and str(a.get("id") or "") not in cur_ids)
+
+    def sync_scenario_acts(
+        self,
+        session_id: str | None = None,
+        conv_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Non-destructively merge newly added acts & source_novel from the disk scenario template into an ongoing save."""
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            sc_id = session.get("scenario_id")
+            sc_cur = session.get("scenario")
+            if not sc_id or not isinstance(sc_cur, dict):
+                raise ValueError("当前剧场未绑定剧本，无法同步章节。")
+            tpl = self.get_scenario(str(sc_id))
+            cur_acts = list(sc_cur.get("acts") or [])
+            cur_ids = {str(a.get("id") or "") for a in cur_acts if isinstance(a, dict)}
+            has_active = any(isinstance(a, dict) and a.get("status") == "active" for a in cur_acts)
+
+            added = 0
+            for a in tpl.get("acts") or []:
+                if not isinstance(a, dict):
+                    continue
+                aid = str(a.get("id") or "")
+                if not aid or aid in cur_ids:
+                    continue
+                new_act = copy.deepcopy(a)
+                if not has_active:
+                    new_act["status"] = "active"
+                    has_active = True
+                else:
+                    new_act["status"] = "pending"
+                cur_acts.append(new_act)
+                cur_ids.add(aid)
+                added += 1
+
+            sc_cur["acts"] = cur_acts
+            if tpl.get("source_novel") and not sc_cur.get("source_novel"):
+                sc_cur["source_novel"] = tpl["source_novel"]
+            elif not sc_cur.get("source_novel"):
+                inferred = resolve_source_novel_id(self.root, sc_cur, scenario_id=str(sc_id))
+                if inferred:
+                    sc_cur["source_novel"] = inferred
+            if tpl.get("name"):
+                sc_cur["name"] = tpl["name"]
+            if tpl.get("summary"):
+                sc_cur["summary"] = tpl["summary"]
+            session["scenario"] = sc_cur
+            head = self.current_head(session)
+            head.pop("codex_ref", None)
+            head["codex_snapshot"] = self._make_codex_snapshot(session)
+            self.save_session(session)
+            return {
+                "session_id": session["id"],
+                "scenario_id": sc_id,
+                "added_acts": added,
+                "total_acts": len(cur_acts),
+                "source_novel": sc_cur.get("source_novel"),
+            }
+
+    def edit_floor(self, floor: int, new_content: str, session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
+        """Edit the active text of any floor in-place without destroying branches or swipes."""
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            node = self._find_node_at_floor(session, floor)
+            swipes = list(node.get("swipes") or [""])
+            idx = min(max(0, int(node.get("active_swipe", 0))), len(swipes) - 1)
+            swipes[idx] = new_content
+            node["swipes"] = swipes
+            node["edited_at"] = now_iso()
+            self.save_session(session)
+            return {"floor": floor, "role": node["role"], "content": new_content}
+
+    def add_cast_member(self, char_id: str, session_id: str | None = None, conv_id: str | None = None) -> list[str]:
+        """Invite an additional Character Card into the active group RP session."""
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            self.get_character(char_id)
+            cast = list(session.get("cast_ids") or [session["character_id"]])
+            if char_id not in cast:
+                cast.append(char_id)
+                session["cast_ids"] = cast
+                self.save_session(session)
+            return cast
+
+    def remove_cast_member(self, char_id: str, session_id: str | None = None, conv_id: str | None = None) -> list[str]:
+        """Remove a co-starring Character Card from the active group RP session (primary card stays)."""
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            if char_id == session["character_id"]:
+                raise ValueError("Cannot remove the primary character card of this session.")
+            cast = [c for c in (session.get("cast_ids") or [session["character_id"]]) if c != char_id]
+            session["cast_ids"] = cast
+            self.save_session(session)
+            return cast
+
+    def jump_to_node(self, node_id: str, session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
+        """Jump active branch head directly to any node ID on the World Tree."""
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            if node_id not in session["nodes"]:
+                raise ValueError(f"World Tree node not found: {node_id}")
+            node = session["nodes"][node_id]
+            for bname, head_id in session["branches"].items():
+                if head_id == node_id:
+                    session["active_branch"] = bname
+                    self._restore_codex_from_node(session, node)
+                    self.save_session(session)
+                    return {"branch": bname, "node_id": node_id, "floor": node["floor"], "state": node["state"]}
+            session["branches"][session["active_branch"]] = node_id
+            self._restore_codex_from_node(session, node)
+            self.save_session(session)
+            return {"branch": session["active_branch"], "node_id": node_id, "floor": node["floor"], "state": node["state"]}
+
+    def fork_from_node(self, branch_name: str, node_id: str, session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
+        """Fork a brand-new World Tree timeline branch starting from any historical node ID."""
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            if node_id not in session["nodes"]:
+                raise ValueError(f"World Tree node not found: {node_id}")
+            bname = slugify(branch_name)
+            if bname in session["branches"]:
+                raise ValueError(f"Branch already exists: {bname}")
+            node = session["nodes"][node_id]
+            session["branches"][bname] = node_id
+            session["active_branch"] = bname
+            self._restore_codex_from_node(session, node)
+            self.save_session(session)
+            return {"branch": bname, "node_id": node_id, "floor": node["floor"], "state": node["state"]}
+
+    def perform_check(
+        self,
+        action: str,
+        stat_name: str = "综合",
+        difficulty: int = DEFAULT_DC,
+        session_id: str | None = None,
+        conv_id: str | None = None,
+        save_pending: bool = True,
+    ) -> dict[str, Any]:
+        """Roll a true d100 attribute check using the active session's current RPG state."""
+        with self._store_lock():
+            state: dict[str, Any] = {}
+            player_profile: dict[str, Any] | None = None
+            is_wc = False
+            sess = None
+            try:
+                sess = self.get_session(session_id=session_id, conv_id=conv_id)
+                state = self.current_head(sess).get("state") or {}
+                player_profile = sess.get("player_profile")
+                char_tags: list[str] = []
+                try:
+                    char_tags = list((self.get_character(sess["character_id"]).get("tags")) or [])
+                except Exception:
+                    pass
+                is_wc = bool(sess.get("scenario_id") or ("世界卡" in char_tags))
+            except (RuntimeError, FileNotFoundError, KeyError, ValueError):
+                pass
+            bonus = extract_stat_bonus(
+                state,
+                stat_name,
+                player_profile=player_profile,
+                is_world_card=is_wc,
+            )
+            res = roll_check(action=action, stat_name=stat_name, stat_bonus=bonus, difficulty=difficulty)
+            if save_pending and sess is not None:
+                sess["pending_check"] = res
+                self.save_session(sess)
+            return res

@@ -1,0 +1,9 @@
+{
+  "id": "doctor",
+  "name": "博士",
+  "world": "明日方舟 · 泰拉",
+  "description": "罗德岛的战术指挥官，从切尔诺伯格石棺苏醒后失去了过去的记忆。常穿深色连帽风衣制服，平时温和可靠、思维缜密，关键时刻总能给出令人惊叹的战术破局；私下里偶尔会熬夜批文件、在凌晨四点用热水直接泡面，被干员们深深信赖着。",
+  "default_lorebooks": ["arknights_terra_core", "arknights_factions_nations"],
+  "default_preset": "arknights_story",
+  "tags": ["明日方舟", "罗德岛", "指挥官"]
+}

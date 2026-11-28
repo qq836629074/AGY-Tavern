@@ -1,0 +1,287 @@
+// AGY-Tavern: Universal AI Copilot Drawer (like Antigravity / DSH console for API mode)
+
+let COPILOT_OPEN = false;
+let COPILOT_STREAMING = false;
+let COPILOT_ABORT = null;
+let COPILOT_HISTORY = []; // [{role:'user'|'assistant', content:string, tools?:[], thinking?:string}]
+
+const COPILOT_TOOL_LABELS = {
+  get_overview: "读取酒馆全局概览",
+  read_item: "读取详情数据",
+  start_session: "开启新剧场存档",
+  switch_session: "切换当前存档",
+  delete_session: "删除存档",
+  update_session_state: "修改当前局状态/设置",
+  manage_tree: "操作世界树/SL存档",
+  edit_floor: "编辑楼层正文",
+  upsert_entity: "新增/更新图鉴角色",
+  delete_entity: "移出图鉴角色",
+  update_player_profile: "更新玩家档案",
+  save_character: "创建/编辑角色卡",
+  delete_character: "删除角色卡",
+  save_scenario: "创建/编辑剧本",
+  delete_scenario: "删除剧本",
+  save_lorebook: "创建/保存世界书",
+  upsert_lore_entry: "新增/更新世界书词条",
+  delete_lore_entry: "删除世界书词条",
+  delete_lorebook: "删除世界书",
+  save_directive: "新增/更新导演规则",
+  delete_directive: "删除导演规则",
+  save_persona: "创建/更新主角人设",
+  save_preset: "创建/更新文风预设",
+  delete_preset: "删除文风预设",
+  distill_novel: "API 蒸馏小说章节",
+};
+
+function syncCopilotVisibility() {
+  const fab = document.getElementById("copilotFab");
+  if (!fab) return;
+  const show = typeof isApiMode === "function" && isApiMode();
+  fab.style.display = show ? "inline-flex" : "none";
+  if (!show && COPILOT_OPEN) toggleCopilotDrawer(false);
+}
+
+function toggleCopilotDrawer(forceState = null) {
+  COPILOT_OPEN = forceState === null ? !COPILOT_OPEN : Boolean(forceState);
+  const drawer = document.getElementById("copilotDrawer");
+  const fab = document.getElementById("copilotFab");
+  if (fab) fab.classList.toggle("drawer-open", COPILOT_OPEN);
+  if (!drawer) return;
+  drawer.classList.toggle("open", COPILOT_OPEN);
+  if (COPILOT_OPEN) {
+    renderCopilotMessages();
+    setTimeout(() => document.getElementById("copilotInput")?.focus(), 80);
+  }
+}
+
+function clearCopilotChat() {
+  if (COPILOT_STREAMING) return;
+  COPILOT_HISTORY = [];
+  renderCopilotMessages();
+}
+
+function stopCopilotStream() {
+  if (COPILOT_ABORT) {
+    COPILOT_ABORT.abort();
+    COPILOT_ABORT = null;
+  }
+}
+
+function sendCopilotQuick(text) {
+  const inp = document.getElementById("copilotInput");
+  if (inp) inp.value = text;
+  sendCopilotMessage();
+}
+
+function _renderCopilotToolsHtml(tools) {
+  if (!tools || !tools.length) return "";
+  return `<div class="copilot-tools">${tools.map(t => {
+    const lbl = COPILOT_TOOL_LABELS[t.tool] || t.tool;
+    const stCls = t.status === "running" ? "gold" : t.ok ? "green" : "danger";
+    const icon = t.status === "running" ? "⏳" : t.ok ? "✅" : "❌";
+    const errNote = !t.ok && t.error ? `：${t.error}` : "";
+    const tip = t.detail ? ` title="${esc(t.detail)}"` : "";
+    return `<span class="tag ${stCls}"${tip}>${icon} ${esc(lbl)}${esc(errNote)}</span>`;
+  }).join("")}</div>`;
+}
+
+function _renderCopilotMsgBody(m, isUser) {
+  return isUser
+    ? esc(m.content).replace(/\n/g, "<br/>")
+    : (typeof renderRichProse === "function"
+      ? renderRichProse(m.content || (m.streaming ? "正在思考并操作酒馆…" : ""))
+      : esc(m.content || ""));
+}
+
+function renderCopilotMessages() {
+  const box = document.getElementById("copilotMsgs");
+  if (!box) return;
+  const prof = typeof getActiveApiProfile === "function" ? getActiveApiProfile() : null;
+  const sub = document.getElementById("copilotModelBadge");
+  if (sub) sub.textContent = prof?.model ? `⚡ ${prof.model}` : "未配置 API";
+
+  if (!COPILOT_HISTORY.length) {
+    box.innerHTML = `
+      <div class="copilot-welcome">
+        <div style="font-size:13px;font-weight:700;margin-bottom:6px;">🤖 你好！我是酒馆全能 AI 管家</div>
+        <div style="font-size:12px;color:var(--text-muted);line-height:1.6;">
+          全能侧边操控台：直接用自然语言吩咐我操作酒馆的任何功能——写角色卡、建剧本、补世界书、改规则、调好感、管图鉴、世界树回溯、蒸馏小说统统搞定！
+        </div>
+        <div class="copilot-chips">
+          <button class="btn sm" onclick="sendCopilotQuick('帮我创作一张精美的原创赛博朋克女黑客角色卡（带3个开局选项）')">✨ 创作一张新角色卡</button>
+          <button class="btn sm" onclick="sendCopilotQuick('查看当前激活存档的图鉴与状态，帮我总结一下现在的人物关系')">🧭 检查当前局状态与图鉴</button>
+          <button class="btn sm" onclick="sendCopilotQuick('帮我新增一条全局导演规则：对话自然口语化、杜绝套路化AI腔与重复比喻')">📌 新增一条防OOC规则</button>
+          <button class="btn sm" onclick="sendCopilotQuick('列出我导入的所有小说和剧本，告诉我接下来可以怎么玩')">📚 查看小说与剧本库</button>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  box.innerHTML = COPILOT_HISTORY.map((m, i) => {
+    const isUser = m.role === "user";
+    const isLive = Boolean(m.streaming);
+    const toolsHtml = isLive
+      ? `<div id="copilotLiveTools">${_renderCopilotToolsHtml(m.tools)}</div>`
+      : _renderCopilotToolsHtml(m.tools);
+    const thinkHtml = isLive
+      ? `<details id="copilotLiveThinkDet" class="copilot-think" style="display:${m.thinking ? "block" : "none"};"><summary id="copilotLiveThinkSum">🧠 思考过程（${(m.thinking || "").length} 字）</summary><div id="copilotLiveThinkBody">${esc(m.thinking || "")}</div></details>`
+      : (m.thinking
+        ? `<details class="copilot-think"><summary>🧠 思考过程（${m.thinking.length} 字）</summary><div>${esc(m.thinking)}</div></details>`
+        : "");
+    const bodyHtml = _renderCopilotMsgBody(m, isUser);
+    return `
+      <div class="copilot-msg ${isUser ? "user" : "assistant"}" data-idx="${i}">
+        ${thinkHtml}
+        ${toolsHtml}
+        <div class="copilot-msg-body"${isLive ? ' id="copilotLiveBody"' : ""}>${bodyHtml}${isLive ? '<span class="stream-cursor"></span>' : ""}</div>
+      </div>
+    `;
+  }).join("");
+  box.scrollTop = box.scrollHeight;
+}
+
+function _updateCopilotStreamingDom(msg, kind) {
+  const box = document.getElementById("copilotMsgs");
+  const nearBottom = box ? (box.scrollHeight - box.scrollTop - box.clientHeight) < 80 : true;
+  if (kind === "thinking") {
+    const det = document.getElementById("copilotLiveThinkDet");
+    const sum = document.getElementById("copilotLiveThinkSum");
+    const body = document.getElementById("copilotLiveThinkBody");
+    if (det && det.style.display === "none") det.style.display = "block";
+    if (sum) sum.textContent = `🧠 思考过程（${msg.thinking.length} 字）`;
+    if (body) body.textContent = msg.thinking;
+  } else if (kind === "tools") {
+    const wrap = document.getElementById("copilotLiveTools");
+    if (wrap) wrap.innerHTML = _renderCopilotToolsHtml(msg.tools);
+  } else if (kind === "delta") {
+    const body = document.getElementById("copilotLiveBody");
+    if (body) body.innerHTML = `${_renderCopilotMsgBody(msg, false)}<span class="stream-cursor"></span>`;
+  }
+  if (box && nearBottom) box.scrollTop = box.scrollHeight;
+}
+
+async function sendCopilotMessage() {
+  if (COPILOT_STREAMING) return;
+  const inp = document.getElementById("copilotInput");
+  const text = (inp?.value || "").trim();
+  if (!text) return;
+
+  const prof = typeof getActiveApiProfile === "function" ? getActiveApiProfile() : null;
+  const localFree = typeof isLocalNoKeyProfile === "function" ? isLocalNoKeyProfile(prof) : (prof && prof.id === "ollama_local");
+  if (!prof || !prof.model || (!prof.has_key && !localFree)) {
+    toast("请先在「🔌 API 接入」配置模型与 API Key");
+    toggleCopilotDrawer(false);
+    switchTab("api");
+    return;
+  }
+
+  const historyToSend = COPILOT_HISTORY
+    .filter(m => !m.streaming && (m.content || (m.tools && m.tools.length)))
+    .slice(-10)
+    .map(m => {
+      let c = String(m.content || "");
+      if (m.role === "assistant" && m.tools && m.tools.length) {
+        const tSummary = m.tools
+          .map(t => `${COPILOT_TOOL_LABELS[t.tool] || t.tool}${t.detail ? `(${t.detail.slice(0, 80)})` : ""}:${t.ok ? "成功" : "失败"}`)
+          .join("；");
+        c = `${c}\n（上轮实际工具记录：${tSummary}）`.trim();
+      }
+      return { role: m.role, content: c };
+    });
+
+  inp.value = "";
+  COPILOT_HISTORY.push({ role: "user", content: text });
+  const assistantMsg = { role: "assistant", content: "", thinking: "", tools: [], streaming: true };
+  COPILOT_HISTORY.push(assistantMsg);
+  COPILOT_STREAMING = true;
+  COPILOT_ABORT = new AbortController();
+  _updateCopilotControls();
+  renderCopilotMessages();
+
+  try {
+    let didMutate = false;
+    await streamSsePost(
+      "/api/llm/agent_stream",
+      { message: text, history: historyToSend },
+      ev => {
+        if (ev.type === "thinking") {
+          assistantMsg.thinking += ev.text || "";
+          _updateCopilotStreamingDom(assistantMsg, "thinking");
+        } else if (ev.type === "delta") {
+          assistantMsg.content += ev.text || "";
+          _updateCopilotStreamingDom(assistantMsg, "delta");
+        } else if (ev.type === "tool_start") {
+          const argBrief = ev.args ? JSON.stringify(ev.args).slice(0, 160) : "";
+          assistantMsg.tools.push({ tool: ev.tool, status: "running", ok: false, detail: argBrief });
+          _updateCopilotStreamingDom(assistantMsg, "tools");
+        } else if (ev.type === "tool_result") {
+          const item = [...assistantMsg.tools].reverse().find(x => x.tool === ev.tool && x.status === "running");
+          if (item) {
+            item.status = "done";
+            item.ok = Boolean(ev.ok);
+            item.error = ev.result?.error || "";
+          }
+          _updateCopilotStreamingDom(assistantMsg, "tools");
+          if (ev.ok && ev.tool !== "get_overview" && ev.tool !== "read_item") {
+            didMutate = true;
+            if (typeof refresh === "function") {
+              refresh(true).catch(() => {});
+            }
+          }
+        } else if (ev.type === "error") {
+          throw new Error(ev.error || "管家执行失败");
+        } else if (ev.type === "done") {
+          if (ev.mutated) didMutate = true;
+          if (typeof ev.reply === "string" && ev.reply.trim()) {
+            assistantMsg.content = ev.reply;
+          }
+        }
+      },
+      COPILOT_ABORT.signal
+    );
+
+    assistantMsg.streaming = false;
+    if (!assistantMsg.content && assistantMsg.tools.length) {
+      assistantMsg.content = "✅ 操作已执行完成！左侧界面已同步刷新。";
+    }
+    COPILOT_STREAMING = false;
+    COPILOT_ABORT = null;
+    _updateCopilotControls();
+    renderCopilotMessages();
+    if (didMutate && typeof refresh === "function") {
+      await refresh(true).catch(() => {});
+    }
+  } catch (err) {
+    assistantMsg.streaming = false;
+    const isAbort = err && err.name === "AbortError";
+    const errText = isAbort ? "⏹ 已停止本次执行。" : `❌ 执行出错：${err.message || err}`;
+    if (!assistantMsg.content) {
+      assistantMsg.content = errText;
+    } else {
+      assistantMsg.content += `\n\n${errText}`;
+    }
+    COPILOT_STREAMING = false;
+    COPILOT_ABORT = null;
+    _updateCopilotControls();
+    renderCopilotMessages();
+  }
+}
+
+function _updateCopilotControls() {
+  const sendBtn = document.getElementById("copilotSendBtn");
+  const stopBtn = document.getElementById("copilotStopBtn");
+  const fab = document.getElementById("copilotFab");
+  const bubble = document.getElementById("copilotMascotBubble");
+  if (sendBtn) sendBtn.style.display = COPILOT_STREAMING ? "none" : "inline-flex";
+  if (stopBtn) stopBtn.style.display = COPILOT_STREAMING ? "inline-flex" : "none";
+  if (fab) fab.classList.toggle("busy", COPILOT_STREAMING);
+  if (bubble) bubble.textContent = COPILOT_STREAMING ? "⚡ 正在操作酒馆…" : "✨ AI 管家";
+}
+
+function onCopilotKeydown(e) {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    sendCopilotMessage();
+  }
+}

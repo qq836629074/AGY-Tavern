@@ -1,0 +1,678 @@
+/* AGY-Tavern Direct LLM API Frontend Module (Full Streaming Chat & Provider Manager)
+ * Strictly active only when engine_mode === "api"; Antigravity mode remains 100% untouched.
+ */
+
+let API_STREAMING = false;
+let API_ABORT_CTRL = null;
+let API_STREAM_STATE = null; // { userText, text, thinking, thinkAutoClosed, diceCheck, model, asSwipe }
+let API_FAILED_DRAFT = "";
+let API_AUTO_SCROLL = true;
+let _API_SCROLL_BOUND = false;
+
+function isLocalNoKeyProfile(prof) {
+  if (!prof) return false;
+  if (prof.id === "ollama_local") return true;
+  const u = String(prof.base_url || "").toLowerCase();
+  return u.includes("127.0.0.1") || u.includes("localhost") || u.includes("[::1]");
+}
+
+/** Shared SSE POST stream reader reused by stage chat, AI Copilot, and novel distillation. */
+async function streamSsePost(url, payload, onEvent, signal = undefined) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload || {}),
+    signal,
+  });
+  if (!res.ok) {
+    let errMsg = `请求失败 (${res.status})`;
+    try {
+      const j = await res.json();
+      if (j && j.error) errMsg = j.error;
+    } catch {}
+    throw new Error(errMsg);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buf = "";
+  const emitBlock = rawEv => {
+    const line = rawEv.split(/\r?\n/).find(l => l.startsWith("data:"));
+    if (!line) return;
+    let ev = null;
+    try {
+      ev = JSON.parse(line.slice(5).trim());
+    } catch {
+      return;
+    }
+    if (ev && onEvent) onEvent(ev);
+  };
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) {
+      buf += decoder.decode();
+      if (buf.trim()) emitBlock(buf);
+      break;
+    }
+    buf += decoder.decode(value, { stream: true });
+    const parts = buf.split(/\r?\n\r?\n/);
+    buf = parts.pop() || "";
+    for (const rawEv of parts) emitBlock(rawEv);
+  }
+}
+
+function _bindApiScrollListener() {
+  if (_API_SCROLL_BOUND) return;
+  const vb = document.getElementById("viewBody");
+  if (!vb) return;
+  _API_SCROLL_BOUND = true;
+  vb.addEventListener("wheel", e => {
+    if (API_STREAMING && e.deltaY < 0) API_AUTO_SCROLL = false;
+  }, { passive: true });
+  vb.addEventListener("touchstart", () => {
+    if (API_STREAMING) API_AUTO_SCROLL = false;
+  }, { passive: true });
+  vb.addEventListener("scroll", () => {
+    if (!API_STREAMING) return;
+    const dist = vb.scrollHeight - vb.scrollTop - vb.clientHeight;
+    if (dist > 45) API_AUTO_SCROLL = false;
+    else if (dist <= 20) API_AUTO_SCROLL = true;
+  }, { passive: true });
+}
+
+function isApiMode() {
+  return Boolean(DATA && DATA.api_config && DATA.api_config.engine_mode === "api");
+}
+
+function getActiveApiProfile() {
+  const cfg = DATA && DATA.api_config;
+  if (!cfg || !(cfg.profiles || []).length) return null;
+  return cfg.profiles.find(p => p.id === cfg.active_profile) || cfg.profiles[0];
+}
+
+function isDeepSeekProfile(prof) {
+  if (!prof) return false;
+  const u = String(prof.base_url || "").toLowerCase();
+  return u.includes("api.deepseek.com") || u.includes("://deepseek.com");
+}
+
+function getDeepSeekPeakStatus(now = new Date()) {
+  // DeepSeek official 2026 Beijing Time (UTC+8) schedule:
+  // Peak (100%): Mon-Fri 09:00-12:00 & 14:00-18:00 | Off-peak (50%): all other times + weekends/CN holidays
+  const bj = new Date(now.getTime() + 8 * 3600 * 1000);
+  const dow = bj.getUTCDay(); // 0=Sun .. 6=Sat
+  const mins = bj.getUTCHours() * 60 + bj.getUTCMinutes();
+  const isWeekday = dow >= 1 && dow <= 5;
+  const inMorningPeak = isWeekday && mins >= 540 && mins < 720;   // 09:00-12:00
+  const inAfternoonPeak = isWeekday && mins >= 840 && mins < 1080; // 14:00-18:00
+  const isPeak = inMorningPeak || inAfternoonPeak;
+
+  let remMins = 0;
+  let nextLabel = "";
+  if (inMorningPeak) {
+    remMins = 720 - mins;
+    nextLabel = "闲时";
+  } else if (inAfternoonPeak) {
+    remMins = 1080 - mins;
+    nextLabel = "闲时";
+  } else if (isWeekday && mins < 540) {
+    remMins = 540 - mins;
+    nextLabel = "峰时";
+  } else if (isWeekday && mins < 840) {
+    remMins = 840 - mins;
+    nextLabel = "峰时";
+  } else {
+    // Weekday >= 18:00 or weekend -> next weekday 09:00
+    let daysUntilMonOrNext = 1;
+    if (dow === 5) daysUntilMonOrNext = 3;      // Fri evening -> Mon 09:00
+    else if (dow === 6) daysUntilMonOrNext = 2; // Sat -> Mon 09:00
+    else if (dow === 0) daysUntilMonOrNext = 1; // Sun -> Mon 09:00
+    remMins = (daysUntilMonOrNext * 1440 - mins) + 540;
+    nextLabel = "峰时";
+  }
+
+  const hh = Math.floor(remMins / 60);
+  const mm = remMins % 60;
+  const cd = hh >= 24 ? `${Math.floor(hh / 24)}天${hh % 24}h` : hh > 0 ? `${hh}h${mm}m` : `${mm}m`;
+  const shortLabel = isPeak ? `🔥 峰时原价 · 距${nextLabel} ${cd}` : `🌙 闲时 5折 · 距${nextLabel} ${cd}`;
+  const cls = isPeak ? "gold" : "green";
+  const tooltip =
+    "DeepSeek 官方峰谷计费（北京时间 UTC+8）：\n" +
+    "• 峰时（原价）：周一至周五 09:00-12:00、14:00-18:00\n" +
+    "• 闲时（半价 5折）：工作日其余全部时段 + 周末全天（法定节假日亦全天闲时）";
+  return { isPeak, shortLabel, cls, tooltip };
+}
+
+function renderDeepSeekPeakBadge(prof) {
+  if (!isDeepSeekProfile(prof)) return "";
+  const st = getDeepSeekPeakStatus();
+  return `<span class="tag ${st.cls} ds-peak-badge" title="${esc(st.tooltip)}">${esc(st.shortLabel)}</span>`;
+}
+
+if (!window._DS_PEAK_TIMER) {
+  window._DS_PEAK_TIMER = setInterval(() => {
+    const badges = document.querySelectorAll(".ds-peak-badge");
+    if (!badges.length) return;
+    const st = getDeepSeekPeakStatus();
+    badges.forEach(el => {
+      el.textContent = st.shortLabel;
+      el.title = st.tooltip;
+      el.classList.remove("gold", "green");
+      el.classList.add(st.cls);
+    });
+  }, 30000);
+}
+
+function renderRichProse(raw) {
+  // XSS-safe lightweight Markdown rendering for full-length API story prose
+  let s = esc(raw || "");
+  s = s.replace(/^&gt;\s?(.*)$/gm, "<blockquote>$1</blockquote>");
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+  return s;
+}
+
+async function setEngineMode(mode) {
+  if (API_STREAMING) {
+    toast("请先等待当前生成完成或点击停止生成");
+    return;
+  }
+  await api("/api/llm/mode", { mode });
+  toast(mode === "api"
+    ? "⚡ 已切换为 API 直连模式：聊天框已解锁完整流式输入与输出！"
+    : "🌌 已切回 Antigravity 反重力模式（原版同步工作流）");
+  await refresh(true);
+}
+
+async function selectApiProfile(pid) {
+  await api("/api/llm/profile/select", { id: pid });
+  const p = (DATA?.api_config?.profiles || []).find(x => x.id === pid);
+  toast(`已切换 API 方案：${p ? p.name : pid}`);
+  await refresh(true);
+}
+
+async function setApiReasoningEffort(effort) {
+  await api("/api/llm/profile/effort", { reasoning_effort: effort });
+  toast(effort ? `🧠 已将思考强度切换为：${effort}` : "🧠 已切回模型默认思考强度");
+  await refresh(true);
+}
+
+function renderApiActionDock(dock, sess) {
+  const cfg = DATA.api_config || { profiles: [] };
+  const prof = getActiveApiProfile();
+  let prevDraft = document.getElementById("apiChatInput")?.value || "";
+  if (!prevDraft && API_FAILED_DRAFT) {
+    prevDraft = API_FAILED_DRAFT;
+    API_FAILED_DRAFT = "";
+  }
+  const profOpts = (cfg.profiles || [])
+    .map(p => `<option value="${esc(p.id)}" ${prof && p.id === prof.id ? "selected" : ""}>⚡ ${esc(p.name)} (${esc(p.model)})</option>`)
+    .join("");
+  const curEffort = String((prof && prof.reasoning_effort) || "");
+  const isGlm53 = /^glm-5\.3/i.test(String((prof && prof.model) || ""));
+  const effortChoices = isGlm53
+    ? [
+        ["", "🧠 思考:默认(max)"],
+        ["low", "🧠 思考:low(轻度)"],
+        ["high", "🧠 思考:high(增强)"],
+        ["max", "🧠 思考:max(深度)"],
+      ]
+    : [
+        ["", "🧠 思考:默认"],
+        ["none", "🧠 思考:关(none)"],
+        ["low", "🧠 思考:low(快)"],
+        ["medium", "🧠 思考:medium"],
+        ["high", "🧠 思考:high"],
+        ["max", "🧠 思考:max"],
+      ];
+  const effectiveEffort = isGlm53 && (curEffort === "medium" ? "high" : curEffort === "none" ? "low" : curEffort);
+  const effortOpts = effortChoices
+    .map(([val, lbl]) => `<option value="${val}" ${(isGlm53 ? effectiveEffort : curEffort) === val ? "selected" : ""}>${lbl}</option>`)
+    .join("");
+  const keyWarn = prof && !prof.has_key && !isLocalNoKeyProfile(prof)
+    ? `<span class="tag" style="color:var(--gold);border-color:rgba(234,185,109,0.45);cursor:pointer;" onclick="switchTab('api')">⚠️ 尚未填写 API Key，点此配置</span>`
+    : `<span class="tag green">● API 直连就绪 · ${esc(prof ? prof.model : "未配置")}</span>`;
+
+  dock.innerHTML = `
+    <div class="api-composer">
+      <div class="api-composer-box">
+        <textarea id="apiChatInput" rows="2" ${API_STREAMING ? "disabled" : ""} placeholder="输入你的台词、动作或剧情推进（Enter 直接发送，Shift+Enter 换行）..." onkeydown="handleApiInputKey(event)">${esc(prevDraft)}</textarea>
+        ${API_STREAMING
+          ? `<button class="btn danger" style="height:44px;padding:0 16px;flex-shrink:0;" onclick="stopApiStream()">⏹ 停止生成</button>`
+          : `<button class="btn primary" style="height:44px;padding:0 18px;flex-shrink:0;" onclick="sendApiMessage()">🚀 发送</button>`}
+      </div>
+      <div class="api-composer-bar">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          ${keyWarn}
+          ${renderDeepSeekPeakBadge(prof)}
+          ${sess.dice_enabled ? `<span class="tag accent">🎲 后台自动掷骰:开</span>` : ""}
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <select title="快速调节推理模型思考强度（GLM-5 / o3 等支持；普通模型选默认）" style="padding:3px 7px;font-size:11.5px;" onchange="setApiReasoningEffort(this.value)">${effortOpts}</select>
+          <select style="max-width:220px;padding:3px 8px;font-size:11.5px;" onchange="selectApiProfile(this.value)">${profOpts}</select>
+          <button class="btn sm" onclick="switchTab('api')">🔌 API 设置</button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function handleApiInputKey(e) {
+  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+    e.preventDefault();
+    sendApiMessage();
+  }
+}
+
+function renderStreamingBubblesHtml(sess) {
+  if (!API_STREAM_STATE) return "";
+  const st = API_STREAM_STATE;
+  const userCard = !st.asSwipe ? `
+    <article class="msg-card user">
+      <div class="msg-head">
+        <div class="msg-speaker">
+          <div class="avatar">👤</div>
+          <span>${esc(sess.persona_name || "旅人")}</span>
+          <span class="tag">发送中</span>
+        </div>
+      </div>
+      <div class="msg-body">${esc(st.userText)}</div>
+    </article>
+  ` : "";
+
+  const avatarHtml = sess.character_avatar
+    ? `<img class="avatar" src="${esc(sess.character_avatar)}" />`
+    : `<div class="avatar">✦</div>`;
+  const chk = st.diceCheck;
+  const checkBadge = chk
+    ? `<span class="tag ${esc(chk.color || "gold")}">🎲 ${esc(chk.emoji || "")}${esc(chk.label)} (${chk.total}/${chk.difficulty} · ${esc(chk.stat_name)})</span>`
+    : "";
+  const hasThink = Boolean(st.thinking);
+  const thinkHtml = `
+    <details id="apiThinkDetails" style="display:${hasThink ? "block" : "none"};margin-bottom:8px;padding:6px 10px;border-radius:8px;background:rgba(155,135,245,0.08);border:1px dashed var(--border);font-size:12px;color:var(--text-muted);">
+      <summary id="apiThinkSummary" style="cursor:pointer;color:var(--accent);">🧠 深度思考${st.text ? "已完成" : "中…"}（${(st.thinking || "").length} 字，点击展开查看）</summary>
+      <div id="apiThinkText" style="margin-top:6px;white-space:pre-wrap;line-height:1.55;max-height:180px;overflow-y:auto;">${esc(st.thinking || "")}</div>
+    </details>
+  `;
+  const proseHtml = st.text
+    ? `${renderRichProse(st.text)}${st.syncingMeta ? "" : '<span class="stream-cursor"></span>'}`
+    : `<span style="color:var(--text-muted);">${hasThink ? "思考完成后即将输出正文……" : "正在连接模型并构思剧情……"}</span><span class="stream-cursor"></span>`;
+  const liveChoicesHtml = _renderLiveStreamChoicesHtml(st);
+
+  return `
+    ${userCard}
+    <article class="msg-card assistant streaming" id="apiStreamingCard">
+      <div class="msg-head">
+        <div class="msg-speaker">
+          ${avatarHtml}
+          <span>${esc(sess.character_name)}</span>
+          <span class="tag green">⚡ ${esc(st.model || "API")} 生成中</span>
+          ${checkBadge}
+        </div>
+      </div>
+      <div class="msg-body" id="apiStreamingBody">
+        ${thinkHtml}
+        <div id="apiProseText">${proseHtml}</div>
+      </div>
+      <div id="apiStreamingChoices">${liveChoicesHtml}</div>
+    </article>
+  `;
+}
+
+function _renderLiveStreamChoicesHtml(st) {
+  if (!st) return "";
+  const doneList = Array.isArray(st.choices) ? st.choices : [];
+  const partial = String(st.partialChoice || "").trim();
+  if (doneList.length || partial) {
+    const doneHtml = doneList
+      .map(ch => `<button class="choice-chip" disabled style="opacity:0.9;">⚡ ${esc(String(ch).replace(/\*\*|__/g, "").trim())}</button>`)
+      .join("");
+    const partHtml = partial
+      ? `<button class="choice-chip" disabled style="opacity:0.78;">⚡ ${esc(partial.replace(/\*\*|__/g, "").trim())}<span class="stream-cursor"></span></button>`
+      : "";
+    const headTxt = st.choicesComplete
+      ? "⚡ 行动选项（状态同步收尾中…）"
+      : "⚡ 行动选项（正在流式生成…）";
+    return `
+      <div class="msg-choices">
+        <div class="msg-choices-head">${headTxt}</div>
+        <div class="choice-row">${doneHtml}${partHtml}</div>
+      </div>
+    `;
+  }
+  if (st.syncingMeta) {
+    return `<div class="msg-choices"><div class="msg-choices-head" style="color:var(--text-muted);">✨ 正文已就绪，正在弹出行动选项…</div></div>`;
+  }
+  return "";
+}
+
+function _updateStreamingBubbleDom(kind = "delta") {
+  const st = API_STREAM_STATE;
+  if (!st) return;
+
+  if (kind === "thinking") {
+    const det = document.getElementById("apiThinkDetails");
+    const sum = document.getElementById("apiThinkSummary");
+    const txt = document.getElementById("apiThinkText");
+    if (det && det.style.display === "none") det.style.display = "block";
+    if (sum) sum.textContent = `🧠 深度思考中…（${st.thinking.length} 字，点击展开查看）`;
+    if (txt) txt.textContent = st.thinking;
+    return;
+  }
+
+  if (kind === "meta" || kind === "choices") {
+    const proseEl = document.getElementById("apiProseText");
+    if (proseEl && st.text) proseEl.innerHTML = renderRichProse(st.text);
+    const chEl = document.getElementById("apiStreamingChoices");
+    if (chEl) chEl.innerHTML = _renderLiveStreamChoicesHtml(st);
+    if (API_AUTO_SCROLL) {
+      const viewBody = document.getElementById("viewBody");
+      if (viewBody) viewBody.scrollTop = viewBody.scrollHeight;
+    }
+    return;
+  }
+
+  const proseEl = document.getElementById("apiProseText");
+  if (proseEl) {
+    proseEl.innerHTML = `${renderRichProse(st.text)}<span class="stream-cursor"></span>`;
+  }
+  if (st.thinking && !st.thinkAutoClosed) {
+    st.thinkAutoClosed = true;
+    const sum = document.getElementById("apiThinkSummary");
+    if (sum) sum.textContent = `🧠 深度思考已完成（${st.thinking.length} 字，点击展开查看）`;
+  }
+  if (API_AUTO_SCROLL) {
+    const viewBody = document.getElementById("viewBody");
+    if (viewBody) viewBody.scrollTop = viewBody.scrollHeight;
+  }
+}
+
+async function sendApiChoice(idx) {
+  const ch = (DATA?.active_session?.latest_choices || [])[idx];
+  if (!ch) return;
+  await sendApiMessage(ch, false);
+}
+
+async function regenerateLastSwipeApi() {
+  if (API_STREAMING) return;
+  await sendApiMessage("", true);
+}
+
+function stopApiStream() {
+  if (API_ABORT_CTRL) {
+    API_ABORT_CTRL.abort();
+    API_ABORT_CTRL = null;
+  }
+}
+
+async function sendApiMessage(overrideText = null, asSwipe = false) {
+  if (API_STREAMING) return;
+  const sess = DATA?.active_session;
+  if (!sess) return toast("请先在「角色卡库」或「剧本库」开启一局剧场");
+
+  const inp = document.getElementById("apiChatInput");
+  const text = overrideText !== null ? String(overrideText).trim() : (inp ? inp.value.trim() : "");
+  if (!asSwipe && !text) return toast("请输入要发送的内容");
+
+  const prof = getActiveApiProfile();
+  if (!prof || !prof.model) {
+    toast("请先在「🔌 API 接入」配置模型与密钥");
+    switchTab("api");
+    return;
+  }
+
+  if (inp && overrideText === null) inp.value = "";
+  _bindApiScrollListener();
+  API_AUTO_SCROLL = true;
+  API_STREAMING = true;
+  API_ABORT_CTRL = new AbortController();
+  API_STREAM_STATE = {
+    userText: text,
+    text: "",
+    thinking: "",
+    thinkAutoClosed: false,
+    syncingMeta: false,
+    choices: [],
+    partialChoice: "",
+    choicesComplete: false,
+    diceCheck: null,
+    model: prof.model,
+    asSwipe: Boolean(asSwipe),
+  };
+
+  renderStage();
+  renderActionDock();
+  const vb = document.getElementById("viewBody");
+  if (vb) vb.scrollTop = vb.scrollHeight;
+
+  try {
+    await streamSsePost(
+      "/api/llm/chat_stream",
+      {
+        message: text,
+        as_swipe: Boolean(asSwipe),
+        profile_id: prof.id,
+      },
+      ev => {
+        if (ev.type === "dice") {
+          API_STREAM_STATE.diceCheck = ev.check;
+          renderStage();
+        } else if (ev.type === "thinking") {
+          API_STREAM_STATE.thinking += ev.text || "";
+          _updateStreamingBubbleDom("thinking");
+        } else if (ev.type === "delta") {
+          API_STREAM_STATE.text += ev.text || "";
+          _updateStreamingBubbleDom("delta");
+        } else if (ev.type === "meta_syncing") {
+          API_STREAM_STATE.syncingMeta = true;
+          _updateStreamingBubbleDom("meta");
+        } else if (ev.type === "choices") {
+          API_STREAM_STATE.syncingMeta = true;
+          API_STREAM_STATE.choices = Array.isArray(ev.choices) ? ev.choices : [];
+          API_STREAM_STATE.partialChoice = String(ev.partial || "");
+          API_STREAM_STATE.choicesComplete = Boolean(ev.complete);
+          _updateStreamingBubbleDom("choices");
+        } else if (ev.type === "error") {
+          throw new Error(ev.error || "API 生成出错");
+        } else if (ev.type === "done") {
+          // Final prose committed cleanly on backend
+        }
+      },
+      API_ABORT_CTRL.signal
+    );
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      toast("已停止生成");
+    } else {
+      toast("API 调用失败：" + (err?.message || String(err)));
+      if (!asSwipe && text) API_FAILED_DRAFT = text;
+    }
+  } finally {
+    API_STREAMING = false;
+    API_ABORT_CTRL = null;
+    API_STREAM_STATE = null;
+    await refresh(true);
+  }
+}
+
+/* ---- API Config Page ---- */
+function renderApiSettings() {
+  const body = document.getElementById("viewBody");
+  const cfg = DATA.api_config || { engine_mode: "antigravity", active_profile: "", profiles: [] };
+  const mode = cfg.engine_mode || "antigravity";
+  const profiles = cfg.profiles || [];
+  const provLabels = {
+    openai_compat: "OpenAI 兼容（DeepSeek / 中转 / Ollama / OpenRouter）",
+    gemini: "Google Gemini 原生 REST",
+    anthropic: "Claude / Anthropic 原生",
+  };
+
+  body.innerHTML = `
+    <div style="display:flex;flex-direction:column;gap:16px;max-width:980px;">
+      <div class="panel-box" style="border-color:${mode === "api" ? "rgba(90,210,157,0.48)" : "rgba(155,135,245,0.45)"};">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;">
+          <div>
+            <div style="font-size:15px;font-weight:700;margin-bottom:4px;">
+              ${mode === "api" ? "⚡ 当前运行模式：API 直连满血前端" : "🌌 当前运行模式：Antigravity 反重力协同（默认）"}
+            </div>
+            <div style="font-size:12.5px;color:var(--text-muted);line-height:1.6;">
+              ${mode === "api"
+                ? "剧场大厅已解锁满血多行聊天框、SSE 逐字流式长文输出、点击选项直发与一键重生成 Swipe，并自动联动世界书/状态栏/角色图鉴；反重力端原有工作流完全不受影响。"
+                : "当前使用 Antigravity 对话框驱动剧情、网页端作为实时状态控制台。随时可一键切至「⚡ API 直连」，让网页端变身独立满血酒馆！"}
+            </div>
+          </div>
+          <div style="display:flex;gap:8px;flex-shrink:0;">
+            <button class="btn ${mode === "antigravity" ? "primary" : ""}" onclick="setEngineMode('antigravity')">🌌 反重力模式</button>
+            <button class="btn ${mode === "api" ? "primary" : ""}" onclick="setEngineMode('api')">⚡ API 直连模式</button>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <h3 style="font-size:14px;margin:0;">🔌 已保存的 API 接入方案（密钥独立保存在 data/api_config.json，绝不写入存档）</h3>
+          <button class="btn sm primary" onclick="openApiProfileModal(null)">＋ 新增 API 方案</button>
+        </div>
+        <div class="card-grid">
+          ${profiles.map(p => {
+            const isAct = p.id === cfg.active_profile;
+            return `
+              <div class="api-profile-card ${isAct ? "active" : ""}">
+                <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+                  <div>
+                    <div style="font-weight:700;font-size:14.5px;">${esc(p.name)} ${isAct ? `<span class="tag green">当前激活</span>` : ""} ${renderDeepSeekPeakBadge(p)}</div>
+                    <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">${esc(provLabels[p.provider] || p.provider)}</div>
+                  </div>
+                </div>
+                <div style="font-size:12px;color:#cfd2e8;display:flex;flex-direction:column;gap:3px;">
+                  <div><span style="color:var(--text-muted);">接口地址：</span><code style="font-size:11.5px;word-break:break-all;">${esc(p.base_url)}</code></div>
+                  <div><span style="color:var(--text-muted);">模型名称：</span><strong>${esc(p.model)}</strong></div>
+                  <div><span style="color:var(--text-muted);">API Key：</span>${p.has_key ? `<span class="tag green">✓ ${esc(p.api_key_masked)}</span>` : `<span class="tag gold">未填写</span>`}</div>
+                  <div style="color:var(--text-muted);font-size:11.5px;">Temp ${p.temperature} · MaxTokens ${p.max_tokens} · 上下文 ${p.context_turns} 轮${p.reasoning_effort ? ` · 思考:${esc(p.reasoning_effort)}` : ""} · ${p.enable_meta_sync ? "自动状态同步✓" : "纯文本模式"}</div>
+                </div>
+                <div style="display:flex;gap:6px;margin-top:auto;padding-top:6px;flex-wrap:wrap;">
+                  ${isAct
+                    ? `<button class="btn sm" onclick="quickTestApiProfile('${escJs(p.id)}')">⚡ 测试连通</button>`
+                    : `<button class="btn sm primary" onclick="selectApiProfile('${escJs(p.id)}')">✓ 设为当前方案</button>`}
+                  <button class="btn sm" onclick="openApiProfileModal('${escJs(p.id)}')">✏️ 配置</button>
+                  ${profiles.length > 1 ? `<button class="btn sm danger" onclick="deleteApiProfile('${escJs(p.id)}')">✕</button>` : ""}
+                </div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function openApiProfileModal(pid) {
+  const list = DATA?.api_config?.profiles || [];
+  const p = pid ? list.find(x => x.id === pid) : null;
+  document.getElementById("apTitle").textContent = p ? `🔌 编辑 API 方案：${p.name}` : "🔌 新增 API 接入方案";
+  document.getElementById("apId").value = p ? p.id : "";
+  document.getElementById("apName").value = p ? p.name : "";
+  document.getElementById("apProvider").value = p ? (p.provider || "openai_compat") : "openai_compat";
+  document.getElementById("apBaseUrl").value = p ? (p.base_url || "") : "https://api.openai.com/v1";
+  document.getElementById("apKey").value = "";
+  document.getElementById("apKey").placeholder = p && p.has_key ? `已保存密钥 (${p.api_key_masked})，留空则保持不变` : "粘贴你的 sk-... 或 API Key";
+  document.getElementById("apModel").value = p ? (p.model || "") : "";
+  document.getElementById("apTemp").value = p ? String(p.temperature ?? 0.85) : "0.85";
+  document.getElementById("apMaxTokens").value = p ? String(p.max_tokens ?? 6144) : "6144";
+  document.getElementById("apCtxTurns").value = p ? String(p.context_turns ?? 16) : "16";
+  document.getElementById("apEffort").value = p ? String(p.reasoning_effort || "") : "";
+  document.getElementById("apMetaSync").checked = p ? Boolean(p.enable_meta_sync ?? true) : true;
+  document.getElementById("apModelList").innerHTML = "";
+  document.getElementById("apTestOut").textContent = "";
+  openModal("apiProfileModal");
+}
+
+function onApiProviderChange() {
+  const prov = document.getElementById("apProvider").value;
+  const urlEl = document.getElementById("apBaseUrl");
+  const cur = urlEl.value.trim();
+  const defaults = {
+    openai_compat: "https://api.openai.com/v1",
+    gemini: "https://generativelanguage.googleapis.com/v1beta",
+    anthropic: "https://api.anthropic.com/v1",
+  };
+  if (!cur || Object.values(defaults).includes(cur)) {
+    urlEl.value = defaults[prov] || defaults.openai_compat;
+  }
+}
+
+function _collectApiModalPayload() {
+  return {
+    id: document.getElementById("apId").value.trim() || undefined,
+    name: document.getElementById("apName").value.trim(),
+    provider: document.getElementById("apProvider").value,
+    base_url: document.getElementById("apBaseUrl").value.trim(),
+    api_key: document.getElementById("apKey").value.trim(),
+    model: document.getElementById("apModel").value.trim(),
+    temperature: Number(document.getElementById("apTemp").value || 0.85),
+    max_tokens: Number(document.getElementById("apMaxTokens").value || 6144),
+    context_turns: Number(document.getElementById("apCtxTurns").value || 16),
+    reasoning_effort: document.getElementById("apEffort").value || "",
+    enable_meta_sync: document.getElementById("apMetaSync").checked,
+    activate: true,
+  };
+}
+
+async function submitApiProfileModal() {
+  const payload = _collectApiModalPayload();
+  if (!payload.name || !payload.base_url || !payload.model) {
+    return toast("请填写配置名称、Base URL 和模型名称");
+  }
+  await api("/api/llm/profile/save", payload);
+  closeModal("apiProfileModal");
+  toast(`已保存并激活 API 方案：${payload.name}`);
+  await refresh(true);
+}
+
+async function fetchModelsInModal() {
+  const out = document.getElementById("apTestOut");
+  out.textContent = "正在拉取可用模型列表……";
+  try {
+    const res = await api("/api/llm/models", _collectApiModalPayload());
+    const models = res.models || [];
+    if (!models.length) {
+      out.textContent = "未返回模型列表，请手动填写模型名。";
+      return;
+    }
+    const sel = document.getElementById("apModelList");
+    sel.innerHTML = `<select style="width:100%;" onchange="if(this.value)document.getElementById('apModel').value=this.value">
+      <option value="">—— 拉取到 ${models.length} 个模型，点选填入 ——</option>
+      ${models.map(m => `<option value="${esc(m)}">${esc(m)}</option>`).join("")}
+    </select>`;
+    out.textContent = `✓ 成功拉取 ${models.length} 个模型`;
+  } catch (e) {
+    out.textContent = `拉取失败：${e.message}`;
+  }
+}
+
+async function testApiInModal() {
+  const out = document.getElementById("apTestOut");
+  out.textContent = "正在测试连通性……";
+  try {
+    const res = await api("/api/llm/test", _collectApiModalPayload());
+    out.textContent = `✅ 连接成功（${res.model}）：${res.reply}`;
+  } catch (e) {
+    out.textContent = `❌ 连接失败：${e.message}`;
+  }
+}
+
+async function quickTestApiProfile(pid) {
+  toast("正在测试 API 连通性……");
+  try {
+    const res = await api("/api/llm/test", { id: pid });
+    toast(`✅ 连接成功（${res.model}）：${res.reply.slice(0, 30)}`);
+  } catch (e) {
+    toast(`❌ 测试失败：${e.message}`);
+  }
+}
+
+async function deleteApiProfile(pid) {
+  if (!confirm("确定删除这个 API 方案吗？")) return;
+  await api("/api/llm/profile/delete", { id: pid });
+  toast("已删除 API 方案");
+  await refresh(true);
+}

@@ -1,0 +1,2444 @@
+let DATA = null;
+let ACTIVE_TAB = "stage";
+let CODEX_SUBTAB = "player";
+let SELECTED_NOVEL_ID = null;
+let LAST_HASH = "";
+let LAST_ETAG = "";
+let IS_REFRESHING = false;
+let SHOW_THOUGHT = true;
+let EDITING_FLOOR = null;
+let SELECTED_TREE_NODE = null;
+const TAB_SCROLL = {};
+let LAST_STAGE_KEY = "";
+let LAST_STAGE_MSG_COUNT = 0;
+let STAGE_SHOW_ALL_FLOORS = false;
+let STAGE_WINDOW_KEY = "";
+
+function captureScrollState() {
+  const body = document.getElementById("viewBody");
+  const ins = document.getElementById("inspector");
+  const sl = document.getElementById("sessionList");
+  const treeWrap = body ? body.querySelector(".tree-canvas-wrap") : null;
+  const treeDetail = body ? body.querySelector(".tree-detail") : null;
+  const nearBottom = body ? (body.scrollHeight - body.scrollTop - body.clientHeight) < 80 : true;
+  return {
+    viewTop: body ? body.scrollTop : 0,
+    viewLeft: body ? body.scrollLeft : 0,
+    viewWasNearBottom: nearBottom,
+    treeTop: treeWrap ? treeWrap.scrollTop : null,
+    treeLeft: treeWrap ? treeWrap.scrollLeft : null,
+    detailTop: treeDetail ? treeDetail.scrollTop : null,
+    insTop: ins ? ins.scrollTop : 0,
+    slTop: sl ? sl.scrollTop : 0,
+  };
+}
+
+function restoreScrollState(snap, opts = {}) {
+  const body = document.getElementById("viewBody");
+  const ins = document.getElementById("inspector");
+  const sl = document.getElementById("sessionList");
+  if (sl && snap.slTop != null) sl.scrollTop = snap.slTop;
+  if (ins && snap.insTop != null) ins.scrollTop = snap.insTop;
+  if (body) {
+    if (opts.scrollToBottom) {
+      body.scrollTop = body.scrollHeight;
+    } else if (snap.viewTop != null) {
+      body.scrollTop = snap.viewTop;
+      body.scrollLeft = snap.viewLeft || 0;
+    }
+    const treeWrap = body.querySelector(".tree-canvas-wrap");
+    if (treeWrap && snap.treeTop != null) {
+      treeWrap.scrollTop = snap.treeTop;
+      treeWrap.scrollLeft = snap.treeLeft || 0;
+    }
+    const treeDetail = body.querySelector(".tree-detail");
+    if (treeDetail && snap.detailTop != null) {
+      treeDetail.scrollTop = snap.detailTop;
+    }
+  }
+}
+
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function escJs(s) {
+  return esc(
+    String(s ?? "")
+      .replace(/\\/g, "\\\\")
+      .replace(/'/g, "\\'")
+      .replace(/"/g, '\\"')
+      .replace(/\r/g, "\\r")
+      .replace(/\n/g, "\\n")
+  );
+}
+
+function isUserBusyEditing() {
+  if (typeof isOnboardingActive === "function" && isOnboardingActive()) return true;
+  if (typeof API_STREAMING !== "undefined" && API_STREAMING) return true;
+  if (typeof NOVEL_DISTILLING !== "undefined" && NOVEL_DISTILLING) return true;
+  if (EDITING_FLOOR !== null) return true;
+  if (document.querySelector(".modal-backdrop.open")) return true;
+  const ae = document.activeElement;
+  if (ae && ["INPUT", "TEXTAREA", "SELECT"].includes(ae.tagName)) return true;
+  return false;
+}
+
+function toast(msg) {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.classList.add("show");
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+}
+
+async function api(url, body = null) {
+  const opts = body !== null
+    ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
+    : { method: "GET" };
+  const res = await fetch(url, opts);
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.error || "请求失败");
+  return json;
+}
+
+function openModal(id) { document.getElementById(id).classList.add("open"); }
+function closeModal(id) { document.getElementById(id).classList.remove("open"); }
+
+async function refresh(force = false) {
+  if (!force && (document.visibilityState === "hidden" || IS_REFRESHING || isUserBusyEditing())) return;
+  if (IS_REFRESHING) return;
+  IS_REFRESHING = true;
+  try {
+    const headers = {};
+    if (!force && LAST_ETAG) headers["If-None-Match"] = LAST_ETAG;
+    const res = await fetch("/api/live", { method: "GET", headers });
+    const clock = document.getElementById("syncClock");
+    if (clock) clock.textContent = new Date().toLocaleTimeString();
+    if (res.status === 304) return;
+    const snap = await res.json();
+    if (!res.ok) throw new Error(snap.error || "同步失败");
+    const newEtag = res.headers.get("ETag");
+    if (newEtag) LAST_ETAG = newEtag;
+    const h = JSON.stringify(snap);
+    if (!force && (h === LAST_HASH || isUserBusyEditing())) return;
+    LAST_HASH = h;
+    DATA = snap;
+    renderAll();
+  } catch (e) {
+    console.error(e);
+  } finally {
+    IS_REFRESHING = false;
+  }
+}
+
+function renderAll(opts = {}) {
+  if (!DATA) return;
+  const snap = opts.scrollSnap || captureScrollState();
+  const shell = document.getElementById("appShell");
+  const activeSess = DATA.active_session;
+  const stageKey = activeSess ? `${activeSess.id}:${activeSess.active_branch}` : "";
+  const curMsgCount = activeSess ? (activeSess.messages || []).length : 0;
+  const isFirstStageLoad = ACTIVE_TAB === "stage" && stageKey !== LAST_STAGE_KEY;
+  const hasNewFloor = ACTIVE_TAB === "stage" && stageKey === LAST_STAGE_KEY && curMsgCount > LAST_STAGE_MSG_COUNT;
+  if (ACTIVE_TAB === "stage") {
+    LAST_STAGE_KEY = stageKey;
+    LAST_STAGE_MSG_COUNT = curMsgCount;
+  }
+  const apiOn = typeof isApiMode === "function" && isApiMode();
+  const btnAgy = document.getElementById("engBtnAgy");
+  const btnApi = document.getElementById("engBtnApi");
+  if (btnAgy && btnApi) {
+    btnAgy.classList.toggle("active", !apiOn);
+    btnApi.classList.toggle("active", apiOn);
+    btnApi.classList.toggle("api-on", apiOn);
+  }
+  const modeCard = document.getElementById("modeCard");
+  if (modeCard) modeCard.style.display = apiOn ? "none" : "flex";
+  const footerText = document.getElementById("syncFooterText");
+  if (footerText) {
+    const ap = typeof getActiveApiProfile === "function" ? getActiveApiProfile() : null;
+    footerText.textContent = apiOn
+      ? `⚡ API 直连满血模式 · 当前模型：${ap ? ap.model : "未配置"}（反重力端完全隔离不受影响）`
+      : "与 Antigravity 实时同步中 · 在反重力聊天框回复剧情，这里自动刷新楼层与状态";
+  }
+
+  const modeOn = activeSess ? Boolean(activeSess.tavern_mode) : Boolean(DATA.config.tavern_mode);
+  const sw = document.getElementById("modeSwitch");
+  sw.classList.toggle("on", modeOn);
+  if (activeSess && activeSess.bound_conv_id) {
+    const shortId = activeSess.bound_conv_id.slice(0, 8);
+    document.getElementById("modeSub").textContent = modeOn
+      ? `仅对话 ${shortId} 跑团中（其他对话照常）`
+      : `对话 ${shortId} 已暂停 · 猫猫模式`;
+  } else {
+    document.getElementById("modeSub").textContent = modeOn
+      ? "当前剧场跑团中（不影响其他对话）"
+      : "未开启 · 日常猫猫模式";
+  }
+
+  // Left session list
+  const sl = document.getElementById("sessionList");
+  const activeId = DATA.config.active_session;
+  if (!DATA.sessions.length) {
+    sl.innerHTML = `<div style="font-size:12px;color:var(--text-muted);padding:6px;">暂无存档，去「角色卡库」开一局吧～</div>`;
+  } else {
+    sl.innerHTML = DATA.sessions.map(s => `
+      <div class="session-item ${s.id === activeId ? "active" : ""}" onclick="resumeSession('${escJs(s.id)}')">
+        <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+          <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;">${esc(s.display_title || s.character_id)}</div>
+          <div style="font-size:11px;color:var(--text-muted);">${esc(s.active_branch)} · F${s.floor} · 图鉴${s.codex_count ?? 0}人</div>
+        </div>
+        <button class="btn sm danger" title="删除会话" onclick="event.stopPropagation();deleteSession('${escJs(s.id)}')">✕</button>
+      </div>
+    `).join("");
+  }
+
+  // Toggle right inspector only on stage with active session
+  const showRight = ACTIVE_TAB === "stage" && Boolean(DATA.active_session);
+  shell.classList.toggle("no-right", !showRight);
+  document.getElementById("inspector").style.display = showRight ? "flex" : "none";
+
+  if (typeof syncCopilotVisibility === "function") syncCopilotVisibility();
+  renderTopbar();
+  const dock = document.getElementById("actionDock");
+  if (ACTIVE_TAB === "stage") {
+    renderStage();
+    renderActionDock();
+  } else {
+    dock.style.display = "none";
+    if (ACTIVE_TAB === "codex") renderCodex();
+    else if (ACTIVE_TAB === "scenarios") renderScenarios();
+    else if (ACTIVE_TAB === "novels") renderNovels();
+    else if (ACTIVE_TAB === "worldtree") renderWorldTree();
+    else if (ACTIVE_TAB === "characters") renderCharacters();
+    else if (ACTIVE_TAB === "lorebooks") renderLorebooks();
+    else if (ACTIVE_TAB === "directives") renderDirectives();
+    else if (ACTIVE_TAB === "api" && typeof renderApiSettings === "function") renderApiSettings();
+    else if (ACTIVE_TAB === "settings") renderSettings();
+  }
+
+  if (showRight) renderInspector({ skipScrollRestore: true });
+
+  const shouldPinBottom = ACTIVE_TAB === "stage" && !opts.fromTabSwitch && (isFirstStageLoad || (hasNewFloor && snap.viewWasNearBottom));
+  restoreScrollState(snap, { scrollToBottom: shouldPinBottom });
+  if (typeof maybeAutoStartOnboarding === "function") maybeAutoStartOnboarding();
+}
+
+function renderTopbar() {
+  const bar = document.getElementById("topbar");
+  const anBar = document.getElementById("anBar");
+  const sess = DATA.active_session;
+
+  if (ACTIVE_TAB === "stage" && sess) {
+    const branchOpts = Object.entries(sess.branches)
+      .map(([b, fl]) => `<option value="${esc(b)}" ${b === sess.active_branch ? "selected" : ""}>🌿 ${esc(b)} (F${fl})</option>`)
+      .join("");
+    const presetOpts = DATA.presets
+      .map(p => `<option value="${esc(p.id)}" ${p.id === sess.preset_id ? "selected" : ""}>✍️ ${esc(p.name)}</option>`)
+      .join("");
+    const personaOpts = (DATA.personas || [])
+      .map(p => `<option value="${esc(p.id)}" ${p.id === sess.persona_id ? "selected" : ""}>👤 ${esc(p.name)}${p.world ? ` (${esc(p.world)})` : ""}</option>`)
+      .join("");
+    bar.innerHTML = `
+      <div class="topbar-left">
+        <strong>✦ ${esc(sess.character_name)}</strong>
+        <span class="pill">F${sess.current_floor}</span>
+        <select onchange="checkoutBranch(this.value)">${branchOpts}</select>
+        <button class="btn sm" onclick="forkBranchPrompt()">＋ 分支</button>
+      </div>
+      <div class="topbar-right">
+        <button class="btn sm ${sess.dice_enabled ? "primary" : ""}" title="控制后台引擎是否开启自动 d100 掷骰检定（默认关闭；开启后由 AI 在后台自动投骰并公示结果）" onclick="toggleDiceMode(${!sess.dice_enabled})">🎲 掷骰:${sess.dice_enabled ? "开" : "关"}</button>
+        <button class="btn sm" title="管理全局与本世界长期导演准则" onclick="switchTab('directives')">📌 规则(${sess.active_directive_count ?? 0})</button>
+        <select title="切换当前剧场玩家人设（同步对应世界书）" onchange="selectPersona(this.value, true)">${personaOpts}</select>
+        <select onchange="changePreset(this.value)">${presetOpts}</select>
+        <button class="btn sm primary" onclick="saveSlotPrompt()">💾 SL 存档</button>
+      </div>
+    `;
+    anBar.style.display = "flex";
+    const anInput = document.getElementById("anInput");
+    if (document.activeElement !== anInput) anInput.value = sess.author_note || "";
+  } else {
+    anBar.style.display = "none";
+    const titles = {
+      stage: "🎭 剧场大厅",
+      codex: "🧭 角色图鉴（玩家栏 · 伙伴栏 · 子嗣栏 · 角色栏）",
+      scenarios: "📜 剧本库（Omnimundia 导演主线 + 倒计时危机 + 自动收录新角色）",
+      novels: "📚 小说工坊（拖入 .txt 零成本切片选卷 · 一键发反重力蒸馏四件套）",
+      worldtree: "🌳 世界树（可视化全部分支与世界线节点，点击任意节点跳跃或分叉）",
+      characters: "🪪 角色卡库（支持 SillyTavern V2/V3 PNG & JSON）",
+      lorebooks: "📖 世界书引擎（Constant / Sticky / Cooldown / 递归）",
+      directives: "📌 全局与世界规则库（独立管理长期文风、系统与防 OOC 准则，解放 Author's Note）",
+      api: "🔌 API 直连设置（OpenAI 兼容 / DeepSeek / Gemini / Claude / 本地 Ollama）",
+      settings: "⚙️ 玩家人设卡库与文风预设",
+    };
+    const rightBtn = ACTIVE_TAB === "codex" && sess
+      ? `<button class="btn" onclick="openPlayerEditModal()">✏️ 编辑玩家栏</button> <button class="btn primary" onclick="openEntityEditModal(null)">＋ 手动收录人物</button>`
+      : ACTIVE_TAB === "scenarios"
+      ? `<button class="btn primary" onclick="openScenarioModal()">＋ 创建自定义剧本</button>`
+      : ACTIVE_TAB === "novels"
+      ? `<button class="btn primary" onclick="document.getElementById('fileInput').click()">📥 导入 .txt 小说</button>`
+      : ACTIVE_TAB === "characters"
+      ? `<button class="btn primary" onclick="openModal('charModal')">＋ 新建角色卡</button>`
+      : ACTIVE_TAB === "lorebooks"
+      ? `<button class="btn primary" onclick="openLoreModal()">＋ 新增词条</button>`
+      : ACTIVE_TAB === "directives"
+      ? `<button class="btn primary" onclick="openDirectiveModal(null)">＋ 新增规则</button>`
+      : ACTIVE_TAB === "api"
+      ? `<button class="btn primary" onclick="openApiProfileModal(null)">＋ 新增 API 方案</button>`
+      : ACTIVE_TAB === "settings"
+      ? `<button class="btn primary" onclick="openPersonaModal(null)">＋ 新建人设卡</button>`
+      : "";
+    bar.innerHTML = `<div class="topbar-left"><strong>${titles[ACTIVE_TAB]}</strong></div><div class="topbar-right">${rightBtn}</div>`;
+  }
+}
+
+function renderStage(opts = {}) {
+  const body = document.getElementById("viewBody");
+  const prevTop = body ? body.scrollTop : 0;
+  const sess = DATA.active_session;
+  if (!sess) {
+    body.innerHTML = `
+      <div class="empty-state">
+        <h2>还没有正在进行的剧场喔～</h2>
+        <p style="margin-bottom:16px;">去「剧本库」选一部主线剧本，或去「角色卡库」挑一张角色卡（也可直接把 SillyTavern PNG/JSON 角色卡或 .txt 小说拖进左下角），一键开局！</p>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center;">
+          <button class="btn primary" onclick="switchTab('scenarios')">📜 前往剧本库</button>
+          <button class="btn" onclick="switchTab('characters')">🪪 前往角色卡库</button>
+          <button class="btn" onclick="if(typeof startOnboardingTour==='function') startOnboardingTour({force:true})">❓ 查看新手引导</button>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  const allMsgs = sess.messages || [];
+  const winKey = `${sess.id}:${sess.active_branch}`;
+  if (winKey !== STAGE_WINDOW_KEY) {
+    STAGE_WINDOW_KEY = winKey;
+    STAGE_SHOW_ALL_FLOORS = false;
+  }
+  const WINDOW_SIZE = 40;
+  const hiddenCount = (!STAGE_SHOW_ALL_FLOORS && allMsgs.length > WINDOW_SIZE + 5)
+    ? (allMsgs.length - WINDOW_SIZE)
+    : 0;
+  const msgs = hiddenCount > 0 ? allMsgs.slice(hiddenCount) : allMsgs;
+  const expandBar = hiddenCount > 0
+    ? `<div style="display:flex;justify-content:center;margin-bottom:10px;"><button class="btn sm" onclick="STAGE_SHOW_ALL_FLOORS=true;renderStage({preserveScroll:true});">📜 展开更早的 ${hiddenCount} 楼剧情（共 ${allMsgs.length} 楼）</button></div>`
+    : (STAGE_SHOW_ALL_FLOORS && allMsgs.length > WINDOW_SIZE + 5
+      ? `<div style="display:flex;justify-content:center;margin-bottom:10px;"><button class="btn sm" onclick="STAGE_SHOW_ALL_FLOORS=false;renderStage({preserveScroll:true});">🔼 折叠早期楼层（仅显示最近 ${WINDOW_SIZE} 楼以提速）</button></div>`
+      : "");
+  body.innerHTML = `
+    <div class="chat-feed">
+      ${expandBar}
+      ${msgs.map((m, idx) => {
+        const isLast = idx === msgs.length - 1;
+        const avatarHtml = m.role === "assistant" && sess.character_avatar
+          ? `<img class="avatar" src="${esc(sess.character_avatar)}" />`
+          : `<div class="avatar">${m.role === "assistant" ? "✦" : "👤"}</div>`;
+        const apiOnNow = typeof isApiMode === "function" && isApiMode();
+        const swipeCtrl = isLast && m.role === "assistant"
+          ? `${m.swipe_count > 1
+              ? `<button class="btn sm" onclick="selectSwipe(${(m.swipe_index - 1 + m.swipe_count) % m.swipe_count})">◀</button>
+                 <span class="tag">${m.swipe_index + 1}/${m.swipe_count}</span>
+                 <button class="btn sm" onclick="selectSwipe(${(m.swipe_index + 1) % m.swipe_count})">▶</button>`
+              : ""}${apiOnNow && m.floor > 0 ? `<button class="btn sm" title="使用 API 重新生成本楼（新增 Swipe 版本）" onclick="regenerateLastSwipeApi()">🔄 重生成</button>` : ""}`
+          : "";
+        const loreTags = (m.triggered_lore && m.triggered_lore.length)
+          ? `<div class="lore-tags">${m.triggered_lore.map(l => `<span class="tag accent">📖 ${esc(l)}</span>`).join("")}</div>`
+          : "";
+        const chk = m.check_result;
+        const checkBadge = chk
+          ? `<span class="tag ${esc(chk.color || "gold")}" title="${esc(chk.guidance || "")}">🎲 ${esc(chk.emoji || "")}${esc(chk.label)} (${chk.total}/${chk.difficulty} · ${esc(chk.stat_name)})</span>`
+          : "";
+        const summaryBadge = m.summary_only
+          ? `<span class="tag" title="极速爽玩模式速记（完整长文在 Antigravity 对话框内）">⚡ 极速速记</span>`
+          : "";
+        const npcBadges = (m.discovered_npcs && m.discovered_npcs.length)
+          ? m.discovered_npcs.map(n => `<span class="tag green">✨ 新收录角色：${esc(n)}</span>`).join("")
+          : "";
+        const rmNpcBadges = (m.removed_npcs && m.removed_npcs.length)
+          ? m.removed_npcs.map(n => `<span class="tag" style="color:var(--red);border-color:rgba(242,109,125,0.45);">🕯️ 已退场移出：${esc(n)}</span>`).join("")
+          : "";
+        const compBadges = (m.promoted_companions && m.promoted_companions.length)
+          ? m.promoted_companions.map(n => `<span class="tag" style="background:rgba(242,109,157,0.18);color:var(--pink);border-color:rgba(242,109,157,0.45);">💞 结为伙伴：${esc(n)}</span>`).join("")
+          : "";
+        const marryBadges = (m.married_partners && m.married_partners.length)
+          ? m.married_partners.map(n => `<span class="tag gold">💍 缔结誓约：${esc(n)}</span>`).join("")
+          : "";
+        const childBadges = (m.born_children && m.born_children.length)
+          ? m.born_children.map(n => `<span class="tag green">👶 喜迎子嗣：${esc(n)}</span>`).join("")
+          : "";
+        const affBadges = (m.affection_changes && m.affection_changes.length)
+          ? m.affection_changes.map(ac => `<span class="tag" style="${ac.delta >= 0 ? "color:var(--pink);border-color:rgba(242,109,157,0.4);" : "color:var(--red);border-color:rgba(242,109,125,0.4);"}">${ac.delta >= 0 ? "💖" : "💔"} ${esc(ac.name)} ${ac.delta >= 0 ? "+" : ""}${ac.delta} (${ac.affection})</span>`).join("")
+          : "";
+        const inlineChoices = (isLast && m.role === "assistant" && EDITING_FLOOR !== m.floor && !(typeof API_STREAMING !== "undefined" && API_STREAMING))
+          ? (sess.latest_choices || [])
+          : [];
+        const inlineChoicesHtml = inlineChoices.length
+          ? `<div class="msg-choices">
+               <div class="msg-choices-head">⚡ 行动选项（${apiOnNow ? "点击直接推进" : "点击复制到反重力"}）</div>
+               <div class="choice-row">
+                 ${inlineChoices.map((ch, cidx) => `<button class="choice-chip" onclick="${apiOnNow ? `sendApiChoice(${cidx})` : `copyChoiceAction(${cidx})`}">⚡ ${esc(String(ch).replace(/\*\*|__/g, "").trim())}</button>`).join("")}
+               </div>
+             </div>`
+          : "";
+        return `
+          <article class="msg-card ${m.role}">
+            <div class="msg-head">
+              <div class="msg-speaker">
+                ${avatarHtml}
+                <span>${esc(m.speaker)}</span>
+                <span class="tag">F${m.floor}</span>
+                ${summaryBadge}
+                ${npcBadges}
+                ${rmNpcBadges}
+                ${compBadges}
+                ${marryBadges}
+                ${childBadges}
+                ${affBadges}
+                ${checkBadge}
+              </div>
+              <div class="msg-actions">
+                ${swipeCtrl}
+                <button class="btn sm" onclick="startEditFloor(${m.floor})">✏️ 编辑</button>
+                <button class="btn sm" onclick="forkFromFloor(${m.floor})">🌿 分支</button>
+                <button class="btn sm" onclick="rewindToFloor(${m.floor})">⏪ 回溯</button>
+              </div>
+            </div>
+            ${EDITING_FLOOR === m.floor
+              ? `<div style="display:flex;flex-direction:column;gap:8px;">
+                   <textarea id="editBox_${m.floor}" rows="5" style="width:100%;line-height:1.65;">${esc(m.content)}</textarea>
+                   <div style="display:flex;justify-content:flex-end;gap:6px;">
+                     <button class="btn sm" onclick="cancelEditFloor()">取消</button>
+                     <button class="btn sm primary" onclick="saveEditFloor(${m.floor})">保存修改</button>
+                   </div>
+                 </div>`
+              : `<div class="msg-body">${apiOnNow && m.role === "assistant" && typeof renderRichProse === "function" ? renderRichProse(m.content) : esc(m.content)}</div>`}
+            ${inlineChoicesHtml}
+            ${loreTags}
+          </article>
+        `;
+      }).join("")}
+      ${typeof renderStreamingBubblesHtml === "function" ? renderStreamingBubblesHtml(sess) : ""}
+    </div>
+  `;
+  if (opts.preserveScroll && body) {
+    body.scrollTop = prevTop;
+  }
+}
+
+function renderActionDock() {
+  const dock = document.getElementById("actionDock");
+  const sess = DATA.active_session;
+  if (!sess) {
+    dock.style.display = "none";
+    return;
+  }
+  dock.style.display = "flex";
+  if (typeof isApiMode === "function" && isApiMode() && typeof renderApiActionDock === "function") {
+    renderApiActionDock(dock, sess);
+    return;
+  }
+  const diceOn = Boolean(sess.dice_enabled);
+  const prevDraft = document.getElementById("freeActionInput")?.value || "";
+
+  dock.innerHTML = `
+    <div class="dice-row">
+      <input id="freeActionInput" type="text" style="flex:1;min-width:180px;" placeholder="输入自由台词或行动（回车复制发往反重力；选项已内嵌在最新剧情末尾）..." value="${esc(prevDraft)}" onkeydown="if(event.key==='Enter')copyCustomAction()" />
+      <button class="btn sm primary" onclick="copyCustomAction()">📋 复制发往反重力</button>
+      ${diceOn ? `<span class="tag accent">🎲 后台掷骰:开</span>` : ""}
+    </div>
+  `;
+}
+
+async function toggleDiceMode(enabled) {
+  await api("/api/session/dice", { enabled: Boolean(enabled) });
+  toast(enabled ? "🎲 已开启后台掷骰模式（高风险/不确定行动将由后台自动投 d100 并公示）" : "🎲 已关闭后台掷骰模式（纯叙事推进）");
+  await refresh(true);
+}
+
+async function _copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+  }
+}
+
+async function copyChoiceAction(idx) {
+  const ch = (DATA.active_session?.latest_choices || [])[idx];
+  if (!ch) return;
+  await _copyText(ch);
+  toast("已复制选项！切回 Antigravity 聊天框按 Ctrl+V 回车即可推进下一楼～");
+}
+
+async function copyCustomAction() {
+  const raw = document.getElementById("freeActionInput")?.value.trim();
+  if (!raw) return toast("请先输入你的行动或台词，或者点击上方选项");
+  await _copyText(raw);
+  const inp = document.getElementById("freeActionInput");
+  if (inp) inp.value = "";
+  toast("已复制行动指令！切回 Antigravity 聊天框按 Ctrl+V 回车即可推进下一楼～");
+}
+
+function renderWorldTree() {
+  const body = document.getElementById("viewBody");
+  const sess = DATA.active_session;
+  if (!sess || !(sess.tree_nodes || []).length) {
+    body.innerHTML = `<div class="empty-state"><h2>世界树尚未发芽 🌱</h2><p>去「角色卡库」开启一局故事，世界树就会随着你的每次选择与分叉不断生长！</p></div>`;
+    return;
+  }
+
+  const nodes = sess.tree_nodes;
+  const byId = Object.fromEntries(nodes.map(n => [n.id, n]));
+  const childrenMap = {};
+  nodes.forEach(n => {
+    if (n.parent && byId[n.parent]) {
+      (childrenMap[n.parent] = childrenMap[n.parent] || []).push(n.id);
+    }
+  });
+  const roots = nodes.filter(n => !n.parent || !byId[n.parent]).map(n => n.id);
+
+  // Simple clean Reingold-style leaf-order tree layout (top-to-bottom)
+  const NODE_W = 196;
+  const NODE_H = 64;
+  const GAP_X = 28;
+  const GAP_Y = 44;
+  let nextLeafX = 0;
+  const pos = {};
+
+  function clipVisual(str, maxUnits) {
+    const s = String(str || "");
+    let units = 0;
+    let out = "";
+    for (const ch of s) {
+      const w = ch.charCodeAt(0) > 255 ? 2 : 1;
+      if (units + w > maxUnits) return out + "…";
+      out += ch;
+      units += w;
+    }
+    return out;
+  }
+
+  function layout(nid, depth) {
+    const kids = childrenMap[nid] || [];
+    if (!kids.length) {
+      pos[nid] = { x: nextLeafX * (NODE_W + GAP_X), y: depth * (NODE_H + GAP_Y) };
+      nextLeafX += 1;
+    } else {
+      kids.forEach(k => layout(k, depth + 1));
+      const xs = kids.map(k => pos[k].x);
+      pos[nid] = { x: (Math.min(...xs) + Math.max(...xs)) / 2, y: depth * (NODE_H + GAP_Y) };
+    }
+  }
+  roots.forEach(r => layout(r, 0));
+
+  const allPos = Object.values(pos);
+  const svgW = Math.max(540, Math.max(...allPos.map(p => p.x)) + NODE_W + 60);
+  const svgH = Math.max(360, Math.max(...allPos.map(p => p.y)) + NODE_H + 70);
+  const PAD_X = 30;
+  const PAD_Y = 26;
+
+  // Build SVG edges
+  const edgesSvg = nodes.filter(n => n.parent && pos[n.parent] && pos[n.id]).map(n => {
+    const p1 = pos[n.parent];
+    const p2 = pos[n.id];
+    const x1 = p1.x + PAD_X + NODE_W / 2;
+    const y1 = p1.y + PAD_Y + NODE_H;
+    const x2 = p2.x + PAD_X + NODE_W / 2;
+    const y2 = p2.y + PAD_Y;
+    const cy = (y1 + y2) / 2;
+    const active = n.on_active_path && byId[n.parent]?.on_active_path;
+    return `<path d="M ${x1} ${y1} C ${x1} ${cy}, ${x2} ${cy}, ${x2} ${y2}" fill="none" stroke="${active ? "#9b87f5" : "rgba(152,156,184,0.28)"}" stroke-width="${active ? 2.6 : 1.5}" />`;
+  }).join("");
+
+  if (!SELECTED_TREE_NODE || !byId[SELECTED_TREE_NODE]) {
+    SELECTED_TREE_NODE = (nodes.find(n => n.is_head) || nodes[0]).id;
+  }
+
+  // Build SVG nodes with clipPath & visual-width truncation to prevent any text overflow
+  const clipDefs = [];
+  const nodesSvg = nodes.map((n, idx) => {
+    const p = pos[n.id];
+    if (!p) return "";
+    const x = p.x + PAD_X;
+    const y = p.y + PAD_Y;
+    const isSel = n.id === SELECTED_TREE_NODE;
+    const fill = n.is_head ? "rgba(155,135,245,0.28)" : (n.role === "user" ? "rgba(42,46,78,0.88)" : "rgba(24,28,48,0.92)");
+    const stroke = isSel ? "#eab96d" : (n.on_active_path ? "#9b87f5" : "rgba(154,146,224,0.25)");
+    const chk = n.check_result ? ` ${n.check_result.emoji}` : "";
+    const rawBranch = (n.branch_heads || []).length ? `🌿${n.branch_heads.join(",")}` : "";
+    const bLabel = rawBranch ? clipVisual(rawBranch, 11) : "";
+    const headerMaxUnits = bLabel ? 16 : 26;
+    const headerFull = `F${n.floor} · ${n.speaker || ""}${chk}`;
+    const headerShort = clipVisual(headerFull, headerMaxUnits);
+    const titleFull = n.title || `F${n.floor}`;
+    const titleShort = clipVisual(titleFull, 28);
+    const clipId = `tnode-clip-${idx}`;
+    clipDefs.push(`<clipPath id="${clipId}"><rect x="${x + 6}" y="${y + 4}" width="${NODE_W - 12}" height="${NODE_H - 8}" rx="6" /></clipPath>`);
+    const tooltip = `${headerFull}\n${titleFull}${rawBranch ? `\n${rawBranch}` : ""}`;
+    return `
+      <g class="tree-node" onclick="selectTreeNode('${escJs(n.id)}')">
+        <title>${esc(tooltip)}</title>
+        <rect x="${x}" y="${y}" width="${NODE_W}" height="${NODE_H}" rx="11" fill="${fill}" stroke="${stroke}" stroke-width="${isSel ? 2.4 : 1.3}" />
+        <g clip-path="url(#${clipId})">
+          <text x="${x + 10}" y="${y + 23}" fill="#ececf6" font-size="11.5" font-weight="700">${esc(headerShort)}</text>
+          <text x="${x + 10}" y="${y + 45}" fill="#989cb8" font-size="11">${esc(titleShort)}</text>
+          ${bLabel ? `<text x="${x + NODE_W - 10}" y="${y + 22}" text-anchor="end" fill="#5ad29d" font-size="10">${esc(bLabel)}</text>` : ""}
+        </g>
+      </g>
+    `;
+  }).join("");
+
+  const sel = byId[SELECTED_TREE_NODE];
+  const selCheck = sel.check_result
+    ? `<div class="dice-banner">🎲 ${esc(sel.check_result.emoji)} ${esc(sel.check_result.label)} (${sel.check_result.total}/${sel.check_result.difficulty})</div>`
+    : "";
+
+  body.innerHTML = `
+    <div class="tree-layout">
+      <div class="tree-canvas-wrap">
+        <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">
+          🌳 共 <strong>${nodes.length}</strong> 个世界线节点 · <strong>${Object.keys(sess.branches || {}).length}</strong> 条时间分支（紫色发光路径为当前激活世界线）
+        </div>
+        <svg width="${svgW}" height="${svgH}" viewBox="0 0 ${svgW} ${svgH}">
+          <defs>${clipDefs.join("")}</defs>
+          ${edgesSvg}
+          ${nodesSvg}
+        </svg>
+      </div>
+      <div class="tree-detail">
+        <div>
+          <div style="font-size:15px;font-weight:700;overflow-wrap:anywhere;word-break:break-word;">F${sel.floor} · ${esc(sel.speaker)}</div>
+          <div style="font-size:11.5px;color:var(--text-muted);overflow-wrap:anywhere;">节点 ID: ${esc(sel.id)} · 好感 ${sel.affection}/100</div>
+        </div>
+        ${selCheck}
+        ${sel.location ? `<div class="tag">📍 ${esc(sel.location)}</div>` : ""}
+        <div class="tree-snippet">${esc(sel.snippet)}</div>
+        <div style="display:flex;flex-direction:column;gap:7px;margin-top:auto;">
+          <button class="btn primary" onclick="jumpTreeNode('${escJs(sel.id)}')">⚡ 跳跃到此节点继续游玩</button>
+          <button class="btn" onclick="forkTreeNode('${escJs(sel.id)}', ${Number(sel.floor)})">🌿 从此节点分叉新世界线</button>
+          ${sel.parent ? `<button class="btn danger" onclick="deleteTreeNodeItem('${escJs(sel.id)}', ${Number(sel.floor)})">🗑️ 删除此节点及后续分支</button>` : ""}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function selectTreeNode(nid) {
+  const snap = captureScrollState();
+  SELECTED_TREE_NODE = nid;
+  renderWorldTree();
+  restoreScrollState(snap);
+}
+
+async function jumpTreeNode(nid) {
+  await api("/api/session/jump", { node_id: nid });
+  toast("已跳跃到指定世界树节点！");
+  switchTab("stage");
+  await refresh(true);
+}
+
+async function forkTreeNode(nid, floor) {
+  const name = prompt(`从世界树节点 F${floor} 分叉出一条新世界线，请命名：`, `worldline_f${floor}`);
+  if (!name) return;
+  await api("/api/session/fork_node", { name, node_id: nid });
+  toast(`已创建并切入新世界线：${name}`);
+  switchTab("stage");
+  await refresh(true);
+}
+
+function clampAffection(v, fallback = 50) {
+  const n = Number(v);
+  if (v === "" || v === null || v === undefined || Number.isNaN(n)) return fallback;
+  return Math.max(-100, Math.min(100, Math.round(n)));
+}
+
+function renderInspector(opts = {}) {
+  const ins = document.getElementById("inspector");
+  const prevInsTop = ins ? ins.scrollTop : 0;
+  const sess = DATA.active_session;
+  const st = sess.state || {};
+  const aff = clampAffection(st.affection, 50);
+  const inv = st.inventory || [];
+  const lore = sess.triggered_lore || [];
+  const custom = st.custom || {};
+  const saves = sess.saves || [];
+
+  const isWorldMode = Boolean(sess.is_world_card || sess.scenario);
+  const portrait = sess.character_avatar
+    ? `<img src="${esc(sess.character_avatar)}" />`
+    : `<div class="avatar-lg">${isWorldMode ? "🌍" : "✦"}</div>`;
+
+  const perCharAffList = (sess.entities || [])
+    .filter(e => e.tier !== "offspring" && (e.kind === "NPC" || !e.kind))
+    .sort((a, b) => clampAffection(b.affection, 0) - clampAffection(a.affection, 0))
+    .slice(0, 6);
+
+  const heroAffHtml = isWorldMode
+    ? `
+      <div style="margin-top:12px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;font-size:12px;margin-bottom:6px;">
+          <span style="color:var(--text-muted);">💖 角色好感度（-100~100）</span>
+          <button class="btn sm" style="padding:1px 6px;font-size:10.5px;" onclick="switchTab('codex')">全部</button>
+        </div>
+        ${perCharAffList.length ? perCharAffList.map(e => {
+          const ea = clampAffection(e.affection, 0);
+          const isNeg = ea < 0;
+          const icon = isNeg ? "💢" : ((e.relations && e.relations.married) ? "💍" : (e.tier === "companion" ? "💞" : "👤"));
+          const valColor = isNeg ? "var(--red)" : (ea === 0 ? "var(--text-muted)" : "var(--pink)");
+          return `
+            <div style="margin-bottom:6px;">
+              <div style="display:flex;justify-content:space-between;font-size:11.5px;">
+                <span>${icon} ${esc(e.name)}</span>
+                <strong style="color:${valColor};">${ea}/100</strong>
+              </div>
+              <div class="bar-track" style="height:5px;margin-top:2px;"><div class="bar-fill${isNeg ? " negative" : ""}" style="width:${Math.abs(ea)}%"></div></div>
+            </div>
+          `;
+        }).join("") : `<div style="font-size:11.5px;color:var(--text-muted);">随着剧情邂逅角色，每位人物的独立好感度会显示在这里（不绑在世界卡上）</div>`}
+      </div>
+    `
+    : `
+      <div style="margin-top:12px;">
+        <div style="display:flex;justify-content:space-between;font-size:12px;">
+          <span style="color:var(--text-muted);">${aff < 0 ? "💢 敌意 / 负好感" : "好感度 / 羁绊"}</span>
+          <strong style="color:${aff < 0 ? "var(--red)" : (aff === 0 ? "var(--text-muted)" : "var(--pink)")};">${aff} / 100</strong>
+        </div>
+        <div class="bar-track"><div class="bar-fill${aff < 0 ? " negative" : ""}" style="width:${Math.abs(aff)}%"></div></div>
+      </div>
+    `;
+
+  const bookCheckboxes = DATA.lorebooks.map(b => {
+    const checked = (sess.lorebook_ids || []).includes(b.id) ? "checked" : "";
+    return `<label style="display:flex;align-items:center;gap:6px;font-size:12px;margin-bottom:4px;">
+      <input type="checkbox" ${checked} onchange="toggleSessionLore('${escJs(b.id)}', this.checked)" />
+      <span>${esc(b.name)} (${(b.entries || []).length}条)</span>
+    </label>`;
+  }).join("");
+
+  ins.innerHTML = `
+    <div class="panel-box">
+      <div class="portrait-hero">
+        ${portrait}
+        <div>
+          <div style="font-weight:700;font-size:15px;">${esc(sess.character_name)}</div>
+          <div style="font-size:12px;color:var(--text-muted);">${esc(sess.active_branch)} · 第 ${sess.current_floor} 楼</div>
+        </div>
+      </div>
+      ${heroAffHtml}
+    </div>
+
+    ${sess.scenario ? (() => {
+      const sc = sess.scenario;
+      const clk = sc.clock || null;
+      const pct = clk && clk.max ? Math.max(0, Math.min(100, Math.round((Number(clk.current) / Number(clk.max)) * 100))) : 0;
+      const acts = sc.acts || [];
+      const grNovel = sess.chapter_grounding_novel || "";
+      const grLevel = sess.chapter_grounding || "compact";
+      const syncAvail = Number(sess.scenario_sync_available || 0);
+      return `
+        <div class="panel-box" style="border-color:rgba(155,135,245,0.45);">
+          <h3><span>📜 当前剧本：${esc(sc.name)}</span></h3>
+          ${grNovel ? `
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;padding:5px 8px;border-radius:8px;background:rgba(155,135,245,0.08);border:1px solid var(--border);font-size:11.5px;">
+              <span title="自动从本地原著当前幕对应章节按需检索最相关细节（不破坏缓存）" style="color:var(--text-muted);">📖 原著细节</span>
+              <select style="padding:2px 6px;font-size:11px;" onchange="setChapterGrounding(this.value)">
+                <option value="off" ${grLevel === "off" ? "selected" : ""}>关闭 (0字)</option>
+                <option value="compact" ${grLevel === "compact" ? "selected" : ""}>精简 (~1500字)</option>
+                <option value="rich" ${grLevel === "rich" ? "selected" : ""}>丰富 (~3000字)</option>
+              </select>
+            </div>
+          ` : ""}
+          ${syncAvail > 0 ? `
+            <div style="margin-bottom:8px;">
+              <button class="btn sm primary" style="width:100%;" onclick="syncSessionScenarioActs()">🔄 同步新增的 ${syncAvail} 幕剧本（保留当前进度）</button>
+            </div>
+          ` : ""}
+          ${clk && clk.label ? `
+            <div style="margin-bottom:8px;">
+              <div style="display:flex;justify-content:space-between;font-size:11.5px;">
+                <span style="color:var(--gold);">⏳ ${esc(clk.label)}</span>
+                <strong>${esc(clk.current)} / ${esc(clk.max)} ${esc(clk.unit || "")}</strong>
+              </div>
+              <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:linear-gradient(90deg,#eab96d,#f26d7d);"></div></div>
+            </div>
+          ` : ""}
+          <div style="display:flex;flex-direction:column;gap:5px;max-height:260px;overflow-y:auto;padding-right:2px;">
+            ${acts.map(a => {
+              const stIcon = a.status === "done" ? "✅" : (a.status === "active" ? "▶" : "○");
+              const stStyle = a.status === "active"
+                ? "background:rgba(155,135,245,0.16);border:1px solid var(--accent);color:var(--text);"
+                : (a.status === "done" ? "opacity:0.65;text-decoration:line-through;color:var(--text-muted);" : "color:var(--text-muted);");
+              return `
+                <div style="padding:5px 7px;border-radius:7px;font-size:11.5px;${stStyle}">
+                  <div><strong>${stIcon} ${esc(a.title)}</strong></div>
+                  ${a.status === "active" && a.goal ? `<div style="font-size:11px;color:#cfd2e8;margin-top:2px;">目标：${esc(a.goal)}</div>` : ""}
+                </div>
+              `;
+            }).join("")}
+          </div>
+        </div>
+      `;
+    })() : ""}
+
+    <div class="panel-box">
+      <h3><span>🎭 同台角色（群聊卡槽 · ${(sess.cast_members || []).length}）</span></h3>
+      <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;">
+        ${(sess.cast_members || []).map(cm => `
+          <span class="tag ${cm.primary ? "gold" : "accent"}" style="display:inline-flex;align-items:center;gap:4px;">
+            ${cm.primary ? "★" : "✦"} ${esc(cm.name)}
+            ${cm.primary ? "" : `<button style="background:none;border:none;color:var(--red);cursor:pointer;font-size:11px;" title="移出群聊" onclick="removeCast('${escJs(cm.id)}')">✕</button>`}
+          </span>
+        `).join("")}
+      </div>
+      ${(DATA.characters || []).filter(c => !(sess.cast_ids || []).includes(c.id)).length ? `
+        <div style="display:flex;gap:5px;">
+          <select id="addCastSel" style="flex:1;padding:4px 6px;font-size:12px;">
+            ${(DATA.characters || []).filter(c => !(sess.cast_ids || []).includes(c.id)).map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("")}
+          </select>
+          <button class="btn sm primary" onclick="addCast()">＋ 入场</button>
+        </div>
+      ` : `<div style="font-size:11px;color:var(--text-muted);">导入或新建更多角色卡后即可一键拉入同台群聊</div>`}
+    </div>
+
+    <div class="panel-box">
+      <h3><span>🌍 实时场景与状态</span></h3>
+      <div class="stat-grid">
+        <div class="stat-cell"><small>🕒 时间</small>${esc(st.time || "未知")}</div>
+        <div class="stat-cell"><small>🌤 天气</small>${esc(st.weather || "微风")}</div>
+        <div class="stat-cell" style="grid-column:span 2"><small>📍 地点</small>${esc(st.location || "未知")}</div>
+        <div class="stat-cell"><small>💫 心情</small>${esc(st.mood || "平静")}</div>
+        <div class="stat-cell"><small>👗 着装</small>${esc(st.outfit || "日常")}</div>
+        ${Object.entries(custom).map(([k, v]) => `<div class="stat-cell" style="grid-column:span 2"><small>✦ ${esc(k)}</small>${esc(v)}</div>`).join("")}
+      </div>
+    </div>
+
+    <div class="panel-box">
+      <h3>
+        <span>💭 角色隐藏心声</span>
+        <button class="btn sm" onclick="SHOW_THOUGHT=!SHOW_THOUGHT;renderInspector()">${SHOW_THOUGHT ? "隐藏" : "展开"}</button>
+      </h3>
+      ${SHOW_THOUGHT ? `<div class="thought-box">「${esc(st.inner_thought || "……")}」</div>` : `<div style="font-size:12px;color:var(--text-muted);">已折叠，点击展开偷看心声</div>`}
+    </div>
+
+    <div class="panel-box">
+      <h3><span>🎒 物品栏 (${inv.length})</span></h3>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;">
+        ${inv.length ? inv.map(i => `<span class="tag gold">${esc(i)}</span>`).join("") : `<span style="font-size:12px;color:var(--text-muted);">空空如也</span>`}
+      </div>
+    </div>
+
+    <div class="panel-box">
+      <h3><span>📖 挂载世界书</span></h3>
+      ${sess.character_book ? `<div class="tag accent" style="margin-bottom:6px;display:inline-block;">✦ 角色卡内置书：${esc(sess.character_book.name)}</div>` : ""}
+      ${bookCheckboxes || `<div style="font-size:12px;color:var(--text-muted);">暂无独立世界书</div>`}
+      ${lore.length ? `<div style="margin-top:8px;font-size:11px;color:var(--text-muted);">本楼触发：${lore.map(x => `「${esc(x)}」`).join(" ")}</div>` : ""}
+    </div>
+
+    <div class="panel-box">
+      <h3><span>🧠 长期记忆与别名回捞</span></h3>
+      ${sess.memory_summary ? `<div style="font-size:12px;color:#d6d8ec;margin-bottom:6px;">${esc(sess.memory_summary)}</div>` : `<div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">每 10 楼自动沉淀剧情摘要</div>`}
+      ${(sess.key_facts || []).length ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px;">${sess.key_facts.map(f => {
+        const txt = typeof f === "string" ? f : f.text;
+        const badge = typeof f === "string" ? "✦" : (f.pinned ? "📌" : `★${f.importance ?? 4}`);
+        const cls = (typeof f === "object" && (f.pinned || (f.importance ?? 4) >= 4)) ? "green" : "";
+        return `<span class="tag ${cls}">${badge} ${esc(txt)}</span>`;
+      }).join("")}</div>` : ""}
+      <div style="display:flex;gap:5px;">
+        <input id="memRecallInput" type="text" style="flex:1;padding:4px 8px;font-size:12px;" placeholder="检索历史原文（支持别名）..." />
+        <button class="btn sm" onclick="runMemoryRecall()">回捞</button>
+      </div>
+      <div id="memRecallResult" style="margin-top:6px;"></div>
+    </div>
+
+    <div class="panel-box">
+      <h3 style="gap:8px;align-items:center;">
+        <span style="white-space:nowrap;">🧭 角色图鉴</span>
+        <button class="btn sm primary" style="white-space:nowrap;flex-shrink:0;" onclick="switchTab('codex')">完整图鉴 ↗</button>
+      </h3>
+      ${(() => {
+        const allEnt = sess.entities || [];
+        const comps = allEnt.filter(e => e.tier === "companion");
+        const kids = allEnt.filter(e => e.tier === "offspring");
+        const chars = allEnt.filter(e => e.tier !== "companion" && e.tier !== "offspring");
+        const countBar = `
+          <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;">
+            <span class="tag" style="color:var(--pink);cursor:pointer;" onclick="openCodexAt('companions')">💞 伙伴 ${comps.length}</span>
+            <span class="tag gold" style="cursor:pointer;" onclick="openCodexAt('offspring')">👶 子嗣 ${kids.length}</span>
+            <span class="tag accent" style="cursor:pointer;" onclick="openCodexAt('characters')">👥 角色 ${chars.length}</span>
+          </div>
+        `;
+        if (!allEnt.length) {
+          return `${countBar}<div style="font-size:11.5px;color:var(--text-muted);line-height:1.5;">初遇角色自动进入【角色栏】；仅与核心人物建立深度亲密/核心搭档关系（或手动点击）才会晋升【伙伴栏】，宁缺毋滥！</div>`;
+        }
+        const renderMini = (ent, mode) => {
+          const isComp = mode === "companion";
+          const isKid = mode === "offspring";
+          const isMarried = Boolean(ent.relations && ent.relations.married);
+          const affVal = ent.affection != null ? Number(ent.affection) : (isComp ? 65 : 40);
+          const attText = isKid
+            ? (ent.age_stage || "幼年期")
+            : (isComp ? ((ent.relations && ent.relations.bond) || ent.attitude || "伙伴") : (ent.attitude || "初识"));
+          const subLine = isKid
+            ? (ent.parent_name ? `与${ent.parent_name}之子` : "家族子嗣")
+            : [ent.role, ent.status].filter(Boolean).join(" · ");
+          return `
+            <div style="padding:7px 9px;margin-top:6px;border-radius:9px;background:rgba(12,14,23,0.45);border:1px solid ${isMarried ? "rgba(234,185,109,0.38)" : (isComp ? "rgba(242,109,157,0.3)" : "var(--border)")};font-size:11.5px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                <div style="display:flex;align-items:center;gap:5px;min-width:0;overflow:hidden;">
+                  <strong style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${isKid ? "👶" : (isMarried ? "💍" : (isComp ? "💞" : "👤"))} ${esc(ent.name)}</strong>
+                  ${!isKid ? `<span class="tag" style="padding:1px 6px;font-size:10px;color:var(--pink);flex-shrink:0;">💖${affVal}</span>` : `<span class="tag gold" style="padding:1px 6px;font-size:10px;flex-shrink:0;">${esc(attText)}</span>`}
+                </div>
+                ${isKid
+                  ? `<button class="btn sm" style="padding:2px 7px;font-size:10.5px;white-space:nowrap;flex-shrink:0;" onclick="openCodexAt('offspring')">查看</button>`
+                  : (isComp
+                    ? `<button class="btn sm" style="padding:2px 7px;font-size:10.5px;white-space:nowrap;flex-shrink:0;" onclick="openCodexAt('companions')">详情</button>`
+                    : `<button class="btn sm" style="padding:2px 7px;font-size:10.5px;white-space:nowrap;flex-shrink:0;" title="手动晋升至伙伴栏" onclick="changeEntityTier('${escJs(ent.id)}','companion')">💞 升伙伴</button>`)}
+              </div>
+              ${!isKid ? `<div title="${esc(attText)}" style="color:var(--accent);font-size:11px;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">态度：${esc(attText)}</div>` : ""}
+              ${subLine ? `<div title="${esc(subLine)}" style="color:var(--text-muted);font-size:11px;margin-top:2px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:1.45;">${esc(subLine)}</div>` : ""}
+            </div>
+          `;
+        };
+        return `
+          ${countBar}
+          ${comps.length ? `<div style="font-size:11px;color:var(--pink);font-weight:700;margin-top:4px;">💞 伙伴栏 (${comps.length})</div>${comps.map(e => renderMini(e, "companion")).join("")}` : ""}
+          ${kids.length ? `<div style="font-size:11px;color:var(--gold);font-weight:700;margin-top:8px;">👶 子嗣栏 (${kids.length})</div>${kids.map(e => renderMini(e, "offspring")).join("")}` : ""}
+          ${chars.length ? `<div style="font-size:11px;color:var(--accent);font-weight:700;margin-top:8px;">👥 角色栏 (${chars.length})</div>${chars.map(e => renderMini(e, "character")).join("")}` : ""}
+        `;
+      })()}
+    </div>
+
+    <div class="panel-box">
+      <h3><span>💾 SL 存档槽位 (${saves.length})</span></h3>
+      ${saves.length ? saves.map(sv => `
+        <div style="display:flex;justify-content:space-between;align-items:center;padding:5px 0;border-bottom:1px dashed var(--border);font-size:12px;">
+          <div>
+            <strong>${esc(sv.slot)}</strong> <span class="tag">F${sv.floor}</span>
+            <div style="font-size:11px;color:var(--text-muted);">${esc(sv.note || sv.saved_at)}</div>
+          </div>
+          <button class="btn sm" onclick="loadSlot('${escJs(sv.slot)}')">读档</button>
+        </div>
+      `).join("") : `<div style="font-size:12px;color:var(--text-muted);">暂无命名存档</div>`}
+    </div>
+  `;
+  if (!opts.skipScrollRestore && ins) {
+    ins.scrollTop = prevInsTop;
+  }
+}
+
+function fmtField(val, emptyText = "待剧情揭晓") {
+  const s = String(val ?? "").trim();
+  if (!s || s === "未知" || s === "待观察" || s === "待探明" || s === "暂无" || s === "—") {
+    return `<span style="opacity:0.52;font-style:italic;">${esc(emptyText)}</span>`;
+  }
+  return esc(s);
+}
+
+function openCodexAt(subtab) {
+  CODEX_SUBTAB = subtab;
+  switchTab("codex");
+}
+
+function renderCodex() {
+  const body = document.getElementById("viewBody");
+  const sess = DATA.active_session;
+  if (!sess) {
+    body.innerHTML = `
+      <div class="empty-state">
+        <h2>还没有激活的剧场喔～</h2>
+        <p style="margin-bottom:14px;">先去「📜 剧本库」或「🪪 角色卡库」开启一局，这里就会实时展示你的【玩家栏】、【伙伴栏】与【角色栏】！</p>
+        <button class="btn primary" onclick="switchTab('scenarios')">前往剧本库开局</button>
+      </div>
+    `;
+    return;
+  }
+
+  const allEnt = sess.entities || [];
+  const companions = allEnt.filter(e => e.tier === "companion");
+  const offspring = allEnt.filter(e => e.tier === "offspring");
+  const characters = allEnt.filter(e => e.tier !== "companion" && e.tier !== "offspring");
+  const p = sess.player_profile || { basic: {}, abilities: [] };
+  const pb = p.basic || {};
+  const st = sess.state || {};
+  const inv = st.inventory || [];
+  const custom = st.custom || {};
+  const sc = sess.scenario;
+  const activeAct = sc ? (sc.acts || []).find(a => a.status === "active") : null;
+  const bookMap = Object.fromEntries((DATA.lorebooks || []).map(b => [b.id, b.name]));
+  const presetObj = (DATA.presets || []).find(x => x.id === sess.preset_id);
+  const cs = sess.codex_schema || {};
+  const PL = cs.player || { name: "姓名", title: "身份", trait_a: "背景", faction: "阵营", status: "状态", location: "地点", appearance: "外貌与简介", abilities_title: "⚡ 能力信息", items_title: "🎒 物品信息" };
+  const EL = cs.entity || { role: "身份", trait_a: "背景", attitude: "态度", status: "动向", summary: "印象", sec2_title: "⚔️ 战斗/专长信息", sec2_class: "定位", sec2_power: "评级", sec2_skills: "核心专长", sec2_condition: "状态", events_title: "📖 经历事件", relations_title: "💞 角色关系", items_title: "🎒 物品信息" };
+  const OL = cs.offspring || { sec2_title: "🌟 天赋与成长潜力", talent_label: "继承天赋", stage_label: "成长阶段" };
+  const genreOpts = (DATA.genre_presets || []).map(g => `<option value="${esc(g.id)}" ${g.id === cs.id ? "selected" : ""}>🎨 ${esc(g.label)}</option>`).join("");
+  const bindTitle = sc ? `📜 ${sc.name}` : `✦ ${sess.character_name}`;
+  const sessionSwitchOpts = (DATA.sessions || []).map(s =>
+    `<option value="${esc(s.id)}" ${s.id === sess.id ? "selected" : ""}>${esc(s.display_title || s.character_id)} (F${s.floor} · 图鉴${s.codex_count ?? 0}人)</option>`
+  ).join("");
+
+  const subtabsHtml = `
+    <div class="panel-box" style="margin-bottom:12px;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;border-color:rgba(90,210,157,0.35);">
+      <div style="font-size:12px;">
+        <span class="tag green">🔒 单剧场独立绑定 · 绝不串台</span>
+        <strong style="margin-left:6px;">当前图鉴所属：${esc(bindTitle)}</strong>
+        <span style="color:var(--text-muted);margin-left:6px;">（SL 读档也会同步回溯本局图鉴）</span>
+      </div>
+      ${(DATA.sessions || []).length > 1 ? `
+        <div style="display:flex;align-items:center;gap:6px;font-size:12px;">
+          <span style="color:var(--text-muted);">切换查看其他剧本图鉴：</span>
+          <select onchange="switchCodexSession(this.value)">${sessionSwitchOpts}</select>
+        </div>
+      ` : ""}
+    </div>
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:14px;">
+      <div class="codex-subtabs" style="margin-bottom:0;">
+        <button class="codex-subtab ${CODEX_SUBTAB === "player" ? "active" : ""}" onclick="CODEX_SUBTAB='player';renderCodex()">👤 玩家栏</button>
+        <button class="codex-subtab pink ${CODEX_SUBTAB === "companions" ? "active" : ""}" onclick="CODEX_SUBTAB='companions';renderCodex()">💞 伙伴栏 (${companions.length})</button>
+        <button class="codex-subtab ${CODEX_SUBTAB === "offspring" ? "active" : ""}" style="${CODEX_SUBTAB === "offspring" ? "border-color:var(--gold);background:rgba(234,185,109,0.16);" : ""}" onclick="CODEX_SUBTAB='offspring';renderCodex()">👶 子嗣栏 (${offspring.length})</button>
+        <button class="codex-subtab ${CODEX_SUBTAB === "characters" ? "active" : ""}" onclick="CODEX_SUBTAB='characters';renderCodex()">👥 角色栏 (${characters.length})</button>
+      </div>
+      <div style="display:flex;align-items:center;gap:6px;font-size:12px;">
+        <span style="color:var(--text-muted);">世界观自适应模板：</span>
+        <select title="开局已自动按当前世界观匹配，也可随时手动微调" onchange="switchCodexGenre(this.value)">${genreOpts}</select>
+      </div>
+    </div>
+  `;
+
+  if (CODEX_SUBTAB === "player") {
+    body.innerHTML = `
+      ${subtabsHtml}
+      <div class="codex-grid">
+        <div class="codex-card">
+          <div class="codex-sec-title gold"><span>👤 基本信息</span><button class="btn sm" onclick="openPlayerEditModal()">✏️ 编辑</button></div>
+          <div class="codex-sec codex-kv">
+            <div><span style="color:var(--text-muted)">${esc(PL.name)}：</span><strong>${esc(pb.name || sess.persona_name)}</strong></div>
+            <div><span style="color:var(--text-muted)">${esc(PL.title)}：</span>${fmtField(pb.title)}</div>
+            <div><span style="color:var(--text-muted)">${esc(PL.trait_a)}：</span>${fmtField(pb.race)}</div>
+            <div><span style="color:var(--text-muted)">${esc(PL.faction)}：</span>${fmtField(pb.faction)}</div>
+            <div style="grid-column:span 2;display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+              <span style="color:var(--text-muted)">${esc(PL.status)}：</span>
+              <span class="tag green">${esc(pb.status || "健康正常")}</span>
+              ${st.mood ? `<span class="tag accent">💫 ${esc(st.mood)}</span>` : ""}
+            </div>
+            <div style="grid-column:span 2"><span style="color:var(--text-muted)">${esc(PL.location)}：</span>${fmtField(st.location)}</div>
+          </div>
+          <div class="codex-sec">
+            <div style="color:var(--text-muted);font-size:11px;margin-bottom:3px;">${esc(PL.appearance)}</div>
+            <div>${esc(pb.appearance || "暂无描述")}</div>
+          </div>
+        </div>
+
+        <div class="codex-card">
+          <div class="codex-sec-title gold"><span>${esc(PL.items_title)} (${inv.length})</span><button class="btn sm" onclick="openPlayerEditModal()">＋ 管理</button></div>
+          <div class="codex-sec" style="min-height:92px;">
+            ${inv.length
+              ? `<div style="display:flex;flex-wrap:wrap;gap:6px;">${inv.map(i => `<span class="tag gold">🎒 ${esc(i)}</span>`).join("")}</div>`
+              : `<span style="color:var(--text-muted);">随身物品栏为空</span>`}
+          </div>
+        </div>
+
+        <div class="codex-card">
+          <div class="codex-sec-title"><span>⚙️ 系统信息</span><span class="tag">${esc(sess.active_branch)} · F${sess.current_floor}</span></div>
+          <div class="codex-sec codex-kv">
+            <div><span style="color:var(--text-muted)">驱动卡：</span>${esc(sess.character_name)}</div>
+            <div><span style="color:var(--text-muted)">文风预设：</span>${esc(presetObj ? presetObj.name : sess.preset_id)}</div>
+            <div><span style="color:var(--text-muted)">图鉴模板：</span><span class="tag accent">${esc(cs.label || "自动")}</span></div>
+            <div><span style="color:var(--text-muted)">当前时间：</span>${esc(st.time || "未知")}</div>
+            <div style="grid-column:span 2"><span style="color:var(--text-muted)">当前剧本：</span>${sc ? `${esc(sc.name)} ${activeAct ? `（▶ ${esc(activeAct.title)}）` : ""}` : "自由沙盒模式"}</div>
+            <div style="grid-column:span 2"><span style="color:var(--text-muted)">挂载世界书：</span>${(sess.lorebook_ids || []).map(id => esc(bookMap[id] || id)).join(" / ") || "无"}</div>
+            ${Object.entries(custom).map(([k, v]) => `<div style="grid-column:span 2"><span style="color:var(--gold)">✦ ${esc(k)}：</span>${esc(v)}</div>`).join("")}
+          </div>
+        </div>
+
+        <div class="codex-card">
+          <div class="codex-sec-title"><span>${esc(PL.abilities_title)} (${(p.abilities || []).length})</span><button class="btn sm" onclick="openPlayerEditModal()">＋ 编辑</button></div>
+          <div class="codex-sec" style="min-height:92px;display:flex;flex-direction:column;gap:6px;">
+            ${(p.abilities || []).length ? (p.abilities || []).map(ab => `
+              <div style="padding:5px 7px;border-radius:7px;background:rgba(155,135,245,0.08);border:1px solid var(--border);">
+                <div><strong>${esc(ab.name)}</strong> <span class="tag accent">${esc(ab.level || "已掌握")}</span></div>
+                ${ab.desc ? `<div style="color:var(--text-muted);font-size:11.5px;margin-top:2px;">${esc(ab.desc)}</div>` : ""}
+              </div>
+            `).join("") : `<span style="color:var(--text-muted);">暂未记录能力或专长，剧情中习得或手动编辑即可添加</span>`}
+          </div>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  const isCompTab = CODEX_SUBTAB === "companions";
+  const isKidTab = CODEX_SUBTAB === "offspring";
+  const list = isCompTab ? companions : (isKidTab ? offspring : characters);
+  if (!list.length) {
+    body.innerHTML = `
+      ${subtabsHtml}
+      <div class="empty-state">
+        <h2>${isKidTab ? "👶 子嗣栏还没有小宝宝喔" : (isCompTab ? "💞 伙伴栏暂时空着喔" : "👥 角色栏还没有收录人物")}</h2>
+        <p>${isKidTab
+          ? "当你在剧情中与高好感伙伴缔结誓约（结婚）后，就可以迎来属于你们的孩子并自动收录进【子嗣栏】，记录血脉天赋、成长历程与纪念物品！"
+          : (isCompTab
+            ? "当剧情中与某位角色建立更亲密/信赖的关系时，AI 会自动将其晋升至伙伴栏（解锁「角色关系」与「物品信息」），好感够高还能结婚生子！"
+            : "在剧情中第一次见到的新角色或敌人会自动收录进这里，记录他们的基本信息、战斗信息与经历事件！")}</p>
+      </div>
+    `;
+    return;
+  }
+
+  body.innerHTML = `
+    ${subtabsHtml}
+    <div class="codex-grid">
+      ${list.map(ent => {
+        const cb = ent.combat || {};
+        const evs = ent.events || [];
+        const rel = ent.relations || {};
+        const items = ent.items || [];
+        const isMarried = Boolean(rel.married);
+        return `
+          <div class="codex-card ${isCompTab ? "companion" : ""}" style="${isKidTab ? "border-color:rgba(234,185,109,0.5);" : ""}">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+              <div>
+                <div style="font-size:16px;font-weight:700;">${isKidTab ? "👶" : (isMarried ? "💍" : (isCompTab ? "💞" : "👤"))} ${esc(ent.name)}</div>
+                <div style="font-size:11.5px;color:var(--text-muted);">${esc(isKidTab ? `双亲：主角 × ${ent.parent_name || "伴侣"} · ${ent.age_stage || "幼年期"}` : (ent.role || "身份待探明"))} · ${isKidTab ? "诞生" : "初遇"} F${ent.first_floor ?? "?"}</div>
+              </div>
+              <div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;">
+                ${isMarried ? `<span class="tag gold">💍 配偶</span>` : `<span class="tag ${isCompTab ? "accent" : (isKidTab ? "gold" : "")}">${esc(isKidTab ? (ent.age_stage || "幼年期") : (isCompTab ? (rel.bond || ent.attitude || "伙伴") : (ent.attitude || "初识")))}</span>`}
+                ${ent.auto_discovered ? `<span class="tag green">✨自动收录</span>` : ""}
+              </div>
+            </div>
+
+            ${!isKidTab ? (() => {
+              const ea = clampAffection(ent.affection, isCompTab ? 65 : 40);
+              const isNeg = ea < 0;
+              const valColor = isNeg ? "var(--red)" : (ea === 0 ? "var(--text-muted)" : "var(--pink)");
+              return `
+                <div>
+                  <div style="display:flex;justify-content:space-between;font-size:11.5px;">
+                    <span style="color:var(--text-muted);">${isNeg ? "💢 敌意 / 负好感度" : "💖 角色独立好感度"}</span>
+                    <strong style="color:${valColor};">${ea} / 100</strong>
+                  </div>
+                  <div class="bar-track" style="height:6px;margin-top:3px;"><div class="bar-fill${isNeg ? " negative" : ""}" style="width:${Math.abs(ea)}%"></div></div>
+                </div>
+              `;
+            })() : ""}
+
+            <div class="codex-sec">
+              <div class="codex-sec-title gold">📋 基本信息</div>
+              <div class="codex-kv">
+                <div><span style="color:var(--text-muted)">${esc(EL.trait_a)}：</span>${fmtField(ent.race)}</div>
+                <div><span style="color:var(--text-muted)">${isKidTab ? esc(OL.stage_label) : esc(EL.attitude)}：</span>${esc(isKidTab ? (ent.age_stage || "幼年期") : (ent.attitude || "中立"))}</div>
+                ${isKidTab && ent.parent_name ? `<div style="grid-column:span 2"><span style="color:var(--text-muted)">另一半父母：</span><strong>${esc(ent.parent_name)}</strong></div>` : ""}
+                <div style="grid-column:span 2"><span style="color:var(--text-muted)">${esc(EL.status)}：</span>${fmtField(ent.status, "暂无最新动向")}</div>
+                <div style="grid-column:span 2"><span style="color:var(--text-muted)">${esc(EL.summary)}：</span>${fmtField(ent.summary, "待剧情刻画")}</div>
+              </div>
+            </div>
+
+            <div class="codex-sec">
+              <div class="codex-sec-title">${isKidTab ? esc(OL.sec2_title) : esc(EL.sec2_title)}</div>
+              <div class="codex-kv">
+                ${isKidTab && ent.talent ? `<div style="grid-column:span 2"><span style="color:var(--gold)">✦ ${esc(OL.talent_label)}：</span>${esc(ent.talent)}</div>` : ""}
+                <div><span style="color:var(--text-muted)">${esc(EL.sec2_class)}：</span>${fmtField(cb.class)}</div>
+                <div><span style="color:var(--text-muted)">${esc(EL.sec2_power)}：</span>${fmtField(cb.power)}</div>
+                <div><span style="color:var(--text-muted)">${esc(EL.sec2_condition)}：</span>${esc(cb.condition || "良好")}</div>
+                <div style="grid-column:span 2"><span style="color:var(--text-muted)">${esc(EL.sec2_skills)}：</span>${fmtField(cb.skills, "尚未在剧情中展现")}</div>
+              </div>
+            </div>
+
+            <div class="codex-sec">
+              <div class="codex-sec-title">${isKidTab ? "📖 成长经历" : esc(EL.events_title)} (${evs.length})</div>
+              ${evs.length
+                ? `<ul class="event-list">${evs.map(ev => `<li>${esc(ev)}</li>`).join("")}</ul>`
+                : `<span style="color:var(--text-muted);">暂无已记录事件</span>`}
+            </div>
+
+            ${(isCompTab || isKidTab) ? `
+              <div class="codex-sec">
+                <div class="codex-sec-title pink">${isKidTab ? "💞 亲情与家庭关系" : esc(EL.relations_title)}</div>
+                <div><span style="color:var(--text-muted)">羁绊阶段：</span><strong>${esc(rel.bond || (isKidTab ? "血脉骨肉" : "信赖伙伴"))}</strong>${isCompTab && ent.affection != null ? ` <span class="tag">好感 ${ent.affection}/100</span>` : ""}</div>
+                <div style="margin-top:3px;"><span style="color:var(--text-muted)">${isKidTab ? "对父母的印象" : "对主角看法"}：</span>${esc(rel.to_player || "彼此信赖，愿意并肩同行")}</div>
+                ${(rel.others && rel.others.length) ? `<div style="margin-top:4px;color:var(--text-muted);">与其他人：${rel.others.map(x => `<span class="tag">${esc(x)}</span>`).join(" ")}</div>` : ""}
+              </div>
+
+              <div class="codex-sec">
+                <div class="codex-sec-title gold">${isKidTab ? "🎒 纪念与随身物品" : esc(EL.items_title)} (${items.length})</div>
+                ${items.length
+                  ? `<div style="display:flex;flex-wrap:wrap;gap:5px;">${items.map(it => `<span class="tag gold">${esc(it)}</span>`).join("")}</div>`
+                  : `<span style="color:var(--text-muted);">暂无特殊随身物品或赠礼</span>`}
+              </div>
+            ` : ""}
+
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;padding-top:4px;">
+              ${isCompTab ? `
+                ${isMarried
+                  ? `<button class="btn sm primary" onclick="addChildWith('${escJs(ent.name)}')">👶 迎来子嗣</button>`
+                  : `<button class="btn sm primary" onclick="marryPartner('${escJs(ent.id)}','${escJs(ent.name)}')">💍 缔结誓约</button>`}
+                <button class="btn sm" onclick="changeEntityTier('${escJs(ent.id)}','character')">↩ 移回角色栏</button>
+              ` : (isKidTab ? "" : `<button class="btn sm primary" onclick="changeEntityTier('${escJs(ent.id)}','companion')">💞 升为伙伴</button>`)}
+              <button class="btn sm" onclick="openEntityEditModal('${escJs(ent.id)}')">✏️ 编辑</button>
+              ${ent.promoted_card_id
+                ? `<span class="tag accent">✓ 已转正角色卡</span>`
+                : `<button class="btn sm" onclick="promoteEntity('${escJs(ent.id)}')">⭐ 转正角色卡</button>`}
+              <button class="btn sm danger" title="从当前剧场图鉴中删除" onclick="deleteEntityItem('${escJs(ent.id)}','${escJs(ent.name)}')">🗑️</button>
+            </div>
+          </div>
+        `;
+      }).join("")}
+    </div>
+  `;
+}
+
+async function marryPartner(entityId, name) {
+  const vow = prompt(`与「${name}」缔结伴侣誓约！写一句纪念誓言（可保持默认）：`, `在命运交汇的此刻许下约定，与${name}正式结为伴侣`);
+  if (vow === null) return;
+  await api("/api/session/marry", { entity_id: entityId, vow });
+  toast(`💍 恭喜！已与「${name}」正式结为伴侣，现在可以在伙伴栏或剧情中迎来你们的子嗣啦！`);
+  await refresh(true);
+}
+
+function addChildWith(parentName) {
+  openEntityEditModal(null);
+  document.getElementById("eeTitle").textContent = `👶 迎来与「${parentName}」的子嗣`;
+  document.getElementById("eeTier").value = "offspring";
+  document.getElementById("eeParent").value = parentName;
+  document.getElementById("eeAgeStage").value = "幼年期";
+  document.getElementById("eeRole").value = `主角与${parentName}之子嗣`;
+  document.getElementById("eeBond").value = "血脉骨肉";
+}
+
+async function changeEntityTier(entityId, tier) {
+  let bond = null;
+  if (tier === "companion") {
+    bond = prompt("设定与主角的羁绊阶段（可留空默认『信赖伙伴』）：", "信赖伙伴");
+    if (bond === null) return;
+  }
+  await api("/api/session/entity/tier", { entity_id: entityId, tier, bond: bond || undefined });
+  toast(tier === "companion" ? "💞 已晋升进入【伙伴栏】，解锁角色关系与物品信息！" : "已移回【角色栏】");
+  await refresh(true);
+}
+
+async function switchCodexGenre(genreId) {
+  await api("/api/session/codex_genre", { genre_id: genreId });
+  toast("🎨 已切换图鉴世界观模板，字段已自动适配！");
+  await refresh(true);
+}
+
+async function switchCodexSession(sid) {
+  await api("/api/session/resume", { session_id: sid });
+  toast("🔒 已切换到该剧本专属的独立角色图鉴！");
+  await refresh(true);
+}
+
+function openPlayerEditModal() {
+  const sess = DATA.active_session;
+  if (!sess) return;
+  const PL = (sess.codex_schema && sess.codex_schema.player) || {};
+  if (PL.name) document.getElementById("peLblName").textContent = PL.name;
+  if (PL.title) document.getElementById("peLblTitle").textContent = PL.title;
+  if (PL.trait_a) document.getElementById("peLblTrait").textContent = PL.trait_a;
+  if (PL.faction) document.getElementById("peLblFaction").textContent = PL.faction;
+  if (PL.status) document.getElementById("peLblStatus").textContent = PL.status;
+  if (PL.appearance) document.getElementById("peLblAppear").textContent = PL.appearance;
+  if (PL.abilities_title) document.getElementById("peLblAbil").textContent = `${PL.abilities_title}（每行一条：名称|等级|描述）`;
+  if (PL.items_title) document.getElementById("peLblItems").textContent = `${PL.items_title}（每行一件）`;
+  const p = sess.player_profile || { basic: {}, abilities: [] };
+  const pb = p.basic || {};
+  document.getElementById("peName").value = pb.name || sess.persona_name || "";
+  document.getElementById("peTitle").value = pb.title || "";
+  document.getElementById("peRace").value = pb.race || "";
+  document.getElementById("peFaction").value = pb.faction || "";
+  document.getElementById("peStatus").value = pb.status || "";
+  document.getElementById("peAppear").value = pb.appearance || "";
+  document.getElementById("peAbilities").value = (p.abilities || []).map(a => `${a.name}|${a.level || "已掌握"}|${a.desc || ""}`).join("\n");
+  document.getElementById("peItems").value = ((sess.state && sess.state.inventory) || []).join("\n");
+  openModal("playerEditModal");
+}
+
+async function submitPlayerEdit() {
+  const abilities = document.getElementById("peAbilities").value.split("\n").map(s => s.trim()).filter(Boolean).map(line => {
+    const parts = line.split(/[|｜]/).map(x => x.trim());
+    return { name: parts[0], level: parts[1] || "已掌握", desc: parts[2] || "" };
+  });
+  const inventory = document.getElementById("peItems").value.split("\n").map(s => s.trim()).filter(Boolean);
+  await api("/api/session/player", {
+    basic: {
+      name: document.getElementById("peName").value.trim(),
+      title: document.getElementById("peTitle").value.trim(),
+      race: document.getElementById("peRace").value.trim(),
+      faction: document.getElementById("peFaction").value.trim(),
+      status: document.getElementById("peStatus").value.trim(),
+      appearance: document.getElementById("peAppear").value.trim(),
+    },
+    abilities,
+    inventory,
+  });
+  closeModal("playerEditModal");
+  toast("已保存玩家栏档案");
+  await refresh(true);
+}
+
+function openEntityEditModal(entityId) {
+  const sess = DATA.active_session;
+  const EL = (sess && sess.codex_schema && sess.codex_schema.entity) || {};
+  const OL = (sess && sess.codex_schema && sess.codex_schema.offspring) || {};
+  if (EL.role) document.getElementById("eeLblRole").textContent = EL.role;
+  if (EL.trait_a) document.getElementById("eeLblTrait").textContent = EL.trait_a;
+  if (EL.attitude) document.getElementById("eeLblAtt").textContent = EL.attitude;
+  if (EL.summary) document.getElementById("eeLblSum").textContent = EL.summary;
+  if (EL.status) document.getElementById("eeLblStatus").textContent = EL.status;
+  if (EL.sec2_class) document.getElementById("eeLblCClass").textContent = EL.sec2_class;
+  if (EL.sec2_power) document.getElementById("eeLblCPower").textContent = EL.sec2_power;
+  if (EL.sec2_skills) document.getElementById("eeLblCSkills").textContent = EL.sec2_skills;
+  if (OL.talent_label) document.getElementById("eeLblTalent").textContent = `${OL.talent_label}（子嗣栏填写，可选）`;
+  const ent = entityId ? (sess?.entities || []).find(e => e.id === entityId) : null;
+  document.getElementById("eeTitle").textContent = ent ? `🧭 编辑档案：${ent.name}` : "🧭 手动收录新人物";
+  document.getElementById("eeId").value = ent ? ent.id : "";
+  document.getElementById("eeName").value = ent ? ent.name : "";
+  document.getElementById("eeTier").value = ent ? (ent.tier || "character") : (CODEX_SUBTAB === "companions" ? "companion" : (CODEX_SUBTAB === "offspring" ? "offspring" : "character"));
+  document.getElementById("eeRole").value = ent ? (ent.role || "") : "";
+  document.getElementById("eeRace").value = ent ? (ent.race || "") : "";
+  document.getElementById("eeParent").value = ent ? (ent.parent_name || "") : "";
+  document.getElementById("eeAgeStage").value = ent ? (ent.age_stage || "") : "";
+  document.getElementById("eeTalent").value = ent ? (ent.talent || "") : "";
+  document.getElementById("eeAttitude").value = ent ? (ent.attitude || "") : "初见/中立";
+  document.getElementById("eeAff").value = ent && ent.affection != null ? String(ent.affection) : (CODEX_SUBTAB === "companions" ? "65" : "40");
+  document.getElementById("eeAliases").value = ent ? (ent.aliases || []).join(", ") : "";
+  document.getElementById("eeSummary").value = ent ? (ent.summary || "") : "";
+  document.getElementById("eeStatus").value = ent ? (ent.status || "") : "";
+  const cb = (ent && ent.combat) || {};
+  document.getElementById("eeCombatClass").value = cb.class || "";
+  document.getElementById("eeCombatPower").value = cb.power || "";
+  document.getElementById("eeCombatSkills").value = cb.skills || "";
+  document.getElementById("eeEvents").value = ent ? (ent.events || []).join("\n") : "";
+  const rel = (ent && ent.relations) || {};
+  document.getElementById("eeBond").value = rel.bond || "";
+  document.getElementById("eeToPlayer").value = rel.to_player || "";
+  document.getElementById("eeOthers").value = (rel.others || []).join("\n");
+  document.getElementById("eeItems").value = ent ? (ent.items || []).join(", ") : "";
+  openModal("entityEditModal");
+}
+
+async function submitEntityEdit() {
+  const name = document.getElementById("eeName").value.trim();
+  if (!name) return toast("请输入人物姓名");
+  const events = document.getElementById("eeEvents").value.split("\n").map(s => s.trim()).filter(Boolean);
+  const others = document.getElementById("eeOthers").value.split("\n").map(s => s.trim()).filter(Boolean);
+  const items = document.getElementById("eeItems").value.split(/[,，、]/).map(s => s.trim()).filter(Boolean);
+  await api("/api/session/entity", {
+    id: document.getElementById("eeId").value.trim() || undefined,
+    name,
+    kind: "NPC",
+    tier: document.getElementById("eeTier").value,
+    role: document.getElementById("eeRole").value.trim(),
+    race: document.getElementById("eeRace").value.trim() || "未知",
+    parent_name: document.getElementById("eeParent").value.trim(),
+    age_stage: document.getElementById("eeAgeStage").value.trim(),
+    talent: document.getElementById("eeTalent").value.trim(),
+    attitude: document.getElementById("eeAttitude").value.trim() || "中立",
+    affection: clampAffection(document.getElementById("eeAff").value.trim(), 0),
+    aliases: document.getElementById("eeAliases").value.trim(),
+    summary: document.getElementById("eeSummary").value.trim(),
+    status: document.getElementById("eeStatus").value.trim(),
+    combat: {
+      class: document.getElementById("eeCombatClass").value.trim() || "待探明",
+      power: document.getElementById("eeCombatPower").value.trim() || "未知",
+      skills: document.getElementById("eeCombatSkills").value.trim() || "待观察",
+    },
+    events,
+    relations: {
+      bond: document.getElementById("eeBond").value.trim(),
+      to_player: document.getElementById("eeToPlayer").value.trim(),
+      others,
+    },
+    items,
+  });
+  closeModal("entityEditModal");
+  toast(`已保存人物档案：${name}`);
+  await refresh(true);
+}
+
+function _isChapterDistilled(novel, chIdx) {
+  return (novel.distilled_ranges || []).some(r => chIdx >= Number(r.start) && chIdx <= Number(r.end));
+}
+
+function renderNovels() {
+  const body = document.getElementById("viewBody");
+  const novels = DATA.novels || [];
+  if (!novels.length) {
+    body.innerHTML = `
+      <div class="empty-state">
+        <h2>📚 小说蒸馏工坊还是空的喔～</h2>
+        <p style="max-width:520px;line-height:1.7;margin-bottom:16px;">
+          直接把任何原创小说或网文的 <strong>.txt 文件</strong>拖到左下角（或点击下方按钮）！<br/>
+          本地 Python 会以 <strong>0 Token</strong> 自动解决 GBK/UTF-8 编码乱码、按章切分并估算字数与 Token；你可以按卷分批勾选（如先蒸馏前 20 章，玩到后面再增量追加），一键生成指令发给 Antigravity 自动产出 <strong>世界卡 + 世界书 + 主线剧本 + 玩家人设</strong>！
+        </p>
+        <button class="btn primary" onclick="document.getElementById('fileInput').click()">📥 选择或拖入 .txt 小说</button>
+      </div>
+    `;
+    return;
+  }
+
+  if (!SELECTED_NOVEL_ID || !novels.some(n => n.id === SELECTED_NOVEL_ID)) {
+    SELECTED_NOVEL_ID = novels[0].id;
+  }
+  const cur = novels.find(n => n.id === SELECTED_NOVEL_ID) || novels[0];
+  const chs = cur.chapters || [];
+  const totalCh = cur.chapter_count || chs.length || 1;
+  const maxDistilledEnd = (cur.distilled_ranges || []).reduce((mx, r) => Math.max(mx, Number(r.end || 0)), 0);
+  const defStart = maxDistilledEnd > 0 && maxDistilledEnd < totalCh ? maxDistilledEnd + 1 : 1;
+  const defEnd = Math.min(totalCh, defStart + 19);
+  const hasTargets = Boolean(cur.targets && (cur.targets.scenario_id || cur.targets.lorebook_id));
+
+  body.innerHTML = `
+    <div style="display:flex;flex-direction:column;gap:14px;">
+      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
+        ${novels.map(n => `
+          <div class="codex-subtab ${n.id === cur.id ? "active" : ""}" style="display:inline-flex;align-items:center;gap:8px;" onclick="SELECTED_NOVEL_ID='${escJs(n.id)}';renderNovels()">
+            <span>📖 ${esc(n.title)}</span>
+            <span class="tag">${n.chapter_count}章 · ${(n.total_chars / 10000).toFixed(1)}万字</span>
+            <button class="btn sm danger" style="padding:1px 5px;" title="删除小说切片" onclick="event.stopPropagation();deleteNovel('${escJs(n.id)}')">✕</button>
+          </div>
+        `).join("")}
+      </div>
+
+      <div class="codex-grid" style="grid-template-columns:1.15fr 1fr;">
+        <div class="codex-card">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <div>
+              <div style="font-size:16px;font-weight:700;">📖 《${esc(cur.title)}》</div>
+              <div style="font-size:11.5px;color:var(--text-muted);">编码：${esc(cur.encoding || "utf-8")} · 共 ${totalCh} 章 · ${(cur.total_chars / 10000).toFixed(2)} 万字 · 全本约 ${(cur.est_tokens / 10000).toFixed(1)} 万 Token</div>
+            </div>
+            ${(cur.distilled_ranges || []).length
+              ? `<span class="tag green">✅ 已蒸馏 ${cur.distilled_ranges.map(r => `${r.start}-${r.end}章`).join("、")}</span>`
+              : `<span class="tag gold">待蒸馏</span>`}
+          </div>
+
+          ${(cur.top_terms && cur.top_terms.length) ? `
+            <div class="codex-sec">
+              <div class="codex-sec-title">🔍 本地 0-Token 预提取高频候选词（供世界书参考）</div>
+              <div style="display:flex;flex-wrap:wrap;gap:5px;">
+                ${cur.top_terms.slice(0, 18).map(t => `<span class="tag accent">${esc(t)}</span>`).join("")}
+              </div>
+            </div>
+          ` : ""}
+
+          <div class="codex-sec" style="display:flex;flex-direction:column;gap:8px;">
+            <div class="codex-sec-title gold">⚡ 选卷切片与 Token 预算控制</div>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;">
+              <button class="btn sm" onclick="setNovelRange(1, Math.min(${totalCh}, 10))">前 10 章</button>
+              <button class="btn sm" onclick="setNovelRange(1, Math.min(${totalCh}, 20))">前 20 章（推荐）</button>
+              <button class="btn sm" onclick="setNovelRange(1, Math.min(${totalCh}, 30))">前 30 章</button>
+              ${maxDistilledEnd > 0 && maxDistilledEnd < totalCh ? `<button class="btn sm primary" onclick="setNovelRange(${maxDistilledEnd + 1}, Math.min(${totalCh}, ${maxDistilledEnd + 20}))">▶ 下一批未蒸馏 (${maxDistilledEnd + 1}~${Math.min(totalCh, maxDistilledEnd + 20)})</button>` : ""}
+              <button class="btn sm" onclick="setNovelRange(1, ${totalCh})">全本 (${totalCh}章)</button>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr 1.4fr;gap:8px;align-items:end;">
+              <div class="form-row"><label>起始章</label><input id="nvStart" type="text" value="${defStart}" oninput="updateNovelBudget()" /></div>
+              <div class="form-row"><label>结束章</label><input id="nvEnd" type="text" value="${defEnd}" oninput="updateNovelBudget()" /></div>
+              <div class="form-row">
+                <label>蒸馏模式</label>
+                <select id="nvMode">
+                  <option value="create" ${hasTargets ? "" : "selected"}>✨ 首次生成全套四件套</option>
+                  <option value="append" ${hasTargets ? "selected" : ""}>➕ 增量追加到已有剧本与世界书</option>
+                </select>
+              </div>
+            </div>
+            <div id="nvBudgetBar" style="padding:7px 9px;border-radius:8px;background:rgba(155,135,245,0.1);border:1px solid var(--border);font-size:12px;"></div>
+            <div class="form-row"><label>主角开局身份偏好（可选）</label><input id="nvRole" type="text" placeholder="例如：作为原著主角 / 作为身怀系统的无名外门弟子穿越者..." /></div>
+            <div class="form-row"><label>补充偏好（可选）</label><input id="nvNote" type="text" placeholder="例如：偏暗黑悬疑文风 / 重点收录女配角档案..." /></div>
+            ${typeof isApiMode === "function" && isApiMode()
+              ? `
+                <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                  <button class="btn primary" style="flex:1;justify-content:center;padding:9px 14px;" onclick="startApiNovelDistill('${escJs(cur.id)}')">⚡ 用当前 API 一键自动蒸馏四件套</button>
+                  <button class="btn" style="padding:9px 12px;" onclick="prepareAndCopyDistill('${escJs(cur.id)}')" title="复制切片指令给 Antigravity">📋 复制指令</button>
+                </div>
+                <div id="nvDistillBox" style="display:none;padding:9px 11px;border-radius:9px;background:rgba(90,210,157,0.08);border:1px solid rgba(90,210,157,0.35);font-size:12px;"></div>
+              `
+              : `<button class="btn primary" style="justify-content:center;padding:9px 14px;" onclick="prepareAndCopyDistill('${escJs(cur.id)}')">📋 生成精炼切片并复制蒸馏指令（发往反重力）</button>`}
+          </div>
+        </div>
+
+        <div class="codex-card" style="max-height:560px;">
+          <div class="codex-sec-title"><span>📑 章节目录预览（共 ${chs.length} 章）</span><span style="color:var(--text-muted);font-weight:400;">点击章节快速设为起点</span></div>
+          <div style="overflow-y:auto;display:flex;flex-direction:column;gap:5px;padding-right:4px;">
+            ${chs.map(c => {
+              const done = _isChapterDistilled(cur, c.index);
+              return `
+                <div style="padding:6px 8px;border-radius:8px;background:rgba(12,14,23,0.45);border:1px solid ${done ? "rgba(90,210,157,0.35)" : "var(--border)"};cursor:pointer;font-size:11.5px;" onclick="setNovelRange(${c.index}, Math.min(${totalCh}, ${c.index + 19}))">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                    <strong>#${c.index} ${esc(c.title)}</strong>
+                    <span class="tag ${done ? "green" : ""}">${done ? "✅ 已蒸馏" : `${c.chars}字`}</span>
+                  </div>
+                  <div style="color:var(--text-muted);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;">${esc(c.preview)}</div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+  updateNovelBudget();
+}
+
+function setNovelRange(s, e) {
+  const sEl = document.getElementById("nvStart");
+  const eEl = document.getElementById("nvEnd");
+  if (sEl) sEl.value = String(s);
+  if (eEl) eEl.value = String(e);
+  updateNovelBudget();
+}
+
+function updateNovelBudget() {
+  const bar = document.getElementById("nvBudgetBar");
+  const cur = (DATA?.novels || []).find(n => n.id === SELECTED_NOVEL_ID);
+  if (!bar || !cur) return;
+  const s = Math.max(1, Number(document.getElementById("nvStart")?.value || 1));
+  const e = Math.max(s, Number(document.getElementById("nvEnd")?.value || s));
+  const sel = (cur.chapters || []).filter(c => c.index >= s && c.index <= e);
+  const chars = sel.reduce((a, c) => a + Number(c.chars || 0), 0);
+  const toks = sel.reduce((a, c) => a + Number(c.est_tokens || 0), 0);
+  let badge = `<span class="tag green">🟢 极省流推荐</span>`;
+  if (toks > 120000) badge = `<span class="tag" style="color:var(--red);border-color:var(--red);">🔴 篇幅较大，强烈建议缩减至 10~25 章分批蒸馏</span>`;
+  else if (toks > 60000) badge = `<span class="tag gold">🟡 中等消耗，适合单次按卷蒸馏</span>`;
+  bar.innerHTML = `已选 <strong>${sel.length} 章</strong>（第 ${s}～${e} 章）· 约 <strong>${(chars / 10000).toFixed(2)} 万字</strong> · 预估 <strong>~${(toks / 10000).toFixed(1)} 万 Token</strong> &nbsp;${badge}`;
+}
+
+async function prepareAndCopyDistill(novelId) {
+  const start_ch = Number(document.getElementById("nvStart")?.value || 1);
+  const end_ch = Number(document.getElementById("nvEnd")?.value || start_ch);
+  const mode = document.getElementById("nvMode")?.value || "create";
+  const player_role = document.getElementById("nvRole")?.value.trim() || "";
+  const extra_note = document.getElementById("nvNote")?.value.trim() || "";
+  const res = await api("/api/novel/prepare_distill", { novel_id: novelId, start_ch, end_ch, mode, player_role, extra_note });
+  await _copyText(res.prompt);
+  toast(`📋 已切出第 ${res.start_ch}～${res.end_ch} 章并复制蒸馏指令！去 Antigravity 聊天框按 Ctrl+V 回车即可自动生成全套世界观！`);
+}
+
+async function deleteNovel(novelId) {
+  if (!confirm(`确定删除小说工坊里的切片缓存 ${novelId} 吗？（已生成的世界书/剧本不会受影响）`)) return;
+  await api("/api/novel/delete", { novel_id: novelId });
+  if (SELECTED_NOVEL_ID === novelId) SELECTED_NOVEL_ID = null;
+  toast("已删除小说切片缓存");
+  await refresh(true);
+}
+
+function renderScenarios() {
+  const body = document.getElementById("viewBody");
+  const scenarios = DATA.scenarios || [];
+  const charMap = Object.fromEntries((DATA.characters || []).map(c => [c.id, c.name]));
+  if (!scenarios.length) {
+    body.innerHTML = `<div class="empty-state"><h2>还没有剧本喔～</h2><p style="margin-bottom:14px;">点击右上角「＋ 创建自定义剧本」即可打造你的专属主线故事！</p></div>`;
+    return;
+  }
+  body.innerHTML = `
+    <div class="panel-box" style="margin-bottom:14px;font-size:12.5px;color:var(--text-muted);">
+      📜 <strong style="color:var(--text);">章节剧本导演模式：</strong>严格按照剧本章节一幕一幕推进（支持从任意章节切入，或从序章一路连载通关！），沿途首次登场的核心人物与对手会自动收录进右侧「👥 邂逅人物图鉴」。也可以随时创建或通过小说工坊蒸馏更多主线与番外剧本！
+    </div>
+    <div class="card-grid">
+      ${scenarios.map(sc => {
+        const acts = sc.acts || [];
+        const cat = sc.category || "自定义";
+        const actOpts = acts.map(a => `<option value="${esc(a.id)}">${esc(a.title)}</option>`).join("");
+        return `
+          <div class="char-tile">
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+              <div>
+                <div style="font-weight:700;font-size:15px;">📜 ${esc(sc.name)}</div>
+                <div style="font-size:11.5px;color:var(--text-muted);">${esc(sc.world || "通用世界观")} · 领衔：${esc(charMap[sc.recommended_char] || sc.recommended_char || "默认")}</div>
+              </div>
+              <span class="tag ${cat === "主线" ? "gold" : "accent"}">${esc(cat)} · ${acts.length}章</span>
+            </div>
+            <div style="font-size:12.5px;color:#cfd2e8;">${esc(sc.summary || "")}</div>
+            <div style="display:flex;flex-direction:column;gap:3px;max-height:145px;overflow-y:auto;background:rgba(12,14,23,0.45);border:1px solid var(--border);border-radius:8px;padding:7px 9px;">
+              <div style="font-size:11px;color:var(--accent);font-weight:600;margin-bottom:2px;">章节目录（顺序连载，自动收录沿途登场人物）</div>
+              ${acts.map(a => `<div style="font-size:11.5px;color:var(--text-muted);">${esc(a.title)}</div>`).join("")}
+            </div>
+            <div style="display:flex;gap:8px;margin-top:auto;padding-top:6px;align-items:center;">
+              <select id="scStartAct_${esc(sc.id)}" style="flex:1;min-width:0;" title="选择起始章节">${actOpts}</select>
+              <button class="btn primary" style="flex-shrink:0;" onclick="startScenario('${escJs(sc.id)}')">▶ 开始主线</button>
+              <button class="btn sm danger" style="flex-shrink:0;" title="删除剧本" onclick="deleteScenarioItem('${escJs(sc.id)}','${escJs(sc.name)}')">🗑️</button>
+            </div>
+          </div>
+        `;
+      }).join("")}
+    </div>
+  `;
+}
+
+async function startScenario(scenarioId) {
+  const actSel = document.getElementById(`scStartAct_${scenarioId}`);
+  const start_act = actSel ? actSel.value : null;
+  await api("/api/session/start", { scenario_id: scenarioId, start_act });
+  const apiOn = typeof isApiMode === "function" && isApiMode();
+  toast(apiOn
+    ? "📜 剧本已开局！右侧已加载章节进度条，直接在下方输入或点击选项即可开始游玩！"
+    : "📜 剧本已开局！右侧已加载章节进度条，快去 Antigravity 聊天框发「进入酒馆，接当前局」吧！");
+  ACTIVE_TAB = "stage";
+  document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === "stage"));
+  await refresh(true);
+}
+
+function openScenarioModal() {
+  const sel = document.getElementById("scChar");
+  sel.innerHTML = (DATA.characters || []).map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("");
+  openModal("scenarioModal");
+}
+
+async function submitNewScenario() {
+  const name = document.getElementById("scName").value.trim();
+  if (!name) return toast("请输入剧本名称");
+  const rawActs = document.getElementById("scActs").value.split("\n").map(s => s.trim()).filter(Boolean);
+  const acts = rawActs.length
+    ? rawActs.map((line, i) => ({ id: `act${i + 1}`, title: line, goal: line }))
+    : [{ id: "act1", title: "第一幕 · 序章", goal: "展开调查并推进主线" }];
+  const cast_pool = document.getElementById("scPool").value.split("\n").map(s => s.trim()).filter(Boolean);
+  const rawClock = document.getElementById("scClock").value.trim();
+  let clock = null;
+  if (rawClock) {
+    const parts = rawClock.split(/[:：]/).map(s => s.trim());
+    if (parts.length >= 2) {
+      const val = Number(parts[1]) || 24;
+      clock = { label: parts[0], current: val, max: val, unit: parts[2] || "", direction: "down" };
+    }
+  }
+  const activePid = DATA.config.active_persona || "doctor";
+  const pObj = (DATA.personas || []).find(p => p.id === activePid);
+  await api("/api/scenario/save", {
+    name,
+    world: document.getElementById("scWorld").value.trim() || "自定义世界观",
+    summary: document.getElementById("scSummary").value.trim(),
+    recommended_char: document.getElementById("scChar").value,
+    recommended_persona: activePid,
+    recommended_lorebooks: (pObj && pObj.default_lorebooks) || [],
+    recommended_preset: (pObj && pObj.default_preset) || DATA.config.default_preset || "arknights_story",
+    opening: document.getElementById("scOpening").value.trim(),
+    clock,
+    acts,
+    cast_pool,
+    director_rules: [
+      "顺着当前分幕大纲推进主线，同时允许玩家自由偏航与创意破局。",
+      "剧情中凡是首次登场的未收录新角色，立刻用 --npc 自动建档收录进人物图鉴！"
+    ],
+  });
+  closeModal("scenarioModal");
+  toast(`已保存自定义剧本：${name}`);
+  await refresh(true);
+}
+
+async function promoteEntity(entityId) {
+  const res = await api("/api/session/entity/promote", { entity_id: entityId, add_to_cast: true });
+  toast(`⭐ 已将「${res.card.name}」转正为永久角色卡并拉入同台群聊！`);
+  await refresh(true);
+}
+
+function renderCharacters() {
+  const body = document.getElementById("viewBody");
+  const chars = [...(DATA.characters || [])].sort((a, b) => {
+    const aw = (a.tags || []).includes("世界卡") ? 0 : 1;
+    const bw = (b.tags || []).includes("世界卡") ? 0 : 1;
+    return aw - bw;
+  });
+  const personas = DATA.personas || [];
+  const activePid = DATA.config.active_persona || (personas[0] && personas[0].id) || "default_user";
+  const pOpts = personas.map(p => `<option value="${esc(p.id)}" ${p.id === activePid ? "selected" : ""}>👤 ${esc(p.name)}${p.world ? ` · ${esc(p.world)}` : ""}</option>`).join("");
+  body.innerHTML = `
+    <div class="panel-box" style="margin-bottom:14px;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;">
+      <div style="font-size:12.5px;">
+        <strong>开局身份（玩家人设卡）：</strong>
+        <span style="color:var(--text-muted);">开局将自动采用所选人设卡及其绑定的世界书与文风预设</span>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        <select id="launchPersonaSel" onchange="selectPersona(this.value, false)">${pOpts}</select>
+        <button class="btn sm" onclick="switchTab('settings')">管理人设卡</button>
+      </div>
+    </div>
+    <div class="card-grid">
+      ${chars.map(c => {
+        const isWorldCard = (c.tags || []).includes("世界卡");
+        const av = c.avatar
+          ? `<img class="avatar" style="width:52px;height:52px;border-radius:12px" src="${esc(c.avatar)}" />`
+          : `<div class="avatar" style="width:52px;height:52px;border-radius:12px;font-size:22px">${isWorldCard ? "🌍" : "✦"}</div>`;
+        const gList = [c.first_mes, ...(c.alternate_greetings || [])];
+        const gOpts = gList
+          .map((txt, i) => {
+            const clean = String(txt || "").replace(/\s+/g, " ").trim();
+            return `<option value="${i}" title="${esc(clean)}">开场白 #${i + 1}</option>`;
+          }).join("") + `<option value="custom">✨ 自定义开场…</option>`;
+        const firstPreview = String(gList[0] || "").replace(/\s+/g, " ").trim();
+        return `
+          <div class="char-tile" style="${isWorldCard ? "border-color:rgba(234,185,109,0.65);box-shadow:0 0 0 1px rgba(234,185,109,0.25);" : ""}">
+            <div style="display:flex;gap:12px;align-items:center;">
+              ${av}
+              <div style="min-width:0;">
+                <div style="font-weight:700;font-size:15px;">${esc(c.name)}</div>
+                <div style="font-size:11.5px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(c.personality || "自定义角色卡")}</div>
+              </div>
+            </div>
+            <div style="font-size:12.5px;color:#cfd2e8;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;">${esc(c.description || "暂无简介")}</div>
+            <div style="display:flex;flex-wrap:wrap;gap:5px;">
+              ${(c.tags || []).map(t => `<span class="tag">${esc(t)}</span>`).join("")}
+              ${c.has_character_book ? `<span class="tag accent">📖 内嵌世界书</span>` : ""}
+            </div>
+            <div id="gprev_${esc(c.id)}" style="font-size:11.5px;color:var(--text-muted);background:rgba(12,14,23,0.45);border:1px solid var(--border);border-radius:8px;padding:6px 8px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">
+              「${esc(firstPreview || "默认开场白")}」
+            </div>
+            <div style="display:flex;gap:8px;margin-top:auto;padding-top:4px;align-items:center;">
+              <select id="greet_${esc(c.id)}" style="flex:1;min-width:0;" onchange="updateGreetPreview('${escJs(c.id)}', this.value)">${gOpts}</select>
+              <button class="btn primary" style="flex-shrink:0;" onclick="startWithChar('${escJs(c.id)}')">▶ 开局</button>
+              <button class="btn sm danger" style="flex-shrink:0;" title="删除角色卡" onclick="deleteCharacterItem('${escJs(c.id)}','${escJs(c.name)}')">🗑️</button>
+            </div>
+          </div>
+        `;
+      }).join("")}
+    </div>
+  `;
+}
+
+function renderLorebooks() {
+  const body = document.getElementById("viewBody");
+  const books = DATA.lorebooks || [];
+  body.innerHTML = `
+    <div class="panel-box" style="margin-bottom:16px;">
+      <h3><span>🧪 世界书触发模拟器（测试关键词 / 次级限定 / 递归联动）</span></h3>
+      <div style="display:flex;gap:8px;">
+        <input id="loreTestInput" type="text" style="flex:1" placeholder="输入一句玩家台词，例如：我想打听午夜电车和记忆残页..." />
+        <button class="btn primary" onclick="runLoreTest()">立即测试触发</button>
+      </div>
+      <div id="loreTestResult" style="margin-top:10px;"></div>
+    </div>
+    ${books.map(b => `
+      <div style="margin-bottom:20px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;">
+          <h3 style="margin:0;font-size:14px;">📚 ${esc(b.name)} <span class="tag">${esc(b.id)}</span></h3>
+          <button class="btn sm danger" onclick="deleteLorebookItem('${escJs(b.id)}','${escJs(b.name)}')">🗑️ 删除整本</button>
+        </div>
+        ${(b.entries || []).map(e => `
+          <div class="lore-entry ${e.enabled ? "" : "disabled"}">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px;">
+              <div>
+                <strong>${esc(e.comment)}</strong>
+                ${e.constant ? `<span class="tag gold">常驻 Constant</span>` : ""}
+                ${e.sticky ? `<span class="tag green">Sticky ${e.sticky}轮</span>` : ""}
+                ${e.cooldown ? `<span class="tag">CD ${e.cooldown}轮</span>` : ""}
+                ${e.selective && (e.secondary_keys || []).length ? `<span class="tag accent">${esc(e.selective_logic)}: ${esc(e.secondary_keys.join(", "))}</span>` : ""}
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <label style="font-size:12px;display:flex;align-items:center;gap:5px;">
+                  <input type="checkbox" ${e.enabled ? "checked" : ""} onchange="toggleLoreEntry('${escJs(b.id)}','${escJs(e.uid)}',this.checked)" /> 启用
+                </label>
+                <button class="btn sm danger" title="删除此词条" onclick="deleteLoreEntryItem('${escJs(b.id)}','${escJs(e.uid)}','${escJs(e.comment)}')">🗑️</button>
+              </div>
+            </div>
+            <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:6px;">关键词：${(e.keys || []).length ? esc(e.keys.join(" · ")) : "（无，常驻触发）"}</div>
+            <div style="font-size:12.5px;color:#dadcf0;">${esc(e.content)}</div>
+          </div>
+        `).join("")}
+      </div>
+    `).join("")}
+  `;
+}
+
+function renderSettings() {
+  const body = document.getElementById("viewBody");
+  const personas = DATA.personas || [];
+  const activePid = DATA.config.active_persona;
+  const bookNameMap = Object.fromEntries((DATA.lorebooks || []).map(b => [b.id, b.name]));
+  const presetNameMap = Object.fromEntries((DATA.presets || []).map(p => [p.id, p.name]));
+
+  body.innerHTML = `
+    <div style="display:flex;flex-direction:column;gap:18px;">
+      <div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <h3 style="font-size:14px;">👤 玩家人设卡库（可拥有多张人设卡，各自绑定不同世界书与预设）</h3>
+          <button class="btn sm primary" onclick="openPersonaModal(null)">＋ 新建人设卡</button>
+        </div>
+        <div class="card-grid">
+          ${personas.map(p => {
+            const isActive = p.id === activePid;
+            const boundBooks = (p.default_lorebooks || []).map(bid => `<span class="tag accent">📖 ${esc(bookNameMap[bid] || bid)}</span>`).join("");
+            const boundPreset = p.default_preset ? `<span class="tag gold">✍️ ${esc(presetNameMap[p.default_preset] || p.default_preset)}</span>` : "";
+            return `
+              <div class="char-tile" style="${isActive ? "border-color:var(--accent);box-shadow:0 0 0 1px var(--accent);" : ""}">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+                  <div>
+                    <div style="font-weight:700;font-size:15px;">👤 ${esc(p.name)} ${isActive ? `<span class="tag green">当前激活</span>` : ""}</div>
+                    <div style="font-size:11.5px;color:var(--text-muted);">${esc(p.world || "通用世界观")} · ${esc(p.id)}</div>
+                  </div>
+                </div>
+                <div style="font-size:12.5px;color:#cfd2e8;min-height:42px;">${esc(p.description || "暂无简介")}</div>
+                <div style="display:flex;flex-wrap:wrap;gap:5px;">
+                  ${boundBooks || `<span class="tag">未绑定世界书</span>`}
+                  ${boundPreset}
+                </div>
+                <div style="display:flex;gap:6px;margin-top:auto;padding-top:6px;">
+                  ${isActive
+                    ? `<button class="btn sm" style="flex:1" title="将此人设卡及其绑定的世界书与默认文风一键同步到当前剧场" onclick="selectPersona('${escJs(p.id)}', true)">🔄 同步人设到当前局</button>`
+                    : `<button class="btn sm primary" style="flex:1" title="切换为此人设卡，并同步其绑定的世界书与默认文风到当前剧场" onclick="selectPersona('${escJs(p.id)}', true)">✓ 切换为此人设</button>`}
+                  <button class="btn sm" onclick="openPersonaModal('${escJs(p.id)}')">✏️ 编辑</button>
+                  ${p.id === "default_user" ? "" : `<button class="btn sm danger" onclick="deletePersona('${escJs(p.id)}')">✕</button>`}
+                </div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      </div>
+
+      <div class="panel-box">
+        <h3><span>🚀 已启用的记忆与省流引擎（自动生效）</span></h3>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;">
+          <span class="tag green">✓ 按对话 ID 独立隔离</span>
+          <span class="tag green">✓ Delta 增量省流 + 世界书去重</span>
+          <span class="tag green">✓ 别名感知 BM25 历史回捞</span>
+          <span class="tag green">✓ 重要度 1~5 / 钉选分级</span>
+          <span class="tag green">✓ 动态实体档案卡</span>
+          <span class="tag green">✓ 多角色卡群聊 + 在线改楼</span>
+          <span class="tag green">✓ 多玩家人设卡 + 世界书绑定</span>
+        </div>
+        <div style="font-size:12px;color:var(--text-muted);">上述机制在每轮跑团时由本机引擎自动运转；去「角色卡库」点开一局，就能在剧场大厅与右侧面板看到完整实时控制项。</div>
+      </div>
+
+      <div class="panel-box">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <h3 style="margin:0;"><span>✍️ 文风预设（Presets · 支持新建与自定义）</span></h3>
+          <button class="btn sm primary" onclick="openPresetModal(null)">＋ 新建自定义文风</button>
+        </div>
+        ${(DATA.presets || []).map(p => `
+          <div style="padding:10px 0;border-bottom:1px dashed var(--border);display:flex;justify-content:space-between;align-items:flex-start;gap:12px;">
+            <div style="min-width:0;flex:1;">
+              <div><strong>${esc(p.name)}</strong> <span class="tag">${esc(p.id)}</span> ${p.custom ? `<span class="tag green">自定义</span>` : ""}</div>
+              ${p.system_instructions ? `<div style="font-size:11.5px;color:#cfd2e8;margin-top:4px;white-space:pre-wrap;">${esc(p.system_instructions)}</div>` : ""}
+              ${p.style_guidelines ? `<div style="font-size:12px;color:var(--text-muted);margin-top:3px;white-space:pre-wrap;">${esc(p.style_guidelines)}</div>` : ""}
+            </div>
+            <div style="display:flex;gap:6px;flex-shrink:0;">
+              <button class="btn sm" onclick="openPresetModal('${escJs(p.id)}')">✏️ 编辑</button>
+              ${(DATA.presets || []).length > 1 ? `<button class="btn sm danger" onclick="deletePresetItem('${escJs(p.id)}','${escJs(p.name)}')">✕</button>` : ""}
+            </div>
+          </div>
+        `).join("")}
+      </div>
+    </div>
+  `;
+}
+
+/* ---- Actions ---- */
+function switchTab(tab) {
+  if (ACTIVE_TAB) {
+    TAB_SCROLL[ACTIVE_TAB] = captureScrollState();
+  }
+  const switching = ACTIVE_TAB !== tab;
+  ACTIVE_TAB = tab;
+  document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === tab));
+  const savedSnap = TAB_SCROLL[tab] || { viewTop: 0, viewLeft: 0, treeTop: null, treeLeft: null, detailTop: 0, insTop: TAB_SCROLL.stage?.insTop ?? 0, slTop: document.getElementById("sessionList")?.scrollTop ?? 0 };
+  renderAll({ scrollSnap: savedSnap, fromTabSwitch: switching && Boolean(TAB_SCROLL[tab]) });
+}
+
+function updateGreetPreview(charId, val) {
+  const c = (DATA.characters || []).find(x => x.id === charId);
+  if (!c) return;
+  const el = document.getElementById(`gprev_${charId}`);
+  if (!el) return;
+  if (val === "custom") {
+    el.textContent = "✨ 点击右侧「▶ 开局」将弹出自定义场景编辑框，自由设定时间、地点与第一幕剧情";
+    return;
+  }
+  const gList = [c.first_mes, ...(c.alternate_greetings || [])];
+  const clean = String(gList[Number(val)] || "").replace(/\s+/g, " ").trim();
+  el.textContent = `「${clean || "默认开场白"}」`;
+}
+
+function _resolveLaunchConfig(charId) {
+  const launchP = document.getElementById("launchPersonaSel");
+  const isAk = charId.startsWith("ak_");
+  let pid = launchP ? launchP.value : DATA.config.active_persona;
+  let personaObj = (DATA.personas || []).find(p => p.id === pid);
+  // Prevent cross-world leakage (e.g. launching a non-Arknights card while global active_persona is Arknights "doctor")
+  const pDefaultLore = (personaObj && Array.isArray(personaObj.default_lorebooks)) ? personaObj.default_lorebooks : [];
+  const personaIsAk = pid === "doctor" || pDefaultLore.some(b => String(b).startsWith("arknights_"));
+  if (!launchP && !isAk && personaIsAk) {
+    const fallbackP = (DATA.personas || []).find(p => p.id === "default_user") || (DATA.personas || []).find(p => p.id !== "doctor");
+    if (fallbackP) {
+      pid = fallbackP.id;
+      personaObj = fallbackP;
+    }
+  }
+  const effectiveLore = (personaObj && Array.isArray(personaObj.default_lorebooks) && personaObj.default_lorebooks.length)
+    ? personaObj.default_lorebooks.filter(b => isAk ? true : !String(b).startsWith("arknights_"))
+    : [];
+  const defaultLore = effectiveLore.length
+    ? effectiveLore
+    : (isAk ? DATA.lorebooks.filter(b => b.id.startsWith("arknights_")).map(b => b.id) : []);
+  const presetId = isAk
+    ? ((personaObj && personaObj.default_preset) || "arknights_story")
+    : ((personaObj && personaObj.default_preset && personaObj.default_preset !== "arknights_story") ? personaObj.default_preset : "galgame_sweet");
+  return { pid, personaObj, defaultLore, presetId };
+}
+
+async function startWithChar(charId) {
+  const sel = document.getElementById(`greet_${charId}`);
+  if (sel && sel.value === "custom") {
+    const c = (DATA.characters || []).find(x => x.id === charId);
+    document.getElementById("coTitle").textContent = `✨ 自定义开场：${c ? c.name : charId}`;
+    document.getElementById("coCharId").value = charId;
+    document.getElementById("coTime").value = "";
+    document.getElementById("coLoc").value = "";
+    document.getElementById("coText").value = "";
+    document.getElementById("coSave").checked = false;
+    openModal("customOpenModal");
+    return;
+  }
+  const gidx = sel ? Number(sel.value) : 0;
+  const { pid, personaObj, defaultLore, presetId } = _resolveLaunchConfig(charId);
+  await api("/api/session/start", {
+    char_id: charId,
+    greeting_index: gidx,
+    persona_id: pid,
+    lorebook_ids: defaultLore,
+    preset_id: presetId,
+  });
+  toast(`已以「${personaObj ? personaObj.name : pid}」身份开局并挂载对应世界书！`);
+  ACTIVE_TAB = "stage";
+  document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === "stage"));
+  await refresh(true);
+}
+
+async function submitCustomOpen() {
+  const charId = document.getElementById("coCharId").value;
+  const custom_opening = document.getElementById("coText").value.trim();
+  if (!custom_opening) return toast("请填写自定义开场白内容");
+  const custom_time = document.getElementById("coTime").value.trim() || null;
+  const custom_location = document.getElementById("coLoc").value.trim() || null;
+  const save_as_greeting = document.getElementById("coSave").checked;
+  const { pid, personaObj, defaultLore, presetId } = _resolveLaunchConfig(charId);
+  await api("/api/session/start", {
+    char_id: charId,
+    custom_opening,
+    custom_time,
+    custom_location,
+    save_as_greeting,
+    persona_id: pid,
+    lorebook_ids: defaultLore,
+    preset_id: presetId,
+  });
+  closeModal("customOpenModal");
+  toast(`已用自定义开场开启「${personaObj ? personaObj.name : pid}」的剧场！`);
+  ACTIVE_TAB = "stage";
+  document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === "stage"));
+  await refresh(true);
+}
+
+async function resumeSession(sid) {
+  await api("/api/session/resume", { session_id: sid });
+  toast("已切换剧场会话");
+  ACTIVE_TAB = "stage";
+  document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === "stage"));
+  await refresh(true);
+}
+
+async function deleteSession(sid) {
+  if (!confirm(`确定删除剧场存档 ${sid} 吗？`)) return;
+  await api("/api/session/delete", { session_id: sid });
+  toast("已删除会话");
+  await refresh(true);
+}
+
+async function checkoutBranch(name) {
+  await api("/api/session/checkout", { name });
+  toast(`已切换分支：${name}`);
+  await refresh(true);
+}
+
+async function forkBranchPrompt() {
+  const name = prompt("请输入新分支名称（例如 route_b）：");
+  if (!name) return;
+  await api("/api/session/branch", { name });
+  toast(`已创建并切入新分支：${name}`);
+  await refresh(true);
+}
+
+async function forkFromFloor(floor) {
+  const name = prompt(`从第 F${floor} 楼分叉新分支，请输入分支名：`, `fork_f${floor}`);
+  if (!name) return;
+  await api("/api/session/branch", { name, from_floor: floor });
+  toast(`已从 F${floor} 创建分支 ${name}`);
+  await refresh(true);
+}
+
+async function rewindToFloor(floor) {
+  if (!confirm(`确定回溯当前分支到 F${floor} 吗？（旧分支节点仍保留在树中）`)) return;
+  await api("/api/session/rewind", { floor });
+  toast(`已回溯到 F${floor}`);
+  await refresh(true);
+}
+
+async function selectSwipe(idx) {
+  await api("/api/session/swipe", { index: idx });
+  await refresh(true);
+}
+
+function startEditFloor(floor) {
+  EDITING_FLOOR = floor;
+  renderStage({ preserveScroll: true });
+}
+
+function cancelEditFloor() {
+  EDITING_FLOOR = null;
+  renderStage({ preserveScroll: true });
+}
+
+async function saveEditFloor(floor) {
+  const box = document.getElementById(`editBox_${floor}`);
+  if (!box) return;
+  await api("/api/session/edit", { floor, content: box.value });
+  EDITING_FLOOR = null;
+  toast(`已修改第 F${floor} 楼正文`);
+  await refresh(true);
+}
+
+async function addCast() {
+  const sel = document.getElementById("addCastSel");
+  if (!sel || !sel.value) return;
+  await api("/api/session/cast/add", { char_id: sel.value });
+  toast("已邀请角色卡加入当前群聊剧场！");
+  await refresh(true);
+}
+
+async function removeCast(charId) {
+  await api("/api/session/cast/remove", { char_id: charId });
+  toast("已将角色移出当前群聊剧场");
+  await refresh(true);
+}
+
+async function addEntityPrompt() {
+  const name = prompt("实体名称（NPC / 道具 / 地点），例如：老钟表匠");
+  if (!name) return;
+  const aliases = prompt("别名/外号（英文逗号分隔，可留空），例如：修表老头, 钟表匠", "") || "";
+  const summary = prompt("一句话简介与近况：", "") || "";
+  await api("/api/session/entity", { name, kind: "NPC", aliases, summary, attitude: "中立" });
+  toast(`已添加动态实体档案：${name}`);
+  await refresh(true);
+}
+
+async function saveSlotPrompt() {
+  const slot = prompt("请输入存档名称（例如 ch1_rain）：");
+  if (!slot) return;
+  const note = prompt("可选备注：", "") || "";
+  await api("/api/session/save", { slot, note });
+  toast(`已保存到 SL 槽位：${slot}`);
+  await refresh(true);
+}
+
+async function loadSlot(slot) {
+  await api("/api/session/load", { slot });
+  toast(`已读档：${slot}`);
+  await refresh(true);
+}
+
+async function changePreset(pid) {
+  await api("/api/session/preset", { preset_id: pid });
+  toast("已切换文风预设");
+  await refresh(true);
+}
+
+async function setChapterGrounding(level) {
+  const res = await api("/api/session/grounding", { level });
+  const labels = { off: "已关闭原著细节挂载", compact: "原著细节已设为「精简 ~1500字」", rich: "原著细节已设为「丰富 ~3000字」" };
+  toast(labels[res.chapter_grounding] || "已更新原著细节档位");
+  await refresh(true);
+}
+
+async function syncSessionScenarioActs() {
+  const res = await api("/api/session/scenario/sync", {});
+  toast(`🔄 已无损同步新增的 ${res.added_acts} 幕剧本（当前共 ${res.total_acts} 幕，原有进度完整保留）！`);
+  await refresh(true);
+}
+
+async function toggleSessionLore(bid, checked) {
+  const cur = new Set(DATA.active_session.lorebook_ids || []);
+  if (checked) cur.add(bid); else cur.delete(bid);
+  await api("/api/session/lorebooks", { lorebook_ids: Array.from(cur) });
+  toast("已更新挂载世界书");
+  await refresh(true);
+}
+
+async function toggleLoreEntry(bookId, uid, enabled) {
+  await api("/api/lorebook/toggle", { book_id: bookId, uid, enabled });
+  toast(enabled ? "已启用词条" : "已禁用词条");
+  await refresh(true);
+}
+
+async function runMemoryRecall() {
+  const q = document.getElementById("memRecallInput").value.trim();
+  if (!q) return;
+  const res = await api("/api/session/recall", { query: q });
+  const box = document.getElementById("memRecallResult");
+  if (!res.hits.length) {
+    box.innerHTML = `<div style="font-size:11.5px;color:var(--text-muted);">未检索到相关历史原文</div>`;
+  } else {
+    box.innerHTML = res.hits.map(h => `
+      <div style="padding:5px 7px;margin-top:4px;border-radius:7px;background:rgba(155,135,245,0.08);border:1px solid var(--border);font-size:11.5px;">
+        <strong>F${h.floor} · ${esc(h.speaker)}</strong>
+        <div style="color:var(--text-muted);margin-top:2px;">${esc(h.snippet)}</div>
+      </div>
+    `).join("");
+  }
+}
+
+async function runLoreTest() {
+  const txt = document.getElementById("loreTestInput").value;
+  const res = await api("/api/lorebook/test", { text: txt });
+  const box = document.getElementById("loreTestResult");
+  if (!res.hits.length) {
+    box.innerHTML = `<span style="font-size:12px;color:var(--text-muted);">未命中任何词条。</span>`;
+  } else {
+    box.innerHTML = res.hits.map(h => `
+      <div style="padding:6px 10px;border-radius:8px;background:rgba(155,135,245,0.1);border:1px solid var(--border-strong);margin-bottom:6px;font-size:12px;">
+        <strong>✦ ${esc(h.comment)}</strong> <span class="tag accent">${esc(h.reason)}</span>
+        <div style="color:var(--text-muted);margin-top:3px;">${esc(h.content)}</div>
+      </div>
+    `).join("");
+  }
+}
+
+async function submitNewChar() {
+  const name = document.getElementById("cName").value.trim();
+  if (!name) return toast("请输入角色名");
+  await api("/api/character/save", {
+    name,
+    personality: document.getElementById("cPers").value.trim(),
+    description: document.getElementById("cDesc").value.trim(),
+    scenario: document.getElementById("cScen").value.trim(),
+    first_mes: document.getElementById("cGreet").value.trim(),
+    tags: ["自定义"],
+  });
+  closeModal("charModal");
+  toast(`已创建角色卡：${name}`);
+  await refresh(true);
+}
+
+function openLoreModal() {
+  const sel = document.getElementById("lBook");
+  sel.innerHTML = (DATA.lorebooks || []).map(b => `<option value="${esc(b.id)}">${esc(b.name)}</option>`).join("");
+  openModal("loreModal");
+}
+
+async function submitNewLore() {
+  const book_id = document.getElementById("lBook").value;
+  const keys = document.getElementById("lKeys").value.split(",").map(s => s.trim()).filter(Boolean);
+  const secondary_keys = document.getElementById("lSecKeys").value.split(",").map(s => s.trim()).filter(Boolean);
+  await api("/api/lorebook/add_entry", {
+    book_id,
+    comment: document.getElementById("lComment").value.trim(),
+    keys,
+    secondary_keys,
+    sticky: Number(document.getElementById("lSticky").value || 0),
+    cooldown: Number(document.getElementById("lCooldown").value || 0),
+    order: Number(document.getElementById("lOrder").value || 100),
+    constant: document.getElementById("lConst").checked,
+    content: document.getElementById("lContent").value.trim(),
+  });
+  closeModal("loreModal");
+  toast("已添加世界书词条");
+  await refresh(true);
+}
+
+function openPersonaModal(pid) {
+  const existing = pid ? (DATA.personas || []).find(p => p.id === pid) : null;
+  document.getElementById("pmTitle").textContent = existing ? `👤 编辑人设卡：${existing.name}` : "👤 新建玩家人设卡";
+  document.getElementById("pmId").value = existing ? existing.id : "";
+  document.getElementById("pmName").value = existing ? existing.name : "";
+  document.getElementById("pmWorld").value = existing ? (existing.world || "") : "";
+  document.getElementById("pmDesc").value = existing ? (existing.description || "") : "";
+
+  const presetSel = document.getElementById("pmPreset");
+  presetSel.innerHTML = (DATA.presets || []).map(pr =>
+    `<option value="${esc(pr.id)}" ${existing && existing.default_preset === pr.id ? "selected" : ""}>${esc(pr.name)}</option>`
+  ).join("");
+
+  const bound = new Set((existing && existing.default_lorebooks) || []);
+  document.getElementById("pmLoreChecks").innerHTML = (DATA.lorebooks || []).map(b => `
+    <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
+      <input type="checkbox" class="pm-lore-cb" value="${esc(b.id)}" ${bound.has(b.id) ? "checked" : ""} />
+      <span>${esc(b.name)} (${(b.entries || []).length}条)</span>
+    </label>
+  `).join("") || `<span style="font-size:12px;color:var(--text-muted);">暂无世界书</span>`;
+
+  openModal("personaModal");
+}
+
+async function submitPersonaModal() {
+  const id = document.getElementById("pmId").value.trim() || null;
+  const name = document.getElementById("pmName").value.trim();
+  if (!name) return toast("请输入人设称呼");
+  const default_lorebooks = Array.from(document.querySelectorAll(".pm-lore-cb:checked")).map(cb => cb.value);
+  await api("/api/persona/save", {
+    id,
+    name,
+    world: document.getElementById("pmWorld").value.trim() || "通用世界观",
+    description: document.getElementById("pmDesc").value.trim(),
+    default_preset: document.getElementById("pmPreset").value,
+    default_lorebooks,
+    activate: true,
+  });
+  closeModal("personaModal");
+  toast(`已保存玩家人设卡：${name}`);
+  await refresh(true);
+}
+
+async function selectPersona(id, syncWorld = true) {
+  await api("/api/persona/select", { id, sync_world: syncWorld, apply_to_session: syncWorld });
+  const p = (DATA.personas || []).find(x => x.id === id);
+  toast(syncWorld
+    ? `已将人设「${p ? p.name : id}」及其绑定世界书与文风同步到当前局！`
+    : `已选择开局人设：${p ? p.name : id}`);
+  await refresh(true);
+}
+
+async function deletePersona(id) {
+  if (!confirm(`确定删除玩家人设卡 ${id} 吗？`)) return;
+  await api("/api/persona/delete", { id });
+  toast("已删除人设卡");
+  await refresh(true);
+}
+
+function fileToBase64(file) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = String(reader.result || "");
+      const idx = res.indexOf(",");
+      resolve(idx >= 0 ? res.slice(idx + 1) : res);
+    };
+    reader.onerror = () => reject(reader.error || new Error("读取文件失败"));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function handleFileUpload(file) {
+  if (!file) return;
+  if (file.size > 20 * 1024 * 1024) {
+    toast("导入失败：单个文件请不超过 20 MB");
+    return;
+  }
+  const b64 = await fileToBase64(file);
+
+  try {
+    const lower = file.name.toLowerCase();
+    if (lower.endsWith(".txt")) {
+      const res = await api("/api/import/novel", { filename: file.name, data_base64: b64 });
+      const nv = res.novel;
+      SELECTED_NOVEL_ID = nv.id;
+      toast(`📚 已解析小说《${nv.title}》：共 ${nv.chapter_count} 章 · ${(nv.total_chars / 10000).toFixed(1)} 万字（0 Token）！`);
+      switchTab("novels");
+    } else if (lower.endsWith(".png")) {
+      const res = await api("/api/import/card", { filename: file.name, data_base64: b64 });
+      toast(`成功导入 PNG 角色卡：${res.card.name}`);
+      switchTab("characters");
+    } else {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      if (parsed.entries && !parsed.first_mes && !(parsed.data && parsed.data.first_mes)) {
+        const res = await api("/api/import/lore", { filename: file.name, data_base64: b64 });
+        toast(`成功导入世界书：${res.lorebook.name}`);
+        switchTab("lorebooks");
+      } else {
+        const res = await api("/api/import/card", { filename: file.name, data_base64: b64 });
+        toast(`成功导入 JSON 角色卡：${res.card.name}`);
+        switchTab("characters");
+      }
+    }
+    await refresh(true);
+  } catch (e) {
+    toast("导入失败：" + e.message);
+  }
+}
+
+/* ---- Directives (Global & World Rules Library) ---- */
+function renderDirectives() {
+  const body = document.getElementById("viewBody");
+  const list = DATA.directives || [];
+  const sess = DATA.active_session;
+  const activeTargets = new Set([sess?.scenario_id, sess?.character_id].filter(Boolean));
+  const targetLabelMap = {};
+  (DATA.scenarios || []).forEach(s => { targetLabelMap[s.id] = `📜 ${s.name}`; });
+  (DATA.characters || []).forEach(c => { targetLabelMap[c.id] = `🎭 ${c.name}`; });
+
+  const globalList = list.filter(d => d.scope !== "world");
+  const worldList = list.filter(d => d.scope === "world");
+
+  const cardHtml = (d) => {
+    const isHit = d.enabled && (d.scope !== "world" || !d.target || activeTargets.has(d.target));
+    const targetBadge = d.scope === "world"
+      ? `<span class="pill" style="background:rgba(168,85,247,0.14);color:#c084fc;">${esc(targetLabelMap[d.target] || d.target || "任意世界")}</span>`
+      : `<span class="pill" style="background:rgba(56,189,248,0.14);color:#38bdf8;">🌐 全局生效</span>`;
+    const activeBadge = isHit
+      ? `<span class="pill" style="background:rgba(34,197,94,0.16);color:#4ade80;">● 当前剧场生效中</span>`
+      : (!d.enabled ? `<span class="pill" style="opacity:0.55;">已停用</span>` : `<span class="pill" style="opacity:0.65;">其他世界</span>`);
+    return `
+      <div class="card" style="opacity:${d.enabled ? "1" : "0.58"};display:flex;flex-direction:column;gap:8px;">
+        <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;">
+          <div style="display:flex;flex-wrap:wrap;align-items:center;gap:6px;">
+            <strong style="font-size:14px;">${esc(d.title)}</strong>
+            <span class="pill">${esc(d.category || "通用")}</span>
+            ${targetBadge}
+            ${activeBadge}
+          </div>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <button class="switch ${d.enabled ? "on" : ""}" title="开关此规则" onclick="toggleDirectiveItem('${escJs(d.id)}', ${!d.enabled})"></button>
+            <button class="btn sm" onclick="openDirectiveModal('${escJs(d.id)}')">编辑</button>
+            <button class="btn sm danger" onclick="deleteDirectiveItem('${escJs(d.id)}')">删除</button>
+          </div>
+        </div>
+        <div style="font-size:13px;line-height:1.65;color:var(--text-dim);white-space:pre-wrap;">${esc(d.content)}</div>
+      </div>
+    `;
+  };
+
+  body.innerHTML = `
+    <div style="display:flex;flex-direction:column;gap:18px;max-width:960px;">
+      <div class="card" style="background:rgba(99,102,241,0.08);border-color:rgba(99,102,241,0.28);">
+        <div style="font-size:13px;line-height:1.65;color:var(--text-dim);">
+          💡 <strong>规则库 vs 作者注释 (Author's Note)</strong>：长期有效的<strong>文风禁令、系统弹窗风格、防 OOC 提醒</strong>请放在这里按开关管理，每次 <code>turn-prep</code> 自动注入；剧场顶部的 <strong>Author's Note</strong> 则保持清爽，只用来写一两句当前幕的临时剧情节奏提示。
+        </div>
+      </div>
+
+      <div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <h3 style="font-size:14px;margin:0;">🌐 全局通用规则（跨所有世界与剧本自动生效 · ${globalList.length} 条）</h3>
+          <button class="btn sm" onclick="openDirectiveModal(null, 'global')">＋ 新增全局规则</button>
+        </div>
+        ${globalList.length
+          ? `<div style="display:flex;flex-direction:column;gap:10px;">${globalList.map(cardHtml).join("")}</div>`
+          : `<div class="card" style="font-size:12px;color:var(--text-muted);">暂无全局规则，点击右上角新增一条通用文风或视角准则吧～</div>`}
+      </div>
+
+      <div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <h3 style="font-size:14px;margin:0;">📖 本世界 / 剧本专属规则（按世界隔离防串台 · ${worldList.length} 条）</h3>
+          <button class="btn sm primary" onclick="openDirectiveModal(null, 'world')">＋ 新增本世界规则</button>
+        </div>
+        ${worldList.length
+          ? `<div style="display:flex;flex-direction:column;gap:10px;">${worldList.map(cardHtml).join("")}</div>`
+          : `<div class="card" style="font-size:12px;color:var(--text-muted);">暂无专属规则，可为当前剧本添加角色防 OOC 或专属系统弹窗规范。</div>`}
+      </div>
+    </div>
+  `;
+}
+
+function toggleDirectiveScopeUI() {
+  const scope = document.getElementById("dmScope").value;
+  document.getElementById("dmTargetRow").style.visibility = scope === "world" ? "visible" : "hidden";
+}
+
+function openDirectiveModal(dirId, defaultScope) {
+  const item = dirId ? (DATA.directives || []).find(d => d.id === dirId) : null;
+  const sess = DATA.active_session;
+  document.getElementById("dmTitle").textContent = item ? "✏️ 编辑导演规则" : "📌 新增导演规则";
+  document.getElementById("dmId").value = item ? item.id : "";
+  document.getElementById("dmName").value = item ? item.title : "";
+  document.getElementById("dmCategory").value = item ? (item.category || "文风") : "文风";
+  document.getElementById("dmScope").value = item ? (item.scope || "global") : (defaultScope || "global");
+  document.getElementById("dmContent").value = item ? item.content : "";
+  document.getElementById("dmEnabled").checked = item ? Boolean(item.enabled) : true;
+
+  const opts = [];
+  (DATA.scenarios || []).forEach(s => {
+    opts.push(`<option value="${esc(s.id)}">📜 剧本：${esc(s.name)}</option>`);
+  });
+  (DATA.characters || []).forEach(c => {
+    opts.push(`<option value="${esc(c.id)}">🎭 角色/世界卡：${esc(c.name)}</option>`);
+  });
+  const sel = document.getElementById("dmTarget");
+  sel.innerHTML = opts.join("") || `<option value="">（暂无可用目标）</option>`;
+  const preferredTarget = item ? item.target : (sess?.scenario_id || sess?.character_id || "");
+  if (preferredTarget) sel.value = preferredTarget;
+
+  toggleDirectiveScopeUI();
+  openModal("directiveModal");
+}
+
+async function submitDirectiveModal() {
+  const scope = document.getElementById("dmScope").value;
+  const payload = {
+    id: document.getElementById("dmId").value || null,
+    title: document.getElementById("dmName").value.trim(),
+    category: document.getElementById("dmCategory").value,
+    scope,
+    target: scope === "world" ? document.getElementById("dmTarget").value : "",
+    content: document.getElementById("dmContent").value.trim(),
+    enabled: document.getElementById("dmEnabled").checked,
+  };
+  if (!payload.title || !payload.content) {
+    toast("请填写规则标题与正文");
+    return;
+  }
+  await api("/api/directive/save", payload);
+  closeModal("directiveModal");
+  toast("已保存规则");
+  await refresh(true);
+}
+
+async function toggleDirectiveItem(dirId, enabled) {
+  await api("/api/directive/toggle", { id: dirId, enabled });
+  toast(enabled ? "已启用规则" : "已停用规则");
+  await refresh(true);
+}
+
+async function deleteDirectiveItem(dirId) {
+  if (!confirm("确定要删除这条规则吗？")) return;
+  await api("/api/directive/delete", { id: dirId });
+  toast("已删除规则");
+  await refresh(true);
+}
+
+/* ---- Event Wiring ---- */
+document.querySelectorAll(".nav-btn").forEach(btn => {
+  btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+});
+
+document.getElementById("modeSwitch").addEventListener("click", async () => {
+  const curOn = DATA?.active_session ? Boolean(DATA.active_session.tavern_mode) : Boolean(DATA?.config?.tavern_mode);
+  const next = !curOn;
+  await api("/api/mode", { tavern_mode: next });
+  toast(next ? "已开启当前剧场跑团模式（其他日常对话不受影响）" : "已暂停当前剧场，恢复猫猫模式");
+  await refresh(true);
+});
+
+document.getElementById("anSaveBtn").addEventListener("click", async () => {
+  await api("/api/session/author_note", { author_note: document.getElementById("anInput").value });
+  toast("已更新作者注释");
+  await refresh(true);
+});
+
+const dz = document.getElementById("dropzone");
+const fi = document.getElementById("fileInput");
+dz.addEventListener("click", () => fi.click());
+fi.addEventListener("change", e => {
+  const f = e.target.files[0];
+  e.target.value = "";
+  handleFileUpload(f);
+});
+dz.addEventListener("dragover", e => { e.preventDefault(); dz.classList.add("dragover"); });
+dz.addEventListener("dragleave", () => dz.classList.remove("dragover"));
+dz.addEventListener("drop", e => {
+  e.preventDefault();
+  dz.classList.remove("dragover");
+  handleFileUpload(e.dataTransfer.files[0]);
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") refresh(false);
+});
+
+refresh(true);
+setInterval(() => refresh(false), 1800);
