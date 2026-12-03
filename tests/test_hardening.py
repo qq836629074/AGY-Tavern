@@ -500,6 +500,55 @@ class HardeningTests(unittest.TestCase):
         self.assertFalse(self.store._should_hint_compact(0, 28))
         self.assertTrue(self.store._should_hint_compact(0, 30))
 
+    def test_slim_commit_output_compact_and_lossless(self) -> None:
+        import tavern as cli_mod
+
+        full = {
+            "session_id": "demo",
+            "branch": "main",
+            "floor": 236,
+            "turns_in_conv": 4,
+            "compact_hint": False,
+            "dice_enabled": True,
+            "next_raw_d100": 77,
+            "check_result": None,
+            "swipe_index": 0,
+            "swipe_count": 1,
+            "state": {
+                "time": "6月5日 09:00",
+                "location": "剧组片场",
+                "mood": "从容",
+                "inventory": ["物品A", "物品B", "超长背包道具" * 20],
+                "inner_thought": "很长很长的内心独白" * 20,
+                "custom": {"银行卡余额": "120000元", "大段自定义状态": "x" * 500},
+            },
+            "affection_delta": 0,
+            "triggered_lore": [],
+            "recalled_floors": [],
+            "triggered_entities": [],
+            "newly_discovered_npcs": [],
+            "removed_npcs": [],
+            "promoted_companions": [],
+            "married_partners": [],
+            "born_children": [],
+            "affection_changes": [{"name": "林晚香", "delta": 2, "value": 82}],
+            "scenario_progress": None,
+            "codex_tip": "下轮顺手刷新动向。",
+        }
+        slim = cli_mod._slim_commit_output(full)
+        self.assertTrue(slim["ok"])
+        self.assertEqual(slim["floor"], 236)
+        self.assertEqual(slim["next_raw_d100"], 77)
+        self.assertEqual(slim["loc"], "剧组片场")
+        self.assertEqual(slim["time"], "6月5日 09:00")
+        self.assertEqual(slim["affection_changes"], full["affection_changes"])
+        self.assertEqual(slim["codex_tip"], full["codex_tip"])
+        self.assertNotIn("state", slim)
+        self.assertNotIn("triggered_lore", slim)
+        compact_str = json.dumps(slim, ensure_ascii=False, separators=(",", ":"))
+        full_str = json.dumps(full, ensure_ascii=False, indent=2)
+        self.assertLess(len(compact_str), len(full_str) // 4)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -25,6 +25,7 @@ class _MockLLMServer:
     def __init__(self, replies: list[tuple[str, str]]):
         self.replies = list(replies)
         self.calls = 0
+        self.requests: list[dict] = []
 
         outer = self
 
@@ -35,7 +36,11 @@ class _MockLLMServer:
             def do_POST(self):
                 length = int(self.headers.get("Content-Length", "0"))
                 if length:
-                    self.rfile.read(length)
+                    raw = self.rfile.read(length)
+                    try:
+                        outer.requests.append(json.loads(raw.decode("utf-8")))
+                    except Exception:
+                        pass
                 idx = min(outer.calls, len(outer.replies) - 1)
                 outer.calls += 1
                 think_txt, content_txt = outer.replies[idx]
@@ -328,6 +333,373 @@ class CopilotAndDistillTests(unittest.TestCase):
             s_after = store.get_session(session_id=sid)
             self.assertEqual(s_after["scenario"]["acts"][0]["status"], "active")
             self.assertEqual(s_after["scenario"]["acts"][1]["status"], "pending")
+
+    def test_copilot_attachments_multimodal_and_png_card(self) -> None:
+        import base64
+        import struct
+        import zlib
+        from core.llm_api import _build_stream_request
+        from core.tavern_agent import _prepare_agent_attachments
+
+        def _make_png_chunk(ctype: bytes, data: bytes) -> bytes:
+            crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+            return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
+
+        # 1) Text file + plain image attachment parsing
+        tiny_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
+        txt_block, imgs, has_card = _prepare_agent_attachments([
+            {"kind": "file", "name": "设定集.md", "content": "# 世界观\n浮空城协议"},
+            {"kind": "image", "name": "立绘.png", "mime": "image/png", "data_url": f"data:image/png;base64,{tiny_b64}"},
+        ])
+        self.assertIn("设定集.md", txt_block)
+        self.assertIn("浮空城协议", txt_block)
+        self.assertEqual(len(imgs), 1)
+        self.assertEqual(imgs[0]["mime"], "image/png")
+        self.assertEqual(imgs[0]["data"], tiny_b64)
+        self.assertFalse(has_card)
+
+        # 1b) Real SillyTavern PNG character card with tEXt 'chara' base64 JSON chunk
+        card_payload = {
+            "spec": "chara_card_v2",
+            "data": {
+                "name": "星见凛",
+                "description": "掌管观星台钟楼的银发猫耳少女，随身携带黄铜星盘。",
+                "first_mes": "星盘的指针刚刚停在你的名字上。",
+            },
+        }
+        chara_b64 = base64.b64encode(json.dumps(card_payload, ensure_ascii=False).encode("utf-8"))
+        png_card_bytes = (
+            b"\x89PNG\r\n\x1a\n"
+            + _make_png_chunk(b"tEXt", b"chara\x00" + chara_b64)
+            + _make_png_chunk(b"IEND", b"")
+        )
+        png_card_b64 = base64.b64encode(png_card_bytes).decode("ascii")
+        card_txt, card_imgs, card_found = _prepare_agent_attachments([
+            {
+                "kind": "image",
+                "name": "xingjian_rin.png",
+                "mime": "image/png",
+                "data_url": f"data:image/png;base64,{png_card_b64}",
+            }
+        ])
+        self.assertTrue(card_found)
+        self.assertEqual(card_imgs, [])  # Extracted PNG card must NOT be sent as raw image base64
+        self.assertIn("星见凛", card_txt)
+        self.assertIn("黄铜星盘", card_txt)
+
+        # 2) Multimodal request payloads for OpenAI-compat, Gemini, and Anthropic
+        mm_msgs = [{"role": "user", "content": "请看这张图", "images": imgs}]
+
+        oai_req = _build_stream_request(
+            {"provider": "openai_compat", "base_url": "https://api.openai.com/v1", "model": "gpt-4o"},
+            "sys",
+            mm_msgs,
+        )
+        oai_body = json.loads(oai_req.data.decode("utf-8"))
+        self.assertIsInstance(oai_body["messages"][1]["content"], list)
+        self.assertEqual(oai_body["messages"][1]["content"][1]["type"], "image_url")
+        self.assertIn(f"data:image/png;base64,{tiny_b64}", oai_body["messages"][1]["content"][1]["image_url"]["url"])
+
+        gem_req = _build_stream_request(
+            {"provider": "gemini", "base_url": "https://generativelanguage.googleapis.com/v1beta", "model": "gemini-2.5-flash"},
+            "sys",
+            mm_msgs,
+        )
+        gem_body = json.loads(gem_req.data.decode("utf-8"))
+        self.assertEqual(gem_body["contents"][0]["parts"][1]["inlineData"]["mimeType"], "image/png")
+        self.assertEqual(gem_body["contents"][0]["parts"][1]["inlineData"]["data"], tiny_b64)
+
+        ant_req = _build_stream_request(
+            {"provider": "anthropic", "base_url": "https://api.anthropic.com/v1", "model": "claude-sonnet-4-20250514"},
+            "sys",
+            mm_msgs,
+        )
+        ant_body = json.loads(ant_req.data.decode("utf-8"))
+        self.assertEqual(ant_body["messages"][0]["content"][0]["type"], "image")
+        self.assertEqual(ant_body["messages"][0]["content"][0]["source"]["data"], tiny_b64)
+
+        # 3) Multi-step ReAct strips raw image base64 after step 1 so step 2+ does not re-upload it
+        with tempfile.TemporaryDirectory() as td:
+            store = TavernStore(Path(td))
+            step1 = '<agent_action>{"tool":"get_overview","args":{}}</agent_action>'
+            step2 = "我看完图并检查完酒馆快照啦！"
+            with _MockLLMServer([("看图", step1), ("回复", step2)]) as srv:
+                events = list(
+                    run_tavern_agent_stream(
+                        store,
+                        srv.profile(),
+                        [],
+                        "帮我看看这张截图",
+                        attachments=[
+                            {"kind": "image", "name": "shot.png", "mime": "image/png", "data_url": f"data:image/png;base64,{tiny_b64}"}
+                        ],
+                    )
+                )
+                self.assertEqual(len(srv.requests), 2)
+                # Step 1 user message has multimodal list with image_url; Step 2 user message is plain text with marker
+                self.assertIsInstance(srv.requests[0]["messages"][1]["content"], list)
+                self.assertIsInstance(srv.requests[1]["messages"][1]["content"], str)
+                self.assertIn("[图片已于第1步审阅]", srv.requests[1]["messages"][1]["content"])
+                self.assertTrue(any(e["type"] == "done" for e in events))
+
+    def test_directives_hot_merge_preserves_user_enabled_state(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data_dir = root / "data"
+            data_dir.mkdir(parents=True, exist_ok=True)
+
+            # Seed an older local directives.json where user disabled dir_builtin_1 and added a custom rule
+            local_dirs = [
+                {
+                    "id": "dir_builtin_1",
+                    "title": "旧版内置规则",
+                    "content": "旧内容",
+                    "scope": "global",
+                    "target": "",
+                    "category": "文风",
+                    "enabled": False,
+                    "order": 10,
+                    "updated_at": "2026-11-26 12:00:00",
+                },
+                {
+                    "id": "dir_user_custom",
+                    "title": "我的自定义规则",
+                    "content": "保持原样",
+                    "scope": "global",
+                    "target": "",
+                    "category": "自定义",
+                    "enabled": True,
+                    "order": 99,
+                    "updated_at": "2026-11-30 10:00:00",
+                },
+            ]
+            default_dirs = [
+                {
+                    "id": "dir_builtin_1",
+                    "title": "新版内置规则",
+                    "content": "更新后的高质量规则正文",
+                    "scope": "global",
+                    "target": "",
+                    "category": "节奏",
+                    "enabled": True,
+                    "order": 15,
+                    "updated_at": "2026-12-03 18:00:00",
+                },
+                {
+                    "id": "dir_builtin_new",
+                    "title": "全新内置红线",
+                    "content": "自动追加的默认规则",
+                    "scope": "global",
+                    "target": "",
+                    "category": "红线",
+                    "enabled": True,
+                    "order": 20,
+                    "updated_at": "2026-12-03 18:00:00",
+                },
+            ]
+            (data_dir / "directives.json").write_text(json.dumps(local_dirs, ensure_ascii=False, indent=2), encoding="utf-8")
+            (data_dir / "directives.default.json").write_text(json.dumps(default_dirs, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            store = TavernStore(root)
+            merged = {d["id"]: d for d in store.list_directives()}
+            self.assertIn("dir_builtin_1", merged)
+            self.assertIn("dir_builtin_new", merged)
+            self.assertIn("dir_user_custom", merged)
+            # Updated fields applied, while user's enabled=False MUST be strictly preserved!
+            self.assertEqual(merged["dir_builtin_1"]["title"], "新版内置规则")
+            self.assertEqual(merged["dir_builtin_1"]["content"], "更新后的高质量规则正文")
+            self.assertEqual(merged["dir_builtin_1"]["category"], "节奏")
+            self.assertEqual(merged["dir_builtin_1"]["order"], 15)
+            self.assertEqual(merged["dir_builtin_1"]["updated_at"], "2026-12-03 18:00:00")
+            self.assertFalse(merged["dir_builtin_1"]["enabled"])
+            self.assertEqual(merged["dir_builtin_new"]["title"], "全新内置红线")
+            self.assertEqual(merged["dir_user_custom"]["content"], "保持原样")
+
+            # Re-initializing with no newer defaults should NOT rewrite directives.json
+            mtime_before = (data_dir / "directives.json").stat().st_mtime_ns
+            TavernStore(root)
+            mtime_after = (data_dir / "directives.json").stat().st_mtime_ns
+            self.assertEqual(mtime_before, mtime_after)
+
+    def test_distill_act_calibration_cn_chapters_and_grounding_short_circuit(self) -> None:
+        from core.chapter_grounding import get_chapter_grounding_for_turn, parse_act_chapter_range
+        from core.llm_api import _build_stream_request, build_chat_messages
+        from core.novel_distill import _apply_distilled_result
+
+        # 1) Chinese numeral chapter range parsing
+        self.assertEqual(parse_act_chapter_range({"title": "第一至三章 · 序幕"}), (1, 3))
+        self.assertEqual(parse_act_chapter_range({"title": "第四章 · 觉醒"}), (4, 4))
+        self.assertEqual(parse_act_chapter_range({"title": "第十二～十五章 · 终战"}), (12, 15))
+        self.assertEqual(parse_act_chapter_range({"title": "第一百零八章 · 尾声"}), (108, 108))
+
+        # 2) Structured JSON tasks can zero out DeepSeek frequency/presence penalties
+        ds_base = {
+            "provider": "openai_compat",
+            "base_url": "https://api.deepseek.com/v1",
+            "model": "deepseek-chat",
+        }
+        rp_body = json.loads(_build_stream_request(ds_base, "sys", [{"role": "user", "content": "hi"}]).data.decode("utf-8"))
+        self.assertEqual(rp_body["frequency_penalty"], 0.35)
+        self.assertEqual(rp_body["presence_penalty"], 0.25)
+
+        json_prof = dict(ds_base, frequency_penalty=0.0, presence_penalty=0.0)
+        json_body = json.loads(_build_stream_request(json_prof, "sys", [{"role": "user", "content": "hi"}]).data.decode("utf-8"))
+        self.assertNotIn("frequency_penalty", json_body)
+        self.assertNotIn("presence_penalty", json_body)
+
+        # 3) Distill calibration fixes unnumbered acts -> valid ch01_02 / ch03_04 -> real grounding + O(1) short-circuit
+        sample_novel = "\n\n".join(
+            [
+                "第一章 雾港启程\n\n" + ("林墨背起行囊走向雾港码头，铁桥上响起清脆的汽笛声。" * 6),
+                "第二章 铜钟密信\n\n" + ("守塔人递来一封盖着青铜火漆的密信，信纸上画着古老星图。" * 6),
+                "第三章 潮汐反转\n\n" + ("子夜潮汐骤降，海底遗迹的石门在月光下缓缓浮出水面。" * 6),
+                "第四章 星门初开\n\n" + ("林墨将铜匙嵌入石门凹槽，璀璨星光瞬间照亮整个港湾。" * 6),
+                "第五章 深渊回廊\n\n" + ("众人步入深渊回廊，墙面浮雕映出千年前的航行记录。" * 6),
+                "第六章 沉船遗骨\n\n" + ("古船残骸中藏着一册完好的航海日志与怀表。" * 6),
+            ]
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            store = TavernStore(Path(td))
+            nw = NovelWorkshop(store.root)
+            manifest = nw.import_novel_bytes("雾港星图.txt", sample_novel.encode("utf-8"))
+            nid = manifest["id"]
+
+            distilled_create = {
+                "world_name": "《雾港星图》· 潮汐群岛",
+                "world_card": {"name": "🌏 《雾港星图》", "first_mes": "海雾笼罩码头。"},
+                "lore_entries": [{"comment": "潮汐法则", "keys": [], "content": "潮汐随星图波动", "constant": True}],
+                "scenario": {
+                    "name": "《雾港星图》主线",
+                    "acts": [
+                        {"id": "act1", "title": "第一幕 · 开端", "goal": "获得铜钟密信"},
+                        {"id": "act2", "title": "第二幕 · 转折", "goal": "开启海底星门"},
+                    ],
+                },
+                "persona": {"name": "林墨", "description": "年轻航海士"},
+            }
+            res1 = _apply_distilled_result(store, nw, manifest, distilled_create, 1, 4, mode="create")
+            sc = store.get_scenario(res1["scenario_id"])
+            self.assertEqual(sc["acts"][0]["id"], "ch01_02")
+            self.assertTrue(sc["acts"][0]["title"].startswith("第1-2章 · "))
+            self.assertEqual(sc["acts"][1]["id"], "ch03_04")
+            self.assertTrue(sc["acts"][1]["title"].startswith("第3-4章 · "))
+
+            # Append mode where LLM mistakenly puts full batch range (5, 6) on every act -> auto-split into ch05_05 & ch06_06
+            manifest2 = nw.get_novel(nid)
+            distilled_append = {
+                "new_lore_entries": [],
+                "new_acts": [
+                    {"id": "ch05_06", "title": "第5-6章 · 深入回廊", "goal": "探索回廊"},
+                    {"id": "ch05_06", "title": "第5-6章 · 发现沉船", "goal": "取得怀表"},
+                ],
+            }
+            _apply_distilled_result(store, nw, manifest2, distilled_append, 5, 6, mode="append")
+            sc_after = store.get_scenario(res1["scenario_id"])
+            self.assertEqual(sc_after["acts"][2]["id"], "ch05_05")
+            self.assertEqual(sc_after["acts"][3]["id"], "ch06_06")
+
+            # Start session & verify Turn 1 loads real novel text, Turn 2 triggers O(1) already_cached short-circuit
+            sess = store.start_session(scenario_id=res1["scenario_id"], session_id="calib_grounding_sess")
+            p1 = store.prepare_turn("我去码头找守塔人", session_id=sess["id"], recent_turns=16)
+            cg1 = p1["chapter_grounding"]
+            self.assertIsNotNone(cg1)
+            self.assertFalse(cg1.get("already_cached", False))
+            self.assertGreater(len(cg1["excerpts"]), 0)
+            self.assertEqual(cg1["chapter_range"], [1, 2])
+
+            _, m1 = build_chat_messages(p1, "我去码头找守塔人", enable_meta_sync=True)
+            self.assertIn("[ACT_BRIEFING:ch01_02:full]", m1[-1]["content"])
+            self.assertIn("青铜火漆的密信", m1[-1]["content"])
+
+            store.commit_turn(
+                user_input="我去码头找守塔人",
+                assistant_reply="守塔人向你点点头，递来密信。",
+                session_id=sess["id"],
+                prep=p1,
+                user_api_content=m1[-1]["content"],
+                assistant_api_content="守塔人向你点点头，递来密信。",
+            )
+
+            # Turn 2 in same act -> O(1) short-circuit with already_cached=True and empty excerpts
+            sess2 = store.get_session(session_id=sess["id"])
+            p2 = store.prepare_turn("拆开火漆查看星图", session_id=sess["id"], recent_turns=16)
+            cg2 = p2["chapter_grounding"]
+            self.assertIsNotNone(cg2)
+            self.assertTrue(cg2.get("already_cached"))
+            self.assertEqual(cg2["excerpts"], [])
+            self.assertEqual(cg2["chars"], 0)
+            self.assertEqual(cg2["level"], "full")
+
+            # Direct call to get_chapter_grounding_for_turn also short-circuits cleanly
+            cg_direct = get_chapter_grounding_for_turn(store.root, sess2, p2["recent_history"], "继续查看")
+            self.assertIsNotNone(cg_direct)
+            self.assertTrue(cg_direct["already_cached"])
+
+            # build_chat_messages still recognizes cached briefing tag and stays lean
+            _, m2 = build_chat_messages(p2, "拆开火漆查看星图", enable_meta_sync=True)
+            self.assertIn("同幕续写", m2[-1]["content"])
+            self.assertNotIn("当前幕原著参考素材", m2[-1]["content"])
+
+    def test_long_window_eviction_aligns_to_user_node_and_session_list_cache(self) -> None:
+        from core.agent_tools import execute_agent_tool
+        import web_ui
+
+        with tempfile.TemporaryDirectory() as td:
+            store = TavernStore(Path(td))
+            execute_agent_tool(
+                store,
+                "save_character",
+                {"id": "win_char", "name": "窗口测试角色", "first_mes": "开场白 F0。"},
+            )
+            execute_agent_tool(
+                store,
+                "save_persona",
+                {"id": "win_user", "name": "测试玩家", "description": "普通玩家"},
+            )
+            execute_agent_tool(
+                store,
+                "save_preset",
+                {"id": "win_preset", "name": "测试预设", "system_prompt": "自然推进"},
+            )
+            sess = store.start_session(
+                char_id="win_char",
+                persona_id="win_user",
+                preset_id="win_preset",
+                session_id="win_align_sess",
+            )
+
+            # Advance 25 turns so chain length grows from 1 -> 51, crossing window_nodes(32)+stride(8)=40
+            for turn in range(1, 26):
+                store.commit_turn(
+                    user_input=f"第 {turn} 轮玩家行动",
+                    assistant_reply=f"第 {turn} 轮剧情推进。",
+                    session_id=sess["id"],
+                )
+                if turn >= 21:
+                    prep = store.prepare_turn(f"第 {turn + 1} 轮测试", session_id=sess["id"], recent_turns=16)
+                    self.assertGreater(len(prep["recent_history"]), 0)
+                    self.assertEqual(
+                        prep["recent_history"][0]["role"],
+                        "user",
+                        f"Turn {turn}: sliced window must start on a user node!",
+                    )
+
+            # Verify /api/live session summary cache populates, reuses on unchanged stat, and refreshes on write
+            web_ui._SESSION_LIST_CACHE.clear()
+            st1 = web_ui.build_state_payload(store)
+            self.assertEqual(len(st1["sessions"]), 1)
+            self.assertEqual(st1["sessions"][0]["char_label"], "窗口测试角色")
+            self.assertEqual(st1["sessions"][0]["floor"], 50)
+            self.assertEqual(len(web_ui._SESSION_LIST_CACHE), 1)
+
+            st2 = web_ui.build_state_payload(store)
+            self.assertEqual(st2["sessions"][0]["floor"], 50)
+            self.assertEqual(st2["sessions"][0]["char_label"], "窗口测试角色")
+
+            store.commit_turn("第 26 轮", "第 26 轮回复", session_id=sess["id"])
+            st3 = web_ui.build_state_payload(store)
+            self.assertEqual(st3["sessions"][0]["floor"], 52)
 
 
 if __name__ == "__main__":

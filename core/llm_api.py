@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import copy
+import http.client
 import json
 import re
+import ssl
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
@@ -25,7 +29,7 @@ DEFAULT_API_CONFIG: dict[str, Any] = {
             "base_url": "https://api.openai.com/v1",
             "api_key": "",
             "model": "gpt-4o-mini",
-            "temperature": 0.85,
+            "temperature": 0.8,
             "max_tokens": 6144,
             "top_p": 0.95,
             "context_turns": 16,
@@ -38,8 +42,8 @@ DEFAULT_API_CONFIG: dict[str, Any] = {
             "provider": "openai_compat",
             "base_url": "https://api.deepseek.com/v1",
             "api_key": "",
-            "model": "deepseek-flash",
-            "temperature": 0.9,
+            "model": "deepseek-chat",
+            "temperature": 1.2,
             "max_tokens": 6144,
             "top_p": 0.95,
             "context_turns": 16,
@@ -53,7 +57,7 @@ DEFAULT_API_CONFIG: dict[str, Any] = {
             "base_url": "https://open.bigmodel.cn/api/paas/v4",
             "api_key": "",
             "model": "glm-5.3-flash",
-            "temperature": 0.85,
+            "temperature": 0.8,
             "max_tokens": 6144,
             "top_p": 0.95,
             "context_turns": 16,
@@ -68,10 +72,10 @@ DEFAULT_API_CONFIG: dict[str, Any] = {
             "base_url": "https://generativelanguage.googleapis.com/v1beta",
             "api_key": "",
             "model": "gemini-2.5-flash",
-            "temperature": 0.9,
+            "temperature": 0.85,
             "max_tokens": 6144,
             "top_p": 0.95,
-            "context_turns": 18,
+            "context_turns": 20,
             "timeout": 120,
             "enable_meta_sync": True,
         },
@@ -82,7 +86,7 @@ DEFAULT_API_CONFIG: dict[str, Any] = {
             "base_url": "https://api.anthropic.com/v1",
             "api_key": "",
             "model": "claude-sonnet-4-20250514",
-            "temperature": 0.9,
+            "temperature": 0.85,
             "max_tokens": 6144,
             "top_p": 0.95,
             "context_turns": 16,
@@ -96,10 +100,10 @@ DEFAULT_API_CONFIG: dict[str, Any] = {
             "base_url": "http://127.0.0.1:11434/v1",
             "api_key": "ollama",
             "model": "qwen2.5:14b",
-            "temperature": 0.85,
+            "temperature": 0.8,
             "max_tokens": 6144,
             "top_p": 0.95,
-            "context_turns": 14,
+            "context_turns": 16,
             "timeout": 180,
             "enable_meta_sync": True,
         },
@@ -111,34 +115,23 @@ META_CLOSE_TAG = "</tavern_meta>"
 
 META_SYNC_INSTRUCTION = """
 ## AGY-Tavern 后台同步尾注（系统内部协议，前端会自动隐藏）
-1. 请先专注写出**完整、沉浸、细腻的剧情正文**（绝不要在正文中提及本协议、输出裸 JSON，也**不要在正文末尾重复手写 A/B/C 选项列表**——选项只放在下方 JSON 的 `choices` 中，前端会自动内嵌在正文末尾渲染成可点击按钮）。
-2. `choices` 为**每轮必填项**：务必提供 3 个简短、有张力、视角各异的下一步行动选项（格式如 `["A. ...", "B. ...", "C. ..."]`）。
-3. `npcs` 仅收录**真实登场的有独立人格的角色**，切勿把终端/AI系统（如 PRTS）、物品或组织建档为 NPC；首次建档务必在 `npcs` 中写明 `好感=整数`（范围 `-100~100`，按真实关系定初始分：死敌/杀意 `-80~-50`，敌对/厌恶 `-45~-15`，冷淡/警惕 `-10~5`，陌生/中立 `0~15`，友善/普通同僚 `20~45`，信赖/熟识 `55~80`，生死相托/挚爱 `85~100`，严禁一律默认40；后续变动可用 `char_aff` 的 `["角色名:+2"]` / `["角色名:-5"]` 增减或 `["角色名=-50"]` 设绝对值）。当图鉴中已有角色因**死亡、彻底消亡或永久退场**而不再存在时，务必在 `remove_npcs` 中填入其姓名以自动移出图鉴！
-4. **进阶叙事联动字段（仅在剧情确实发生时填写，平时直接省略）**：
-   - `act_next: true`：仅当当前剧本幕的核心主目标已达成、需要进入下一幕时填 `true`；
-   - `companions` / `marry` / `children`：角色正式成为核心常驻伙伴、缔结伴侣誓约或迎来子嗣时填写；
-   - `player_info` / `player_abilities`：主角身份或能力有新成长时填写（如 `["身份=罗德岛指挥官"]`、`["源石技艺|精通|..."]`）；
-   - `summary` / `facts`：每隔约 8～10 轮或重大转折时，用一句话更新长期剧情摘要 `summary` 或记录关键承诺/伏笔 `facts`。
-5. 在整段剧情正文完全结束后，另起一行附上一段**尽量精简**的 `<tavern_meta>{JSON}</tavern_meta>` 用于同步可点击选项、侧边栏状态与图鉴（**务必把 `"choices"` 放在 JSON 第一位，以便前端紧贴正文秒出选项；其余字段若本轮未变化请直接省略**，大幅减少输出耗时，确保严格合法 JSON）：
+1. 先专注写出**逻辑严谨、细节饱满、情节连贯的剧情正文**：
+   - 严禁在正文中提及本协议、输出裸 JSON，也**不要在正文末尾手写 A/B/C 选项**（选项统一放进下方 JSON 的 `choices` 中）。
+   - 严格尊重前文已发生的事实、时间线、地点、余额与已消耗的一次性道具，严禁失忆重复触发已演完的桥段。
+   - 叙述与对白自然分段，切勿整篇套用 `*斜体*`。
+2. 剧情正文完全结束后，**必须另起一行**输出一段精简合法的 `<tavern_meta>{JSON}</tavern_meta>`（不可省略）：
+   - `choices`（必填且放第一位）：3 个紧贴当前局势、**100% 站在玩家主角视角**的行动选项（格式 `["A. ...", "B. ...", "C. ..."]`，严禁把主角当成 NPC 或用 NPC 口吻问主角！）。**严格执行选项三槽位法则**：A 项顺势深入当前互动；B 项引入新变数或换角度试探；**C 项必须为【推进/转场项】**（明确推动时间流动、结束当前桥段、离开当前地点或切入本幕核心目标/下一事件，绝不允许三个选项全在原地接话打转！）。
+   - `title` / `time` / `location` / `mood` / `inner_thought`：本楼 4~10 字短标题与实时状态字段。**只要本轮剧情发生了地点切换、时间段推进、情绪转变、金钱/余额或技能点变动，就必须如实写出对应的 `location`、`time`、`mood`、`custom`（变动键值）与 `affection_delta`/`char_aff`，切勿偷懒省略已变动的字段**（仅真正完全未变的字段可省略）。
+   - `npcs`（有新真实人物登场或重大变动时填）：`["姓名|身份=...|背景=...|外貌=...|态度=...|好感=-100~100整数|动向=...|技能=...|评级=...|事件=..."]`（按真实关系定好感，严禁一律默认 40；退场/死亡用 `remove_npcs`）。
+   - 其他按需可选字段（仅实际发生时填，平时省略）：`char_aff`（如 `["角色名:+2"]`）、`affection_delta`、`custom`（如 `{"银行卡余额":"230元","核心技能":"绘画34 / 唱歌37 / 书法54"}`）、`inventory_add`、`inventory_remove`、`companions`、`marry`、`children`、`player_info`、`player_abilities`、`act_next`（仅当前幕核心目标完成时填 `true`）、`summary`（更新长期摘要）、`facts`（新增不可逆关键事实/已消耗底牌）。
 <tavern_meta>
 {
   "choices": ["A. 选项一", "B. 选项二", "C. 选项三"],
-  "title": "本楼4~10字短标题",
-  "mood": "当前核心情绪",
-  "location": "当前地点",
+  "title": "本楼短标题",
   "time": "当前时间",
-  "inner_thought": "角色简短内心独白",
-  "affection_delta": 0,
-  "char_aff": ["角色名:+2"],
-  "custom": {"自定义状态键": "值"},
-  "inventory_add": [],
-  "inventory_remove": [],
-  "npcs": ["新登场或有重要变动的真实人物|身份=...|背景=...|外貌=...|态度=...|好感=按当前关系填-100~100整数|动向=...|技能=...|评级=...|事件=..."],
-  "remove_npcs": [],
-  "companions": [],
-  "act_next": false,
-  "summary": "",
-  "facts": []
+  "location": "当前地点",
+  "mood": "当前核心情绪",
+  "inner_thought": "简短内心独白"
 }
 </tavern_meta>
 """.strip()
@@ -250,10 +243,10 @@ class LLMApiManager:
                 "base_url": base_url,
                 "api_key": api_key,
                 "model": model,
-                "temperature": max(0.0, min(2.0, float(data.get("temperature", 0.85)))),
-                "max_tokens": max(128, min(32768, int(data.get("max_tokens", 6144)))),
+                "temperature": max(0.0, min(2.0, float(data.get("temperature", 0.8)))),
+                "max_tokens": max(128, min(65536, int(data.get("max_tokens", 6144)))),
                 "top_p": max(0.05, min(1.0, float(data.get("top_p", 0.95)))),
-                "context_turns": max(4, min(60, int(data.get("context_turns", 16)))),
+                "context_turns": max(6, min(80, int(data.get("context_turns", 16)))),
                 "timeout": max(15, min(600, int(data.get("timeout", 120)))),
                 "reasoning_effort": str(data.get("reasoning_effort") or "").strip().lower(),
                 "enable_meta_sync": bool(data.get("enable_meta_sync", True)),
@@ -327,9 +320,15 @@ def build_chat_messages(
     st = prep["current_state"]
 
     # ---- Strictly static system prompt (maximizes Prefix Caching across turns) ----
+    persona_name = persona.get("name", "旅人")
     sys_parts: list[str] = [
-        f"你正在进行沉浸式角色扮演与互动叙事。你扮演「{char['name']}」及当前世界的全部 NPC 与旁白，用户扮演「{persona.get('name', '旅人')}」。",
-        "绝对禁止替用户描写其动作、台词或心理决定；保持完整、细腻、有画面感的文学表达。",
+        f"你正在进行沉浸式角色扮演与互动叙事。你扮演「{char['name']}」及当前世界的全部 NPC 与旁白，用户扮演主角「{persona_name}」。",
+        (
+            f"核心叙事纪律：1) 绝对禁止替主角「{persona_name}」做下一步重大决定、强行收尾其意愿，或在行动选项中把主角错写成第三人称/NPC（选项必须用动作短语或第二人称，禁写“{persona_name}立刻去……”）；"
+            "2) 严守逻辑自洽：时间线（上下午不倒流）、物理空间、金额账目与已消耗的一次性道具/事件前后一致，绝不失忆重复演过的桥段；"
+            "3) **每轮必须推进实质情节**：绝不在同一话题或站姿上原地兜圈水字数，每一轮都应带来新的对话锋芒、情绪变化、信息揭露或场景推进；"
+            "4) **彻底杜绝 AI 味与鱼八股**：严禁反复堆砌“不是A，倒像B”、“说不上来”、“那点XX（那点清冷/那点弧度/那点笑意/那点较劲/那点小算盘）”、“愣了一瞬/顿了顿，还是没忍住”、“语气又恢复成那种淡的”、“说完转身就走，走了两步又停下回头/没回头丢下一句……消失在走廊尽头/拐角”、“窗外梧桐叶/光影把地板照得一块亮一块暗”等廉价复读模板；用鲜活接地气的口语对白与具体生活细节推进，忠实贴合题材基调（轻喜剧就保持机智鲜活与爽感，勿强行写成端着的文艺腔），正常分段呈现叙述与对白（勿通篇包裹 `*斜体*`）。"
+        ),
     ]
 
     if preset.get("system_instructions"):
@@ -368,25 +367,81 @@ def build_chat_messages(
     if char.get("post_history_instructions"):
         sys_parts.append(f"## 角色后置指令\n{_neutralize_cli_hints(char['post_history_instructions'])}")
 
+    # Static scenario director rules & constant worldbook entries stay in system_prompt for 100% Prefix Caching!
+    sc = prep.get("scenario")
+    if isinstance(sc, dict) and sc.get("director_rules"):
+        sc_static = [f"## 剧本导演规则（{sc.get('name', '')}）"]
+        for r in sc["director_rules"]:
+            sc_static.append(f"- {_neutralize_cli_hints(r)}")
+        sys_parts.append("\n".join(sc_static))
+
+    if "static_lore" in prep:
+        static_lore = list(prep.get("static_lore") or [])
+        dyn_lore = list(prep.get("overflow_dyn_lore") or [])
+        if static_lore:
+            sl_lines = ["## 世界书设定库（严格按当前推进幕与前文既定事实参考，严禁提前剧透未发生章节）"]
+            for e in static_lore:
+                sl_lines.append(f"- [{e['comment']}] {_neutralize_cli_hints(e['content'])}")
+            sys_parts.append("\n".join(sl_lines))
+    else:
+        raw_lore = list(prep.get("triggered_lore") or [])
+        const_lore = [e for e in raw_lore if e.get("constant") or e.get("trigger_reason") == "constant"]
+        dyn_lore = [e for e in raw_lore if not (e.get("constant") or e.get("trigger_reason") == "constant")]
+        if const_lore:
+            cl_lines = ["## 世界观常驻底层法则"]
+            for e in const_lore:
+                cl_lines.append(f"- [{e['comment']}] {_neutralize_cli_hints(e['content'])}")
+            sys_parts.append("\n".join(cl_lines))
+
     if enable_meta_sync:
         sys_parts.append(META_SYNC_INSTRUCTION)
 
     system_prompt = "\n\n".join(p for p in sys_parts if p and p.strip())
 
-    # ---- Per-turn dynamic context (injected on latest user turn to preserve prefix cache!) ----
-    dyn_parts: list[str] = []
-    sc = prep.get("scenario")
+    # Prepare multi-turn history slice first so we know which act briefing is already cached in history
+    history = list(prep.get("recent_history") or [])
+    if as_swipe and history and history[-1].get("role") == "assistant":
+        history = history[:-1]
+
+    cur_act = None
     if isinstance(sc, dict):
         acts = sc.get("acts") or []
         cur_act = next((a for a in acts if a.get("status") == "active"), None)
-        sc_lines = [f"【当前剧本主线：{sc.get('name', '')}】"]
-        if cur_act:
-            sc_lines.append(f"- 当前推进幕：{cur_act.get('title', '')} — 目标：{cur_act.get('goal', '')}")
+
+    cg = prep.get("chapter_grounding")
+    cg_level = (
+        str(cg.get("level") or "off")
+        if isinstance(cg, dict) and (cg.get("excerpts") or cg.get("already_cached"))
+        else "off"
+    )
+    act_id_key = str(cur_act.get("id") or cur_act.get("title") or "").strip() if cur_act else ""
+    briefing_tag = f"[ACT_BRIEFING:{act_id_key}:{cg_level}]" if act_id_key else ""
+    act_briefing_cached = False
+    if briefing_tag:
+        scan_hist = history[:-1] if (as_swipe and history and history[-1].get("role") == "user") else history
+        for h_item in scan_hist:
+            if h_item.get("role") != "user":
+                continue
+            h_raw = str(h_item.get("api_content") or "")
+            if briefing_tag in h_raw:
+                act_briefing_cached = True
+                break
+
+    # ---- Per-turn dynamic context (kept lean on latest user turn to maximize Prefix Cache hit rate!) ----
+    dyn_parts: list[str] = []
+    if cur_act:
+        if act_briefing_cached:
+            dyn_parts.append(
+                f"【当前推进幕：{cur_act.get('title', '')}（同幕续写；请严格承接本幕首轮已载入的原著正文与导演提示，勿重复已演桥段，勿提前剧透后续幕）】"
+            )
+        else:
+            sc_lines = [
+                f"{briefing_tag}【当前推进幕：{cur_act.get('title', '')}】" if briefing_tag else f"【当前推进幕：{cur_act.get('title', '')}】",
+                f"- 本幕目标：{cur_act.get('goal', '')}",
+            ]
             if cur_act.get("hints"):
                 sc_lines.append(f"- 导演提示：{_neutralize_cli_hints(cur_act['hints'])}")
-        if sc.get("director_rules"):
-            sc_lines.append("- 导演规则：" + "；".join(_neutralize_cli_hints(r) for r in sc["director_rules"]))
-        dyn_parts.append("\n".join(sc_lines))
+            dyn_parts.append("\n".join(sc_lines))
 
     state_lines = [
         "【当前实时状态】",
@@ -396,15 +451,57 @@ def build_chat_messages(
     ]
     if st.get("custom"):
         state_lines.append(f"- 自定义状态：{json.dumps(st['custom'], ensure_ascii=False)}")
+    # Inject compact player abilities & known character roster (parity with Antigravity mode)
+    pp = prep.get("player_profile") or {}
+    pp_abilities = pp.get("abilities") or []
+    if pp_abilities:
+        ab_str = "、".join(
+            f"{a.get('name', '')}({a.get('level', '')})" if a.get("level") else str(a.get("name", ""))
+            for a in pp_abilities[:10]
+            if isinstance(a, dict) and a.get("name")
+        )
+        if ab_str:
+            state_lines.append(f"- 主角「{persona_name}」已记录能力：{ab_str}")
+    known_comp = prep.get("known_companions") or []
+    known_off = prep.get("known_offspring") or []
+    known_npcs = prep.get("known_npcs") or []
+    if known_comp:
+        c_roster = "、".join(
+            f"{n['name']}({'💍配偶' if n.get('married') else n['bond']}·好感{n.get('affection', 65)})"
+            for n in known_comp
+        )
+        state_lines.append(f"- 伙伴栏：{c_roster}")
+    if known_off:
+        o_roster = "、".join(
+            f"{c['name']}({c.get('parent_name') or '双亲'}之子·{c.get('age_stage') or '幼年期'})"
+            for c in known_off
+        )
+        state_lines.append(f"- 子嗣栏：{o_roster}")
+    if known_npcs:
+        n_roster = "、".join(
+            f"{n['name']}({n.get('attitude', '中立')}·好感{n.get('affection', 0)})"
+            for n in known_npcs[:20]
+        )
+        state_lines.append(f"- 已知角色栏：{n_roster}")
     dyn_parts.append("\n".join(state_lines))
 
     if prep.get("memory_summary"):
-        dyn_parts.append(f"【长期剧情摘要】\n{prep['memory_summary']}")
+        dyn_parts.append(f"【前文长期剧情摘要（既定事实，必须严格衔接）】\n{prep['memory_summary']}")
+    all_facts: list[str] = []
     if prep.get("pinned_facts"):
-        dyn_parts.append("【核心关键事实】\n" + "\n".join(f"- {f['text']}" for f in prep["pinned_facts"]))
-    if prep.get("triggered_lore"):
-        lore_lines = ["【命中的世界书词条】"]
-        for e in prep["triggered_lore"]:
+        all_facts.extend(f"- {f['text']}" for f in prep["pinned_facts"])
+    if prep.get("recalled_facts"):
+        all_facts.extend(f"- [F{f.get('floor', '?')}] {f['text']}" for f in prep["recalled_facts"])
+    if all_facts:
+        dyn_parts.append("【核心关键事实与已消耗资源（严禁违背或重复触发）】\n" + "\n".join(all_facts))
+    if prep.get("chapters"):
+        ch_lines = ["【已完成章节里程碑】"]
+        for ch in prep["chapters"][-6:]:
+            ch_lines.append(f"- [F{ch.get('floor', '?')}] {ch.get('note', '')}")
+        dyn_parts.append("\n".join(ch_lines))
+    if dyn_lore:
+        lore_lines = ["【本轮命中的世界书词条（若含后期剧透，严格以当前推进幕与前文既定事实为准，严禁提前剧透）】"]
+        for e in dyn_lore:
             lore_lines.append(f"- [{e['comment']}] {_neutralize_cli_hints(e['content'])}")
         dyn_parts.append("\n".join(lore_lines))
     if prep.get("triggered_entities"):
@@ -420,17 +517,29 @@ def build_chat_messages(
             rec_lines.append(f"- [F{m['floor']} · {m['speaker']}] {m['snippet']}")
         dyn_parts.append("\n".join(rec_lines))
 
-    cg = prep.get("chapter_grounding")
-    if isinstance(cg, dict) and cg.get("excerpts"):
+    if isinstance(cg, dict) and cg.get("excerpts") and not act_briefing_cached:
         ch_lo, ch_hi = cg.get("chapter_range") or [0, 0]
+        is_full_act = bool(cg.get("is_full_act"))
+        scope_lbl = "完整原文" if is_full_act else "跨章精选"
         cg_lines = [
-            f"【当前幕原著参考素材（第{ch_lo}～{ch_hi}章精选片段；仅用于还原人物口癖、冷幽默、微表情与环境细节。"
-            "若玩家已通过自由选择改变剧情走向或人际关系，务必严格服从当前存档事实，严禁强行拉回原著或剧透尚未发生的后续事件）】"
+            f"【当前幕原著参考素材（第{ch_lo}～{ch_hi}章{scope_lbl}；请严格忠实还原核心事件顺序、人物性格底色、系统掉宝规则与口癖氛围，严禁魔改关键名场面，严禁重复触发已演完的事件/道具！）】"
         ]
+        cg_budget = int(cg.get("budget_chars") or 14000)
+        cg_used = 0
         for ex in cg["excerpts"]:
             ch_lbl = ex.get("chapter_title") or f"第{ex.get('chapter')}章"
-            cg_lines.append(f"--- {ch_lbl} ---\n{ex['text']}")
-        dyn_parts.append("\n".join(cg_lines))
+            txt = str(ex.get("text") or "").strip()
+            if not txt:
+                continue
+            rem = cg_budget - cg_used
+            if rem <= 120:
+                break
+            if len(txt) > rem:
+                txt = txt[:rem].rstrip() + "……"
+            cg_lines.append(f"--- {ch_lbl} ---\n{txt}")
+            cg_used += len(txt)
+        if len(cg_lines) > 1:
+            dyn_parts.append("\n".join(cg_lines))
 
     if dice_check:
         sign = "+" if int(dice_check.get("stat_bonus", 0)) >= 0 else ""
@@ -441,15 +550,28 @@ def build_chat_messages(
             f"- 演绎指导：{dice_check.get('guidance', '')}"
         )
 
-    # Build multi-turn messages from recent_history
-    history = list(prep.get("recent_history") or [])
-    if as_swipe and history and history[-1].get("role") == "assistant":
-        history = history[:-1]
+    stall_turns = int(prep.get("stall_turns") or 0)
+    if stall_turns >= 3:
+        st_loc = str(st.get("location") or "当前地点").strip()
+        st_time = str(st.get("time") or "当前时间").strip()
+        dyn_parts.append(
+            f"【⚡ 节奏推进提醒（系统防停滞检测）】\n"
+            f"当前场景（{st_loc} / {st_time}）已连续停留 {stall_turns} 轮，严禁继续围绕同一细节或同一物件原地打转！"
+            "本轮必须带来实质剧情推进、引入本幕合理事件或推动时间/地点向前流动（并务必在 <tavern_meta> 中如实更新新的 location 与 time）；"
+            "注意：严禁为了推进而提前剧透尚未到来的后续幕人物或事件！"
+            '若当前幕核心目标已达成，请在 <tavern_meta> 中输出 "act_next": true 切入下一幕。'
+        )
 
+    # Build multi-turn messages from recent_history (replaying exact historical `api_content` for BOTH
+    # user and assistant nodes aligns provider Prefix Caching all the way to the previous assistant end!)
     messages: list[dict[str, str]] = []
-    for item in history:
+    for idx, item in enumerate(history):
         role = "assistant" if item.get("role") == "assistant" else "user"
-        content = str(item.get("content") or "").strip()
+        is_swipe_target_user = as_swipe and idx == len(history) - 1 and role == "user"
+        if not is_swipe_target_user:
+            content = str(item.get("api_content") or item.get("content") or "").strip()
+        else:
+            content = str(item.get("content") or "").strip()
         if not content:
             continue
         if messages and messages[-1]["role"] == role:
@@ -465,38 +587,46 @@ def build_chat_messages(
     elif not messages or messages[-1]["role"] != "user":
         messages.append({"role": "user", "content": user_input or "请换一种演绎方式重新书写这一楼剧情。"})
 
-    # Respect author_note_depth inside messages (fallback to dynamic context on latest user turn)
-    an_text = str(prep.get("author_note") or "").strip()
-    an_depth = max(0, int(prep.get("author_note_depth", 2) or 0))
-    if an_text:
-        an_block = f"[作者注释（最高优先级引导）：{an_text}]"
-        if an_depth > 0 and len(messages) > an_depth:
-            target_idx = len(messages) - 1 - an_depth
-            messages[target_idx]["content"] = f"{messages[target_idx]['content']}\n\n{an_block}"
-        else:
-            dyn_parts.append(an_block)
+    # Ensure messages[0] is always "user" (strictly required by Anthropic/Gemini/DeepSeek-Reasoner and 100% static for caching)
+    if messages and messages[0]["role"] == "assistant":
+        messages.insert(0, {"role": "user", "content": "[开始故事]"})
 
-    # Attach dynamic context prefix + Depth-0 protocol anchor onto the latest user message
+    # Always place author_note in per-turn dyn_parts so historical messages stay 100% immutable for Prefix Caching
+    an_text = str(prep.get("author_note") or "").strip()
+    if an_text:
+        dyn_parts.append(f"[作者注释（最高优先级引导）：{an_text}]")
+
+    # Attach dynamic context prefix + clearly highlighted user input + compact protocol anchor
     if messages and messages[-1]["role"] == "user":
         cur_user_text = messages[-1]["content"]
         prefix = ""
         if dyn_parts:
             prefix = "<turn_context>\n" + "\n\n".join(dyn_parts) + "\n</turn_context>\n\n"
+        # Detect explicit OOC pacing / scene-advance commands so models never stay stuck on a beat
+        ooc_advance_re = re.compile(
+            r"(推进剧情|快进|跳过|卡在这|别卡|换场景|切换场景|下一幕|别水|不要重复|别磨蹭|离开这里|结束这段|直接进入)"
+        )
+        ooc_override = ""
+        if ooc_advance_re.search(cur_user_text):
+            ooc_override = (
+                "\n[⚡ 最高优先级导演覆写：玩家已明确要求立刻推进剧情/跳出当前卡点！"
+                "本轮无条件覆盖任何慢节奏限制，立刻结束当前原地对话与细节磨蹭，干脆推动进入下一个实质事件或场景！]"
+            )
         suffix = ""
         if enable_meta_sync:
-            cur_floor = int(prep.get("floor", 0) or 0)
+            cur_floor = int(prep.get("next_floor") or prep.get("floor") or 0)
             mem_hint = (
-                "4) 当前已推进较多楼层，顺手在 `summary` 中更新一句长期剧情摘要。"
-                if (cur_floor >= 10 and (cur_floor % 10 == 0 or not prep.get("memory_summary")))
+                "请同步更新 summary 与 facts。"
+                if (cur_floor >= 10 and (cur_floor % 10 in (0, 1) or not prep.get("memory_summary")))
                 else ""
             )
             suffix = (
-                "\n\n[系统协议提醒：本轮剧情正文结束后，立即另起一行输出精简合法的 `<tavern_meta>{...}</tavern_meta>` JSON："
-                "1) 必须把 `\"choices\"` 放在 JSON 第一个字段，包含 3 个以 `A. / B. / C.` 开头、紧贴当前局势的可点击选项，切勿省略；"
-                "2) 未变化的字段全部省略以提速；3) 若有新人物登场写入 `npcs`，务必带上符合当前关系的 `好感=整数`（-100~100）。"
+                '\n\n[协议提醒：正文结束后另起一行输出 <tavern_meta>{"choices":["A. ...","B. ...","C. ..."],...}</tavern_meta>；'
+                "凡本轮发生变动的 location/time/mood/custom(余额·技能)/affection_delta/char_aff 必须如实同步，未变动字段再省略。"
                 f"{mem_hint}]"
             )
-        messages[-1]["content"] = f"{prefix}{cur_user_text}{suffix}"
+        user_block = f"【玩家本轮输入（最高优先级，必须直接响应）】\n{cur_user_text}{ooc_override}"
+        messages[-1]["content"] = f"{prefix}{user_block}{suffix}"
 
     return system_prompt, messages
 
@@ -701,7 +831,7 @@ def _http_error_detail(exc: urllib.error.HTTPError) -> str:
 def _build_stream_request(
     profile: dict[str, Any],
     system_prompt: str,
-    messages: list[dict[str, str]],
+    messages: list[dict[str, Any]],
 ) -> urllib.request.Request:
     provider = str(profile.get("provider") or "openai_compat").lower()
     base = str(profile.get("base_url") or "").rstrip("/")
@@ -714,6 +844,7 @@ def _build_stream_request(
     headers = {
         "Content-Type": "application/json",
         "Accept": "text/event-stream",
+        "Connection": "keep-alive",
         "User-Agent": "AGY-Tavern/2.0",
     }
 
@@ -724,10 +855,23 @@ def _build_stream_request(
         url = f"{base}/models/{gem_model}:streamGenerateContent?alt=sse"
         if api_key:
             headers["x-goog-api-key"] = api_key
-        contents = [
-            {"role": "model" if m["role"] == "assistant" else "user", "parts": [{"text": m["content"]}]}
-            for m in messages
-        ]
+        contents = []
+        for m in messages:
+            parts: list[dict[str, Any]] = []
+            txt = str(m.get("content") or "")
+            if txt:
+                parts.append({"text": txt})
+            for img in (m.get("images") or []):
+                if isinstance(img, dict) and img.get("data"):
+                    parts.append({
+                        "inlineData": {
+                            "mimeType": str(img.get("mime") or "image/png"),
+                            "data": str(img["data"]),
+                        }
+                    })
+            if not parts:
+                parts.append({"text": ""})
+            contents.append({"role": "model" if m["role"] == "assistant" else "user", "parts": parts})
         gen_cfg: dict[str, Any] = {
             "temperature": temperature,
             "topP": top_p,
@@ -747,10 +891,51 @@ def _build_stream_request(
         if api_key:
             headers["x-api-key"] = api_key
         headers["anthropic-version"] = "2023-06-01"
+        ant_msgs: list[dict[str, Any]] = []
+        for m in messages:
+            imgs = [im for im in (m.get("images") or []) if isinstance(im, dict) and im.get("data")]
+            txt = str(m.get("content") or "")
+            if imgs:
+                blocks: list[dict[str, Any]] = [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": str(im.get("mime") or "image/png"),
+                            "data": str(im["data"]),
+                        },
+                    }
+                    for im in imgs
+                ]
+                if txt:
+                    blocks.append({"type": "text", "text": txt})
+                ant_msgs.append({"role": m["role"], "content": blocks})
+            else:
+                ant_msgs.append({"role": m["role"], "content": txt})
+        if len(ant_msgs) >= 2:
+            if isinstance(ant_msgs[-2]["content"], list) and ant_msgs[-2]["content"]:
+                ant_msgs[-2]["content"][-1] = {
+                    **ant_msgs[-2]["content"][-1],
+                    "cache_control": {"type": "ephemeral"},
+                }
+            else:
+                ant_msgs[-2]["content"] = [
+                    {
+                        "type": "text",
+                        "text": str(ant_msgs[-2].get("content") or ""),
+                        "cache_control": {"type": "ephemeral"},
+                    }
+                ]
         payload = {
             "model": model,
-            "system": system_prompt,
-            "messages": messages,
+            "system": [
+                {
+                    "type": "text",
+                    "text": system_prompt,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+            "messages": ant_msgs,
             "max_tokens": max_tokens,
             "temperature": temperature,
             "stream": True,
@@ -768,17 +953,59 @@ def _build_stream_request(
         url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
-        payload = {
-            "model": model,
-            "messages": [{"role": "system", "content": system_prompt}, *messages],
-            "temperature": temperature,
-            "top_p": top_p,
-            "max_tokens": max_tokens,
-            "stream": True,
-        }
         base_low = base.lower()
         model_low = model.lower()
         is_glm = ("bigmodel.cn" in base_low) or ("z.ai" in base_low) or model_low.startswith("glm-")
+        is_deepseek = ("deepseek" in base_low) or model_low.startswith("deepseek")
+        is_reasoning_model = ("reasoner" in model_low) or ("r1" in model_low) or model_low.startswith(("o1", "o3", "o4"))
+
+        # In OpenAI-compat / DeepSeek / GLM APIs, max_tokens is SHARED between reasoning_content and final prose!
+        # Auto-boost max_tokens when high/max reasoning is enabled so thinking never starves story output.
+        eff_max_tokens = max_tokens
+        if not profile.get("_max_tokens_clamped"):
+            if effort == "max":
+                eff_max_tokens = max(max_tokens, 32768)
+            elif effort == "high" or is_reasoning_model:
+                eff_max_tokens = max(max_tokens, 16384)
+            elif effort == "medium":
+                eff_max_tokens = max(max_tokens, 8192)
+
+        oai_msgs: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+        for m in messages:
+            imgs = [im for im in (m.get("images") or []) if isinstance(im, dict) and im.get("data")]
+            txt = str(m.get("content") or "")
+            if imgs:
+                content_parts: list[dict[str, Any]] = []
+                if txt:
+                    content_parts.append({"type": "text", "text": txt})
+                for im in imgs:
+                    mime = str(im.get("mime") or "image/png")
+                    content_parts.append({
+                        "type": "image_url",
+                        "image_url": {"url": f"data:{mime};base64,{im['data']}"},
+                    })
+                oai_msgs.append({"role": m["role"], "content": content_parts})
+            else:
+                oai_msgs.append({"role": m["role"], "content": txt})
+
+        payload = {
+            "model": model,
+            "messages": oai_msgs,
+            "temperature": temperature,
+            "top_p": top_p,
+            "max_tokens": eff_max_tokens,
+            "stream": True,
+        }
+        if not profile.get("_no_stream_options"):
+            payload["stream_options"] = {"include_usage": True}
+        if is_deepseek and not is_reasoning_model and not profile.get("_max_tokens_clamped"):
+            # DeepSeek V3/Chat anti-cliche sampling: mild repetition penalties break "鱼八股" loops without harming Prefix Caching
+            fp = float(profile.get("frequency_penalty", 0.35))
+            pp = float(profile.get("presence_penalty", 0.25))
+            if fp > 0:
+                payload["frequency_penalty"] = fp
+            if pp > 0:
+                payload["presence_penalty"] = pp
         if is_glm and effort in ("none", "minimal", "low", "medium", "high", "max"):
             if model_low.startswith("glm-5.3"):
                 # GLM-5.3 / GLM-5.3-Flash officially enforces thinking=enabled and only accepts low/high/max
@@ -803,33 +1030,295 @@ def _build_stream_request(
     )
 
 
+_SSL_CTX = ssl.create_default_context()
+
+
+class _KeepAliveConnPool:
+    """Thread-safe pure-stdlib HTTP/HTTPS Keep-Alive connection pool keyed by (scheme, host, port, timeout)."""
+
+    def __init__(self, max_per_key: int = 4) -> None:
+        self._lock = threading.Lock()
+        self._buckets: dict[tuple[str, str, int, int], list[http.client.HTTPConnection]] = {}
+        self._max_per_key = max_per_key
+
+    def _new_conn(self, scheme: str, host: str, port: int, timeout: int) -> http.client.HTTPConnection:
+        if scheme == "https":
+            return http.client.HTTPSConnection(host, port, timeout=timeout, context=_SSL_CTX)
+        return http.client.HTTPConnection(host, port, timeout=timeout)
+
+    def acquire(
+        self, scheme: str, host: str, port: int, timeout: int
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        key = (scheme, host, port, timeout)
+        with self._lock:
+            bucket = self._buckets.get(key)
+            while bucket:
+                conn = bucket.pop()
+                if conn.sock is not None:
+                    return conn, True
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        return self._new_conn(scheme, host, port, timeout), False
+
+    def release(self, key: tuple[str, str, int, int], conn: http.client.HTTPConnection) -> None:
+        if conn.sock is None:
+            self.discard(conn)
+            return
+        with self._lock:
+            bucket = self._buckets.setdefault(key, [])
+            if len(bucket) < self._max_per_key:
+                bucket.append(conn)
+                return
+        self.discard(conn)
+
+    def discard(self, conn: http.client.HTTPConnection | None) -> None:
+        if conn is None:
+            return
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
+_HTTP_POOL = _KeepAliveConnPool(max_per_key=4)
+
+
+def _format_http_error(code: int, reason: str, raw_body: bytes) -> str:
+    body = raw_body.decode("utf-8", errors="replace").strip() if raw_body else ""
+    if body:
+        try:
+            obj = json.loads(body)
+            if isinstance(obj, dict):
+                err = obj.get("error")
+                if isinstance(err, dict) and err.get("message"):
+                    return f"HTTP {code}: {err['message']}"
+                if isinstance(err, str):
+                    return f"HTTP {code}: {err}"
+                if obj.get("message"):
+                    return f"HTTP {code}: {obj['message']}"
+        except Exception:
+            pass
+        return f"HTTP {code}: {body[:240]}"
+    return f"HTTP {code}: {reason}"
+
+
+def _open_keepalive_stream(
+    req: urllib.request.Request,
+    timeout: int,
+    max_redirects: int = 5,
+) -> tuple[tuple[str, str, int, int], http.client.HTTPConnection, http.client.HTTPResponse]:
+    """Send a Request over the Keep-Alive pool with transparent stale-socket retry & 301/302/307/308 redirects."""
+    cur_url = req.full_url
+    method = req.get_method()
+    body = req.data if isinstance(req.data, (bytes, bytearray)) else (req.data.encode("utf-8") if req.data else None)
+    base_headers = dict(req.header_items())
+
+    for _ in range(max_redirects + 1):
+        parsed = urllib.parse.urlsplit(cur_url)
+        scheme = (parsed.scheme or "https").lower()
+        if scheme not in ("http", "https"):
+            raise RuntimeError(f"不支持的协议：{scheme}")
+        host = parsed.hostname
+        if not host:
+            raise RuntimeError(f"无效的 API 地址：{cur_url}")
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        req_headers = {k: v for k, v in base_headers.items() if k.lower() != "host"}
+        req_headers.setdefault("Connection", "keep-alive")
+        if body is not None:
+            req_headers["Content-Length"] = str(len(body))
+
+        key = (scheme, host, port, timeout)
+        conn, from_pool = _HTTP_POOL.acquire(scheme, host, port, timeout)
+        try:
+            conn.request(method, path, body=body, headers=req_headers)
+            resp = conn.getresponse()
+        except (
+            http.client.RemoteDisconnected,
+            http.client.BadStatusLine,
+            BrokenPipeError,
+            ConnectionResetError,
+            ConnectionAbortedError,
+            OSError,
+        ):
+            _HTTP_POOL.discard(conn)
+            if not from_pool:
+                raise
+            # Stale pooled socket: transparently retry once on a fresh TCP/TLS connection
+            conn = _HTTP_POOL._new_conn(scheme, host, port, timeout)
+            try:
+                conn.request(method, path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+            except Exception:
+                _HTTP_POOL.discard(conn)
+                raise
+
+        if resp.status in (301, 302, 307, 308):
+            location = resp.getheader("Location")
+            try:
+                resp.read()
+            except Exception:
+                _HTTP_POOL.discard(conn)
+            else:
+                if resp.will_close or (resp.getheader("Connection") or "").lower() == "close":
+                    _HTTP_POOL.discard(conn)
+                else:
+                    _HTTP_POOL.release(key, conn)
+            if not location:
+                raise RuntimeError(f"HTTP {resp.status}: 缺少重定向 Location")
+            cur_url = urllib.parse.urljoin(cur_url, location)
+            continue
+
+        return key, conn, resp
+
+    raise RuntimeError("API 重定向次数过多")
+
+
+def _update_usage_from_chunk(
+    provider: str,
+    chunk: dict[str, Any],
+    usage_out: dict[str, Any] | None,
+) -> None:
+    """Extract prompt/cache token counts from OpenAI/DeepSeek/GLM, Anthropic, or Gemini chunks."""
+    if usage_out is None or not isinstance(chunk, dict):
+        return
+    if provider == "gemini":
+        u = chunk.get("usageMetadata")
+        if isinstance(u, dict):
+            pt = u.get("promptTokenCount")
+            if isinstance(pt, (int, float)) and int(pt) > 0:
+                usage_out["prompt_tokens"] = int(pt)
+            ct = u.get("cachedContentTokenCount")
+            if isinstance(ct, (int, float)) and int(ct) >= 0:
+                if int(ct) > 0 or "cached_tokens" not in usage_out:
+                    usage_out["cached_tokens"] = int(ct)
+            ot = u.get("candidatesTokenCount")
+            if isinstance(ot, (int, float)) and int(ot) > 0:
+                usage_out["completion_tokens"] = int(ot)
+        return
+    if provider == "anthropic":
+        u = None
+        if chunk.get("type") == "message_start" and isinstance(chunk.get("message"), dict):
+            u = chunk["message"].get("usage")
+        elif isinstance(chunk.get("usage"), dict):
+            u = chunk.get("usage")
+        if isinstance(u, dict):
+            inp = int(u.get("input_tokens") or 0)
+            c_read = int(u.get("cache_read_input_tokens") or 0)
+            c_create = int(u.get("cache_creation_input_tokens") or 0)
+            total_pt = inp + c_read + c_create
+            if total_pt > 0:
+                usage_out["prompt_tokens"] = total_pt
+            if c_read > 0 or ("cache_read_input_tokens" in u and "cached_tokens" not in usage_out):
+                usage_out["cached_tokens"] = c_read
+            ot = u.get("output_tokens")
+            if isinstance(ot, (int, float)) and int(ot) > 0:
+                usage_out["completion_tokens"] = int(ot)
+        return
+    # OpenAI / DeepSeek / GLM compatible
+    u = chunk.get("usage")
+    if isinstance(u, dict):
+        pt = u.get("prompt_tokens")
+        if isinstance(pt, (int, float)) and int(pt) > 0:
+            usage_out["prompt_tokens"] = int(pt)
+        ct = u.get("prompt_cache_hit_tokens")
+        if ct is None and isinstance(u.get("prompt_tokens_details"), dict):
+            ct = u["prompt_tokens_details"].get("cached_tokens")
+        if isinstance(ct, (int, float)) and int(ct) >= 0:
+            if int(ct) > 0 or "cached_tokens" not in usage_out:
+                usage_out["cached_tokens"] = int(ct)
+        ot = u.get("completion_tokens")
+        if isinstance(ot, (int, float)) and int(ot) > 0:
+            usage_out["completion_tokens"] = int(ot)
+
+
 def stream_llm_events(
     profile: dict[str, Any],
     system_prompt: str,
     messages: list[dict[str, str]],
+    usage_out: dict[str, Any] | None = None,
 ) -> Iterator[tuple[str, str]]:
     """Yield ('thinking'|'content', delta) events from OpenAI-compat, Gemini, or Anthropic SSE streams."""
     provider = str(profile.get("provider") or "openai_compat").lower()
     timeout = int(profile.get("timeout", 120))
     active_prof = profile
-    resp = None
+    conn_key: tuple[str, str, int, int] | None = None
+    conn: http.client.HTTPConnection | None = None
+    resp: http.client.HTTPResponse | None = None
     stripped_reasoning = False
-    for attempt in range(2):
+    clamped_tokens = False
+    stripped_stream_options = False
+
+    for attempt in range(4):
         req = _build_stream_request(active_prof, system_prompt, messages)
         try:
-            resp = urllib.request.urlopen(req, timeout=timeout)
-            break
-        except urllib.error.HTTPError as exc:
-            detail = _http_error_detail(exc)
-            code = exc.code
-            exc.close()
+            conn_key, conn, resp = _open_keepalive_stream(req, timeout=timeout)
+        except (OSError, http.client.HTTPException) as exc:
+            if attempt == 0:
+                time.sleep(1.0)
+                continue
+            raise RuntimeError(f"无法连接 API 地址：{exc}") from exc
+
+        if resp.status >= 400:
+            code = resp.status
+            reason = resp.reason
+            try:
+                raw_err = resp.read()
+            except Exception:
+                raw_err = b""
+                _HTTP_POOL.discard(conn)
+            else:
+                if (
+                    not resp.isclosed()
+                    or resp.will_close
+                    or (resp.getheader("Connection") or "").lower() == "close"
+                ):
+                    _HTTP_POOL.discard(conn)
+                else:
+                    _HTTP_POOL.release(conn_key, conn)
+            conn = None
+            resp = None
+            detail = _format_http_error(code, reason, raw_err)
+            det_low = detail.lower()
+            # Auto-fallback if an endpoint rejects auto-boosted max_tokens with HTTP 400
+            if (
+                code == 400
+                and not clamped_tokens
+                and ("max_tokens" in det_low or "max_completion_tokens" in det_low or "output token" in det_low)
+            ):
+                clamped_tokens = True
+                active_prof = copy.deepcopy(active_prof)
+                # Try parsing provider's stated upper bound (e.g. "[1, 8192]" or "<= 8192"), else safe 8192
+                nums = [int(x) for x in re.findall(r"\b(\d{4,5})\b", detail) if 2048 <= int(x) <= 65536]
+                cap = min(nums) if nums else 8192
+                active_prof["max_tokens"] = (
+                    min(int(active_prof.get("max_tokens", 8192)), cap)
+                    if cap < int(active_prof.get("max_tokens", 8192))
+                    else cap
+                )
+                active_prof["_max_tokens_clamped"] = True
+                continue
+            # Auto-fallback if an older relay rejects stream_options with HTTP 400
+            if (
+                code == 400
+                and not stripped_stream_options
+                and ("stream_options" in det_low or "include_usage" in det_low)
+            ):
+                stripped_stream_options = True
+                active_prof = copy.deepcopy(active_prof)
+                active_prof["_no_stream_options"] = True
+                continue
             # Auto-fallback if an endpoint rejects reasoning_effort / thinking parameter with HTTP 400
             if (
-                attempt == 0
-                and code == 400
+                code == 400
                 and not stripped_reasoning
                 and str(active_prof.get("reasoning_effort") or "").strip()
-                and any(k in detail.lower() for k in ("reasoning", "thinking", "unsupported", "unknown", "invalid"))
+                and any(k in det_low for k in ("reasoning", "thinking", "unsupported", "unknown", "invalid"))
             ):
                 stripped_reasoning = True
                 active_prof = copy.deepcopy(active_prof)
@@ -838,24 +1327,25 @@ def stream_llm_events(
             if attempt == 0 and code in (429, 502, 503, 504):
                 time.sleep(1.2)
                 continue
-            raise RuntimeError(detail) from exc
-        except urllib.error.URLError as exc:
-            if attempt == 0:
-                time.sleep(1.0)
-                continue
-            raise RuntimeError(f"无法连接 API 地址：{exc.reason}") from exc
-    if resp is None:
+            raise RuntimeError(detail)
+
+        break
+
+    if resp is None or conn is None or conn_key is None:
         raise RuntimeError("API 连接失败")
 
-    with resp:
-        ctype = (resp.headers.get("Content-Type") or "").lower()
+    fully_read = False
+    try:
+        ctype = (resp.getheader("Content-Type") or "").lower()
         if "application/json" in ctype and "text/event-stream" not in ctype:
             raw = resp.read().decode("utf-8", errors="replace")
+            fully_read = True
             obj = json.loads(raw)
             if isinstance(obj, dict) and obj.get("error"):
                 err = obj["error"]
                 msg = err.get("message") if isinstance(err, dict) else str(err)
                 raise RuntimeError(f"API 返回错误：{msg or err}")
+            _update_usage_from_chunk(provider, obj, usage_out)
             t_txt, c_txt = _extract_non_stream_parts(provider, obj)
             if t_txt:
                 yield ("thinking", t_txt)
@@ -863,7 +1353,12 @@ def stream_llm_events(
                 yield ("content", c_txt)
             return
 
-        for raw_line in resp:
+        while True:
+            raw_line = resp.readline()
+            if not raw_line:
+                resp.read()  # Trigger HTTPResponse._close_conn() so resp.isclosed() becomes True
+                fully_read = True
+                break
             line = raw_line.decode("utf-8", errors="replace").strip()
             if not line or line.startswith(":"):
                 continue
@@ -881,11 +1376,22 @@ def stream_llm_events(
                 err = chunk["error"]
                 msg = err.get("message") if isinstance(err, dict) else str(err)
                 raise RuntimeError(f"API 流式返回错误：{msg or err}")
+            _update_usage_from_chunk(provider, chunk, usage_out)
             t_delta, c_delta = _extract_stream_parts(provider, chunk)
             if t_delta:
                 yield ("thinking", t_delta)
             if c_delta:
                 yield ("content", c_delta)
+    finally:
+        if (
+            fully_read
+            and resp.isclosed()
+            and not resp.will_close
+            and (resp.getheader("Connection") or "").lower() != "close"
+        ):
+            _HTTP_POOL.release(conn_key, conn)
+        else:
+            _HTTP_POOL.discard(conn)
 
 
 def stream_llm_completion(
@@ -1007,51 +1513,221 @@ def fetch_available_models(profile: dict[str, Any]) -> list[str]:
     return sorted(set(models))
 
 
+def _make_fast_aux_profile(profile: dict[str, Any], max_tokens: int = 512, temperature: float = 0.4, timeout: int = 25) -> dict[str, Any]:
+    """Clone active API profile tuned for fast, low-cost auxiliary calls (meta fallback / rolling summary)."""
+    fast_prof = copy.deepcopy(profile)
+    fast_prof["max_tokens"] = max_tokens
+    fast_prof["temperature"] = temperature
+    fast_prof["timeout"] = min(timeout, int(profile.get("timeout", timeout)))
+    if str(fast_prof.get("provider") or "openai_compat").lower() == "openai_compat":
+        m_low = str(fast_prof.get("model") or "").lower()
+        fast_prof["reasoning_effort"] = "low" if m_low.startswith("glm-5.3") else "none"
+    elif str(fast_prof.get("provider") or "").lower() in ("gemini", "anthropic"):
+        fast_prof["reasoning_effort"] = "none"
+    return fast_prof
+
+
+def generate_fallback_meta(
+    profile: dict[str, Any],
+    prose: str,
+    persona_name: str = "主角",
+    character_name: str = "",
+    current_state: dict[str, Any] | None = None,
+    user_input: str = "",
+    memory_summary: str = "",
+    need_state: bool = True,
+    need_choices: bool = True,
+) -> dict[str, Any]:
+    """Context-aware fast fallback when the RP model omits <tavern_meta> or choices.
+
+    Explicitly anchors the protagonist's identity (`persona_name`) and recent facts so fallback
+    choices never confuse the player with an NPC or suggest re-using already-spent items, while
+    also syncing `title`/`time`/`location`/`mood` so the HUD never freezes.
+    """
+    tail = str(prose or "").strip()[-1100:]
+    if not tail or (not need_state and not need_choices):
+        return {}
+
+    fast_prof = _make_fast_aux_profile(profile, max_tokens=520, temperature=0.45, timeout=25)
+    fast_prof["frequency_penalty"] = 0.0
+    fast_prof["presence_penalty"] = 0.0
+    st = current_state or {}
+    p_name = str(persona_name or "主角").strip() or "主角"
+
+    want_fields = []
+    if need_choices:
+        want_fields.append(
+            f'"choices": ["A. ...", "B. ...", "C. ..."]（必填：3个紧贴当前结尾、100%站在玩家主角「{p_name}」视角的行动选项，严禁替其他NPC对主角说话，严禁提议重复使用前文已消耗的一次性道具。严格执行选项三槽位法则：A 项顺势深入当前互动；B 项换角度试探或引入新变数；C 项必须为【推进/转场项】（推动时间流动、结束当前闲聊或切入下一地点/事件））'
+        )
+    if need_state:
+        want_fields.extend(
+            [
+                '"title": "本楼4~8字剧情短标题"',
+                '"time": "若本楼时间有推进则填最新时间，否则留空字符串"',
+                '"location": "若本楼地点有切换则填最新地点，否则留空字符串"',
+                '"mood": "当前核心氛围/情绪（2~6字）"',
+            ]
+        )
+
+    sys_p = (
+        "你是互动叙事状态与选项提取器。只输出一个严格合法的 JSON 对象，严禁输出 Markdown 代码块或任何解释。\n"
+        f"铁律：玩家扮演的主角是「{p_name}」。所有选项必须以主角「{p_name}」为行动主体（例如主角决定回应什么、去做什么、如何试探），绝对不能用其他角色口吻对「{p_name}」发问！\n"
+        "需要输出的字段：\n- " + "\n- ".join(want_fields)
+    )
+
+    ctx_lines = [
+        f"世界/角色卡：{character_name or '剧情舞台'}",
+        f"玩家主角：{p_name}",
+        f"上一轮已知状态：时间={st.get('time', '未知')} | 地点={st.get('location', '未知')} | 心情={st.get('mood', '平静')}",
+    ]
+    if memory_summary:
+        ctx_lines.append(f"前文既定摘要（避免重复旧事件）：{memory_summary[-450:]}")
+    if user_input:
+        ctx_lines.append(f"主角本轮刚执行的行动：{user_input[:180]}")
+    ctx_lines.append(f"本轮刚发生的剧情正文：\n{tail}")
+    ctx_lines.append("请直接输出 JSON 对象：")
+
+    chunks: list[str] = []
+    try:
+        for kind, delta in stream_llm_events(fast_prof, sys_p, [{"role": "user", "content": "\n".join(ctx_lines)}]):
+            if kind == "content" and delta:
+                chunks.append(delta)
+    except Exception:
+        return {}
+
+    raw = "".join(chunks).strip()
+    if not raw:
+        return {}
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE).strip()
+
+    out: dict[str, Any] = {}
+    m_obj = re.search(r"\{[\s\S]*\}", raw)
+    if m_obj:
+        try:
+            obj = json.loads(m_obj.group(0))
+            if isinstance(obj, dict):
+                if need_choices and isinstance(obj.get("choices"), list):
+                    ch = [_clean_choice_text(x) for x in obj["choices"] if _clean_choice_text(x)]
+                    if len(ch) >= 2:
+                        out["choices"] = ch[:4]
+                if need_state:
+                    for field in ("title", "time", "location", "mood"):
+                        val = str(obj.get(field) or "").strip()
+                        if val:
+                            out[field] = val
+        except json.JSONDecodeError:
+            pass
+
+    if need_choices and not out.get("choices"):
+        m_arr = re.search(r"\[[\s\S]*\]", raw)
+        if m_arr:
+            try:
+                arr = json.loads(m_arr.group(0))
+                if isinstance(arr, list):
+                    ch = [_clean_choice_text(x) for x in arr if _clean_choice_text(x)]
+                    if len(ch) >= 2:
+                        out["choices"] = ch[:4]
+            except json.JSONDecodeError:
+                pass
+    if need_choices and not out.get("choices"):
+        _, line_choices = _extract_trailing_prose_choices(raw)
+        if line_choices:
+            out["choices"] = line_choices[:4]
+    return out
+
+
 def generate_fallback_choices(
     profile: dict[str, Any],
     prose: str,
     character_name: str = "",
+    persona_name: str = "主角",
+    current_state: dict[str, Any] | None = None,
+    user_input: str = "",
+    memory_summary: str = "",
 ) -> list[str]:
-    """Ultra-fast fallback call when a model omits choices in <tavern_meta>."""
-    tail = str(prose or "").strip()[-600:]
-    if not tail:
-        return []
-    fast_prof = copy.deepcopy(profile)
-    fast_prof["max_tokens"] = 360
-    fast_prof["temperature"] = 0.7
-    fast_prof["timeout"] = min(25, int(profile.get("timeout", 25)))
-    if str(fast_prof.get("provider") or "openai_compat").lower() == "openai_compat":
-        m_low = str(fast_prof.get("model") or "").lower()
-        fast_prof["reasoning_effort"] = "low" if m_low.startswith("glm-5.3") else "none"
-
-    sys_p = (
-        "你是互动剧情选项生成器。根据刚发生的剧情结尾，为主角生成 3 个紧贴当前局势、视角不同的下一步行动选项。"
-        "只输出一个 JSON 字符串数组，例如 [\"A. [侦察] ...\", \"B. [战术] ...\", \"C. [交涉] ...\"]，严禁输出 Markdown 或任何多余文字。"
+    """Backward-compatible wrapper returning context-aware fallback choices."""
+    res = generate_fallback_meta(
+        profile=profile,
+        prose=prose,
+        persona_name=persona_name,
+        character_name=character_name,
+        current_state=current_state,
+        user_input=user_input,
+        memory_summary=memory_summary,
+        need_state=False,
+        need_choices=True,
     )
-    user_p = f"当前角色/世界：{character_name or '剧情舞台'}\n\n刚发生的剧情结尾：\n{tail}\n\n请直接输出 3 个选项的 JSON 数组："
+    return list(res.get("choices") or [])
+
+
+def summarize_overflow_history(
+    profile: dict[str, Any],
+    existing_summary: str,
+    overflow_messages: list[dict[str, Any]],
+    persona_name: str = "主角",
+    character_name: str = "",
+) -> tuple[str, list[str]]:
+    """Compress older dialogue floors about to slide out of the context window into rolling memory.
+
+    Returns `(updated_summary, new_key_facts)` and never raises on network/parse issues.
+    """
+    if not overflow_messages:
+        return existing_summary, []
+
+    transcript_lines: list[str] = []
+    for item in overflow_messages:
+        fl = item.get("floor", "?")
+        spk = persona_name if item.get("role") == "user" else (character_name or "旁白/NPC")
+        txt = re.sub(r"\s+", " ", str(item.get("content") or "")).strip()
+        if not txt:
+            continue
+        if len(txt) > 360:
+            txt = txt[:320] + "……" + txt[-40:]
+        transcript_lines.append(f"[F{fl} {spk}] {txt}")
+    if not transcript_lines:
+        return existing_summary, []
+
+    fast_prof = _make_fast_aux_profile(profile, max_tokens=720, temperature=0.25, timeout=22)
+    fast_prof["frequency_penalty"] = 0.0
+    fast_prof["presence_penalty"] = 0.0
+    sys_p = (
+        "你是互动小说的记忆归档员。将即将滑出上下文窗口的早期剧情与已有长期摘要合并，防止后续AI失忆。\n"
+        "只输出严格合法的 JSON：{\"summary\": \"...\", \"facts\": [\"...\", ...]}，严禁输出 Markdown 或多余解释。\n"
+        "归档原则：\n"
+        "1) `summary` 控制在 260~480 字内，按时间线忠实保留：主角已做决定、关键对话结果、资金/技能/系统奖励真实数值、人物关系进展与当前去向；\n"
+        "2) `facts` 提取 1~3 条**不可逆硬事实**（特别强调：已消耗的一次性道具/创作机会、已完成的画作/作品、已发放的精确金额奖励、重大承诺），防止后续重复触发或改写历史！"
+    )
+    user_parts = [f"玩家主角：{persona_name} | 世界/角色卡：{character_name}"]
+    if existing_summary:
+        user_parts.append(f"【已有长期剧情摘要】\n{existing_summary}")
+    user_parts.append("【新增待归档的早期楼层】\n" + "\n".join(transcript_lines))
+    user_parts.append("请合并输出最新 JSON：")
+
     chunks: list[str] = []
     try:
-        for kind, delta in stream_llm_events(fast_prof, sys_p, [{"role": "user", "content": user_p}]):
+        for kind, delta in stream_llm_events(fast_prof, sys_p, [{"role": "user", "content": "\n\n".join(user_parts)}]):
             if kind == "content" and delta:
                 chunks.append(delta)
     except Exception:
-        return []
+        return existing_summary, []
 
-    raw = "".join(chunks).strip()
-    if not raw:
-        return []
-    m = re.search(r"\[[\s\S]*\]", raw)
-    if m:
-        try:
-            arr = json.loads(m.group(0))
-            if isinstance(arr, list):
-                cleaned = [re.sub(r"\*\*|__", "", str(x)).strip() for x in arr if str(x).strip()]
-                if len(cleaned) >= 2:
-                    return cleaned[:4]
-        except json.JSONDecodeError:
-            pass
-    _, line_choices = _extract_trailing_prose_choices(raw)
-    return line_choices[:4]
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", "".join(chunks).strip(), flags=re.IGNORECASE).strip()
+    m = re.search(r"\{[\s\S]*\}", raw)
+    if not m:
+        return existing_summary, []
+    try:
+        obj = json.loads(m.group(0))
+    except json.JSONDecodeError:
+        return existing_summary, []
+    if not isinstance(obj, dict):
+        return existing_summary, []
+    new_sum = str(obj.get("summary") or "").strip() or existing_summary
+    new_facts = [
+        str(x).strip()
+        for x in (obj.get("facts") or [])
+        if str(x).strip()
+    ][:4]
+    return new_sum, new_facts
 
 
 def test_api_connection(profile: dict[str, Any]) -> dict[str, Any]:

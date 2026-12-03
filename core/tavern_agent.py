@@ -51,11 +51,9 @@ TOOL_CN_LABELS = {
 }
 
 
-def _build_agent_system_prompt(store: TavernStore) -> str:
-    overview = execute_agent_tool(store, "get_overview", {})
-    overview_str = json.dumps(overview, ensure_ascii=False)
-    if len(overview_str) > 3000:
-        overview_str = overview_str[:3000] + "...(可用 get_overview/read_item 查看完整列表)"
+def _build_agent_system_prompt(store: TavernStore | None = None) -> str:
+    """Return a strictly static system prompt so Copilot ReAct steps hit Prefix Caching."""
+    _ = store
     return f"""你是 **AGY-Tavern 酒馆全能 AI 管家**（类似 Antigravity / DSH 操控台），专门帮助玩家通过自然语言直接管理、创作、修改、操控本机酒馆的一切功能。
 
 ## 核心工作方式
@@ -70,9 +68,6 @@ def _build_agent_system_prompt(store: TavernStore) -> str:
    - 修改已有世界书/剧本/角色卡前，如果不确定内容或 ID，先用 `read_item` 查看再改。
    - 写角色卡/剧本/世界书时，内容要丰满、精致、有沉浸感，不要敷衍留空。
    - 绝对不要假装执行了操作——必须真正输出 `<agent_action>` 让系统落盘。
-
-## 当前酒馆实时快照
-{overview_str}
 
 {TOOL_CATALOG_PROMPT}
 """
@@ -290,26 +285,120 @@ def _format_assistant_tool_history(vis_text: str, actions: list[dict[str, Any]])
     return f"已发起后台操作：{names}。"
 
 
+def _prepare_agent_attachments(
+    attachments: list[dict[str, Any]] | None,
+) -> tuple[str, list[dict[str, str]], bool]:
+    """Parse user-uploaded files & images for the AI Copilot (pure stdlib, auto-extracts PNG chara cards)."""
+    if not attachments:
+        return "", [], False
+    import base64
+    from .models import extract_png_character_json
+
+    text_blocks: list[str] = []
+    images: list[dict[str, str]] = []
+    has_png_card = False
+    total_chars = 0
+    max_file_chars = 30000
+    max_total_chars = 60000
+
+    for item in attachments[:6]:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "未命名文件").strip()[:120]
+        kind = str(item.get("kind") or "").strip().lower()
+        mime = str(item.get("mime") or "").strip().lower()
+
+        if kind == "image" or mime.startswith("image/"):
+            raw_data = str(item.get("data_url") or item.get("data") or "").strip()
+            if not raw_data:
+                continue
+            if raw_data.startswith("data:") and "," in raw_data:
+                header, b64 = raw_data.split(",", 1)
+                if not mime and ";" in header:
+                    mime = header[5:].split(";", 1)[0].strip().lower()
+            else:
+                b64 = raw_data
+            mime = mime or "image/png"
+            # Cap single image base64 payload (~6 MB raw)
+            if len(b64) > 8 * 1024 * 1024:
+                text_blocks.append(f"【图片附件过大已跳过：{name}】")
+                continue
+            # Auto-detect SillyTavern V2/V3 PNG character card metadata
+            extracted_card = False
+            if mime == "image/png" or name.lower().endswith(".png"):
+                try:
+                    raw_bytes = base64.b64decode(b64, validate=False)
+                    card_obj = extract_png_character_json(raw_bytes)
+                    if isinstance(card_obj, dict) and card_obj:
+                        extracted_card = True
+                        has_png_card = True
+                        card_json = json.dumps(card_obj, ensure_ascii=False, indent=2)
+                        if len(card_json) > max_file_chars:
+                            card_json = card_json[:max_file_chars] + "\n...(已截断)"
+                        text_blocks.append(
+                            f"【自动识别到 SillyTavern PNG 角色卡内嵌数据：{name}】\n```json\n{card_json}\n```"
+                        )
+                        total_chars += len(card_json)
+                except Exception:
+                    pass
+            # Only send raw image bytes when it is NOT already extracted as a SillyTavern PNG card
+            if not extracted_card:
+                images.append({"mime": mime, "data": b64})
+        else:
+            content = str(item.get("content") or "")
+            if not content:
+                continue
+            remain = max(0, max_total_chars - total_chars)
+            if remain <= 0:
+                text_blocks.append(f"【文件附件因超出总字数上限已省略：{name}】")
+                continue
+            clipped = content[: min(max_file_chars, remain)]
+            trunc_note = "（内容过长已截断）" if len(content) > len(clipped) else ""
+            text_blocks.append(f"【用户上传文件：{name}{trunc_note}】\n```\n{clipped}\n```")
+            total_chars += len(clipped)
+
+    return "\n\n".join(text_blocks), images, has_png_card
+
+
 def run_tavern_agent_stream(
     store: TavernStore,
     profile: dict[str, Any],
     history: list[dict[str, str]],
     user_message: str,
     max_steps: int = 10,
+    attachments: list[dict[str, Any]] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Run multi-step ReAct Copilot loop and yield SSE events cleanly."""
-    sys_prompt = _build_agent_system_prompt(store)
-    messages: list[dict[str, str]] = []
+    sys_prompt = _build_agent_system_prompt()
+    overview = execute_agent_tool(store, "get_overview", {})
+    overview_str = json.dumps(overview, ensure_ascii=False)
+    if len(overview_str) > 3000:
+        overview_str = overview_str[:3000] + "...(可用 get_overview/read_item 查看完整列表)"
+
+    messages: list[dict[str, Any]] = []
     for m in (history or [])[-12:]:
         role = "assistant" if m.get("role") == "assistant" else "user"
         content = sanitize_copilot_text(str(m.get("content") or ""))
         if content:
             messages.append({"role": role, "content": content})
-    messages.append({"role": "user", "content": user_message.strip()})
+
+    att_text, att_images, has_png_card = _prepare_agent_attachments(attachments)
+    user_parts = [f"## 当前酒馆实时快照\n{overview_str}"]
+    if att_text:
+        user_parts.append(att_text)
+    if att_images:
+        user_parts.append(f"（用户同时上传了 {len(att_images)} 张图片，请结合图片内容直接回复或调用酒馆工具处理。）")
+    user_parts.append((user_message or "").strip() or "请查看我上传的附件并协助处理。")
+    user_msg_obj: dict[str, Any] = {"role": "user", "content": "\n\n".join(user_parts)}
+    if att_images:
+        user_msg_obj["images"] = att_images
+    messages.append(user_msg_obj)
 
     agent_prof = copy.deepcopy(profile)
     agent_prof["max_tokens"] = max(6144, int(profile.get("max_tokens", 6144)))
     agent_prof["temperature"] = min(0.7, float(profile.get("temperature", 0.7)))
+    agent_prof["frequency_penalty"] = 0.0
+    agent_prof["presence_penalty"] = 0.0
 
     yield {"type": "start", "model": agent_prof.get("model")}
 
@@ -322,11 +411,32 @@ def run_tavern_agent_stream(
     for step in range(1, max_steps + 1):
         raw_full = ""
         vis_text = ""
-        for tag, payload in _stream_filtered_step(agent_prof, sys_prompt, messages, step):
-            if tag == "event":
-                yield payload
-            elif tag == "result":
-                raw_full, vis_text = payload
+        try:
+            for tag, payload in _stream_filtered_step(agent_prof, sys_prompt, messages, step):
+                if tag == "event":
+                    yield payload
+                elif tag == "result":
+                    raw_full, vis_text = payload
+        except RuntimeError as exc:
+            err_low = str(exc).lower()
+            has_imgs = any(isinstance(m, dict) and m.get("images") for m in messages)
+            if has_imgs and ("400" in err_low or "image" in err_low or "vision" in err_low or "multimodal" in err_low or "content" in err_low):
+                if has_png_card or att_text:
+                    # Fallback cleanly to extracted text/PNG card JSON if current model is text-only
+                    for m in messages:
+                        if isinstance(m, dict):
+                            m.pop("images", None)
+                    for tag, payload in _stream_filtered_step(agent_prof, sys_prompt, messages, step):
+                        if tag == "event":
+                            yield payload
+                        elif tag == "result":
+                            raw_full, vis_text = payload
+                else:
+                    raise RuntimeError(
+                        "当前模型不支持直接识图（Vision），请在「🔌 API 接入」切换到支持多模态的模型（如 Gemini / Claude / GPT-4o / GLM-4V）后重试。"
+                    ) from exc
+            else:
+                raise
 
         if vis_text:
             final_visible_parts.append(vis_text)
@@ -335,6 +445,8 @@ def run_tavern_agent_stream(
         if not actions:
             # Self-repair if model emitted a malformed <agent_action> instead of silently dropping execution
             if parse_errors and parse_retry_count < 2 and step < max_steps:
+                if step == 1 and user_msg_obj.pop("images", None):
+                    user_msg_obj["content"] += "\n\n[图片已于第1步审阅]"
                 parse_retry_count += 1
                 messages.append({"role": "assistant", "content": vis_text or "刚才尝试调用工具，但 JSON 格式有误。"})
                 messages.append(
@@ -350,6 +462,10 @@ def run_tavern_agent_stream(
                 continue
             last_step_had_visible_reply = bool(vis_text)
             break
+
+        # Drop raw image base64 after step 1 so step 2..N tool loops do not re-upload MBs of images
+        if step == 1 and user_msg_obj.pop("images", None):
+            user_msg_obj["content"] += "\n\n[图片已于第1步审阅]"
 
         messages.append({"role": "assistant", "content": _format_assistant_tool_history(vis_text, actions)})
         obs_blocks: list[str] = []

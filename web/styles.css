@@ -365,6 +365,26 @@ input[type="text"]:focus, input[type="password"]:focus, textarea:focus, select:f
   border-top: 1px dashed var(--border);
 }
 
+.msg-usage-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.msg-usage-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
 .tag {
   font-size: 11px;
   padding: 2px 8px;
@@ -1273,4 +1293,65 @@ input[type="text"]:focus, input[type="password"]:focus, textarea:focus, select:f
   display: flex;
   align-items: center;
   gap: 6px;
+}
+
+/* AI Copilot File & Image Attachments */
+.copilot-attach-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.copilot-attach-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 180px;
+  padding: 3px 6px;
+  border-radius: 8px;
+  background: rgba(155, 135, 245, 0.12);
+  border: 1px solid rgba(155, 135, 245, 0.3);
+  font-size: 11.5px;
+  color: var(--text);
+}
+.copilot-attach-thumb {
+  width: 24px;
+  height: 24px;
+  object-fit: cover;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+.copilot-attach-ico {
+  font-size: 13px;
+  flex-shrink: 0;
+}
+.copilot-attach-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.copilot-attach-rm {
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  cursor: pointer;
+  font-size: 11px;
+  padding: 0 2px;
+  line-height: 1;
+}
+.copilot-attach-rm:hover {
+  color: var(--danger);
+}
+.copilot-msg-attachments {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.copilot-msg-img {
+  max-width: 160px;
+  max-height: 120px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  object-fit: cover;
 }

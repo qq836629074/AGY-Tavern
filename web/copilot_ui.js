@@ -3,7 +3,8 @@
 let COPILOT_OPEN = false;
 let COPILOT_STREAMING = false;
 let COPILOT_ABORT = null;
-let COPILOT_HISTORY = []; // [{role:'user'|'assistant', content:string, tools?:[], thinking?:string}]
+let COPILOT_HISTORY = []; // [{role:'user'|'assistant', content:string, tools?:[], thinking?:string, attachments?:[]}]
+let COPILOT_ATTACHMENTS = []; // [{kind:'image'|'file', name, mime, size, data_url?, content?}]
 
 const COPILOT_TOOL_LABELS = {
   get_overview: "读取酒馆全局概览",
@@ -57,7 +58,136 @@ function toggleCopilotDrawer(forceState = null) {
 function clearCopilotChat() {
   if (COPILOT_STREAMING) return;
   COPILOT_HISTORY = [];
+  COPILOT_ATTACHMENTS = [];
+  _renderCopilotAttachBar();
   renderCopilotMessages();
+}
+
+function _formatFileSize(bytes) {
+  const n = Number(bytes || 0);
+  if (n < 1024) return `${n}B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)}KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)}MB`;
+}
+
+function _renderCopilotAttachBar() {
+  const bar = document.getElementById("copilotAttachBar");
+  if (!bar) return;
+  if (!COPILOT_ATTACHMENTS.length) {
+    bar.style.display = "none";
+    bar.innerHTML = "";
+    return;
+  }
+  bar.style.display = "flex";
+  bar.innerHTML = COPILOT_ATTACHMENTS.map((a, idx) => {
+    const thumb = a.kind === "image" && a.data_url
+      ? `<img class="copilot-attach-thumb" src="${a.data_url}" alt="${esc(a.name)}" />`
+      : `<span class="copilot-attach-ico">📄</span>`;
+    return `
+      <div class="copilot-attach-chip" title="${esc(a.name)} (${_formatFileSize(a.size)})">
+        ${thumb}
+        <span class="copilot-attach-name">${esc(a.name)}</span>
+        <button type="button" class="copilot-attach-rm" onclick="removeCopilotAttachment(${idx})" title="移除">✕</button>
+      </div>
+    `;
+  }).join("");
+}
+
+function removeCopilotAttachment(idx) {
+  if (idx >= 0 && idx < COPILOT_ATTACHMENTS.length) {
+    COPILOT_ATTACHMENTS.splice(idx, 1);
+    _renderCopilotAttachBar();
+  }
+}
+
+function _readFileAsDataUrl(file) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result || ""));
+    r.onerror = () => reject(new Error("读取图片失败"));
+    r.readAsDataURL(file);
+  });
+}
+
+async function _readFileAsText(file) {
+  const buf = await file.arrayBuffer();
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(buf);
+  } catch {
+    try {
+      return new TextDecoder("gb18030").decode(buf);
+    } catch {
+      return new TextDecoder("utf-8").decode(buf);
+    }
+  }
+}
+
+async function onCopilotFilesSelected(fileList) {
+  if (!fileList || !fileList.length) return;
+  const maxFiles = 6;
+  const maxSize = 6 * 1024 * 1024;
+  for (const file of Array.from(fileList)) {
+    if (COPILOT_ATTACHMENTS.length >= maxFiles) {
+      toast(`单次最多附加 ${maxFiles} 个文件/图片`);
+      break;
+    }
+    if (file.size > maxSize) {
+      toast(`文件过大（超过 6MB）：${file.name}`);
+      continue;
+    }
+    const isImg = (file.type || "").startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name || "");
+    try {
+      if (isImg) {
+        const dataUrl = await _readFileAsDataUrl(file);
+        COPILOT_ATTACHMENTS.push({
+          kind: "image",
+          name: file.name || "pasted_image.png",
+          mime: file.type || "image/png",
+          size: file.size || 0,
+          data_url: dataUrl,
+        });
+      } else {
+        const txt = await _readFileAsText(file);
+        COPILOT_ATTACHMENTS.push({
+          kind: "file",
+          name: file.name || "document.txt",
+          mime: file.type || "text/plain",
+          size: file.size || txt.length,
+          content: txt,
+        });
+      }
+    } catch (e) {
+      toast(`读取 ${file.name} 失败：${e.message || e}`);
+    }
+  }
+  _renderCopilotAttachBar();
+}
+
+function onCopilotPaste(e) {
+  const items = e?.clipboardData?.items;
+  if (!items || !items.length) return;
+  const files = [];
+  for (const it of items) {
+    if (it.kind === "file") {
+      const f = it.getAsFile();
+      if (f) files.push(f);
+    }
+  }
+  if (files.length) {
+    e.preventDefault();
+    onCopilotFilesSelected(files);
+  }
+}
+
+function onCopilotDragOver(e) {
+  e.preventDefault();
+}
+
+function onCopilotDrop(e) {
+  e.preventDefault();
+  if (e?.dataTransfer?.files?.length) {
+    onCopilotFilesSelected(e.dataTransfer.files);
+  }
 }
 
 function stopCopilotStream() {
@@ -130,10 +260,18 @@ function renderCopilotMessages() {
         ? `<details class="copilot-think"><summary>🧠 思考过程（${m.thinking.length} 字）</summary><div>${esc(m.thinking)}</div></details>`
         : "");
     const bodyHtml = _renderCopilotMsgBody(m, isUser);
+    const attHtml = isUser && Array.isArray(m.attachments) && m.attachments.length
+      ? `<div class="copilot-msg-attachments">${m.attachments.map(a =>
+          a.kind === "image" && a.data_url
+            ? `<img class="copilot-msg-img" src="${a.data_url}" alt="${esc(a.name)}" title="${esc(a.name)}" />`
+            : `<span class="tag accent">📄 ${esc(a.name)}</span>`
+        ).join("")}</div>`
+      : "";
     return `
       <div class="copilot-msg ${isUser ? "user" : "assistant"}" data-idx="${i}">
         ${thinkHtml}
         ${toolsHtml}
+        ${attHtml}
         <div class="copilot-msg-body"${isLive ? ' id="copilotLiveBody"' : ""}>${bodyHtml}${isLive ? '<span class="stream-cursor"></span>' : ""}</div>
       </div>
     `;
@@ -164,8 +302,10 @@ function _updateCopilotStreamingDom(msg, kind) {
 async function sendCopilotMessage() {
   if (COPILOT_STREAMING) return;
   const inp = document.getElementById("copilotInput");
-  const text = (inp?.value || "").trim();
-  if (!text) return;
+  const rawText = (inp?.value || "").trim();
+  const pendingAttachments = COPILOT_ATTACHMENTS.slice();
+  if (!rawText && !pendingAttachments.length) return;
+  const text = rawText || "请查看我上传的文件或图片，并协助处理。";
 
   const prof = typeof getActiveApiProfile === "function" ? getActiveApiProfile() : null;
   const localFree = typeof isLocalNoKeyProfile === "function" ? isLocalNoKeyProfile(prof) : (prof && prof.id === "ollama_local");
@@ -191,7 +331,9 @@ async function sendCopilotMessage() {
     });
 
   inp.value = "";
-  COPILOT_HISTORY.push({ role: "user", content: text });
+  COPILOT_ATTACHMENTS = [];
+  _renderCopilotAttachBar();
+  COPILOT_HISTORY.push({ role: "user", content: text, attachments: pendingAttachments });
   const assistantMsg = { role: "assistant", content: "", thinking: "", tools: [], streaming: true };
   COPILOT_HISTORY.push(assistantMsg);
   COPILOT_STREAMING = true;
@@ -203,7 +345,7 @@ async function sendCopilotMessage() {
     let didMutate = false;
     await streamSsePost(
       "/api/llm/agent_stream",
-      { message: text, history: historyToSend },
+      { message: text, history: historyToSend, attachments: pendingAttachments },
       ev => {
         if (ev.type === "thinking") {
           assistantMsg.thinking += ev.text || "";

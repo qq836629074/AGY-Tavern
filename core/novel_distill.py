@@ -102,10 +102,11 @@ JSON 结构要求：
     {{"comment": "词条标题", "keys": ["精准多字关键词1", "关键词2"], "content": "详细背景/人物阶段设定", "constant": false, "order": 100}}
   ],
   "new_acts": [
-    {{"id": "ch{start_ch}_{end_ch}_a1", "title": "第X-Y章 · 幕标题", "goal": "本幕核心目标", "hints": "原著关键节拍与首次登场人物提示", "location": "主要地点", "time": "时间点", "opening": "本幕开场描写"}}
+    {{"id": "chX_Y", "title": "第X-Y章 · 幕标题", "goal": "本幕核心目标", "hints": "原著关键节拍与首次登场人物提示", "location": "主要地点", "time": "时间点", "opening": "本幕开场描写"}}
   ],
   "summary_append": "一句话概括本段新增主线推进"
 }}
+注意：请将本次蒸馏区间第 {start_ch}～{end_ch} 章按剧情推进拆分为若干连续子章节区间分配给各幕，每幕 `id` 必须按实际覆盖的子章节填写 `"ch起始章_结束章"`（例如 `"ch11_13"`），`title` 必须带 `"第X-Y章 · 幕标题"`（单章写 `"第X章 · 幕标题"`），严禁把所有幕都填成整个批次的起止章！
 
 === 原文切片（第 {start_ch}～{end_ch} 章） ===
 {slice_text}
@@ -120,7 +121,7 @@ JSON 结构要求：
     user_prompt = f"""请将《{title}》第 {start_ch}～{end_ch} 章蒸馏为 AGY-Tavern 四件套 JSON：
 - 主角定位：{role_hint}{note_hint}
 - 世界书规则：常驻核心规则设 `"constant": true`，人物/地点/体系词条的 `keys` 必须使用精准专有名词（2字以上防误触），每个主要角色写清当前阶段性格与关系。
-- 剧本要求：按剧情自然拆成 3～6 个递进 `acts`，首幕 `status` 为 `"active"`，其余为 `"pending"`，附带 3 个风格各异的 `initial_choices`（A/B/C）。
+- 剧本要求：将本次蒸馏区间第 {start_ch}～{end_ch} 章按剧情推进拆分为 3～6 个连续子章节区间分配给各 `acts`，首幕 `status` 为 `"active"`，其余为 `"pending"`，附带 3 个风格各异的 `initial_choices`（A/B/C）；每个 `act` 的 `id` 必须命名为 `"ch起始章_结束章"`（如 `"ch01_04"`），`title` 必须带 `"第X-Y章 · 幕标题"`（单章写 `"第X章 · 幕标题"`）。
 
 必须严格遵循此 JSON 结构：
 {{
@@ -148,7 +149,7 @@ JSON 结构要求：
     "opening": "剧本开场白",
     "initial_choices": ["A. 选项一", "B. 选项二", "C. 选项三"],
     "acts": [
-      {{"id": "act1", "title": "第一幕 · 标题", "goal": "核心目标", "hints": "关键名场面与人物提示", "location": "地点", "time": "时间", "status": "active"}}
+      {{"id": "ch01_04", "title": "第1-4章 · 幕标题", "goal": "核心目标", "hints": "关键名场面与人物提示", "location": "地点", "time": "时间", "status": "active"}}
     ]
   }},
   "persona": {{
@@ -162,6 +163,56 @@ JSON 结构要求：
 {slice_text}
 """
     return sys_prompt, user_prompt
+
+
+def _calibrate_act_chapter_ranges(
+    acts: list[dict[str, Any]],
+    start_ch: int,
+    end_ch: int,
+    existing_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Ensure every distilled act carries a valid chapter range for `chapter_grounding`."""
+    from .chapter_grounding import parse_act_chapter_range
+
+    if not acts:
+        return acts
+
+    s_ch = max(1, int(start_ch))
+    e_ch = max(s_ch, int(end_ch))
+    n = len(acts)
+    total = e_ch - s_ch + 1
+    parsed = [parse_act_chapter_range(a) for a in acts]
+    all_full_batch = n > 1 and all(r == (s_ch, e_ch) for r in parsed)
+
+    used_ids: set[str] = set(existing_ids or ())
+    for idx, act in enumerate(acts):
+        need_fix = all_full_batch or (parsed[idx] is None)
+        if need_fix:
+            sub_s = min(e_ch, s_ch + (idx * total) // n)
+            sub_e = max(sub_s, min(e_ch, s_ch + ((idx + 1) * total) // n - 1))
+            base_id = f"ch{sub_s:02d}_{sub_e:02d}"
+            cand_id = base_id
+            suffix = 2
+            while cand_id in used_ids:
+                cand_id = f"{base_id}_{suffix}"
+                suffix += 1
+            act["id"] = cand_id
+            used_ids.add(cand_id)
+
+            title = str(act.get("title") or "").strip()
+            if parse_act_chapter_range({"title": title}) is None:
+                prefix = f"第{sub_s}章 · " if sub_s == sub_e else f"第{sub_s}-{sub_e}章 · "
+                act["title"] = f"{prefix}{title}" if title else prefix.rstrip(" ·")
+        else:
+            aid = str(act.get("id") or "").strip() or f"ch{s_ch:02d}_{e_ch:02d}"
+            cand_id = aid
+            suffix = 2
+            while cand_id in used_ids:
+                cand_id = f"{aid}_{suffix}"
+                suffix += 1
+            act["id"] = cand_id
+            used_ids.add(cand_id)
+    return acts
 
 
 def _apply_distilled_result(
@@ -231,17 +282,14 @@ def _apply_distilled_result(
             if not sc.get("source_novel"):
                 sc["source_novel"] = novel_id
             existing_ids = {str(a.get("id") or "") for a in sc.get("acts", [])}
+            new_acts_batch: list[dict[str, Any]] = []
             for idx, raw_a in enumerate(data.get("new_acts") or [], start=1):
                 if not isinstance(raw_a, dict):
                     continue
-                aid = str(raw_a.get("id") or f"ch{start_ch}_{end_ch}_{idx}").strip()
-                if aid in existing_ids:
-                    aid = f"{aid}_{len(existing_ids) + 1}"
-                existing_ids.add(aid)
-                sc.setdefault("acts", []).append(
+                new_acts_batch.append(
                     {
-                        "id": aid,
-                        "title": str(raw_a.get("title") or f"第{start_ch}-{end_ch}章 · 新幕{idx}"),
+                        "id": str(raw_a.get("id") or "").strip(),
+                        "title": str(raw_a.get("title") or f"新幕{idx}").strip(),
                         "goal": str(raw_a.get("goal") or ""),
                         "hints": str(raw_a.get("hints") or ""),
                         "location": str(raw_a.get("location") or ""),
@@ -250,7 +298,9 @@ def _apply_distilled_result(
                         "status": "pending",
                     }
                 )
-                added_acts += 1
+            _calibrate_act_chapter_ranges(new_acts_batch, start_ch, end_ch, existing_ids=existing_ids)
+            sc.setdefault("acts", []).extend(new_acts_batch)
+            added_acts += len(new_acts_batch)
             extra_sum = str(data.get("summary_append") or "").strip()
             if extra_sum:
                 sc["summary"] = (str(sc.get("summary") or "") + "；" + extra_sum).strip("；")
@@ -326,7 +376,8 @@ def _apply_distilled_result(
             }
         )
     if not acts:
-        acts = [{"id": "act1", "title": f"第一幕（第{start_ch}～{end_ch}章）", "goal": "开启原著主线", "status": "active"}]
+        acts = [{"id": f"ch{start_ch:02d}_{end_ch:02d}", "title": f"第一幕（第{start_ch}～{end_ch}章）", "goal": "开启原著主线", "status": "active"}]
+    _calibrate_act_chapter_ranges(acts, start_ch, end_ch)
 
     scenario_obj = {
         "id": scen_id,
@@ -421,6 +472,8 @@ def run_novel_distill_stream(
     distill_prof["max_tokens"] = max(8192, int(profile.get("max_tokens", 8192)))
     distill_prof["temperature"] = min(0.5, float(profile.get("temperature", 0.5)))
     distill_prof["timeout"] = max(180, int(profile.get("timeout", 180)))
+    distill_prof["frequency_penalty"] = 0.0
+    distill_prof["presence_penalty"] = 0.0
     # Lower excessive reasoning effort during structured JSON distillation so CoT doesn't exhaust max_tokens
     cur_eff = str(distill_prof.get("reasoning_effort") or "").strip().lower()
     if cur_eff in ("high", "max", "medium", ""):

@@ -48,14 +48,19 @@ def _safe_zlib_decompress(payload: bytes, max_bytes: int = MAX_ZLIB_DECOMPRESS_B
     return out
 
 
-def extract_png_character_json(png_path: Path) -> dict[str, Any]:
+def extract_png_character_json(png_source: Path | bytes) -> dict[str, Any]:
     """Extract SillyTavern V3 (ccv3) or V2 (chara) base64 JSON from PNG chunks.
 
     Pure stdlib parser supporting tEXt / zTXt / iTXt with strict chunk bounds & zip-bomb protection.
     """
-    raw = png_path.read_bytes()
+    if isinstance(png_source, (bytes, bytearray)):
+        raw = bytes(png_source)
+        src_name = "<memory.png>"
+    else:
+        raw = png_source.read_bytes()
+        src_name = png_source.name
     if not raw.startswith(PNG_SIGNATURE):
-        raise ValueError(f"Not a valid PNG file: {png_path}")
+        raise ValueError(f"Not a valid PNG file: {src_name}")
 
     pos = len(PNG_SIGNATURE)
     raw_len = len(raw)
@@ -64,7 +69,7 @@ def extract_png_character_json(png_path: Path) -> dict[str, Any]:
     while pos + 12 <= raw_len:
         length = struct.unpack(">I", raw[pos : pos + 4])[0]
         if length > raw_len - pos - 12:
-            raise ValueError(f"Corrupted PNG chunk length in {png_path.name}")
+            raise ValueError(f"Corrupted PNG chunk length in {src_name}")
         chunk_type = raw[pos + 4 : pos + 8]
         chunk_data = raw[pos + 8 : pos + 8 + length]
         expected_crc = struct.unpack(">I", raw[pos + 8 + length : pos + 12 + length])[0]
@@ -117,7 +122,7 @@ def extract_png_character_json(png_path: Path) -> dict[str, Any]:
     encoded = found.get("ccv3") or found.get("chara")
     if not encoded:
         raise ValueError(
-            f"PNG file does not contain SillyTavern 'ccv3' or 'chara' metadata: {png_path}"
+            f"PNG file does not contain SillyTavern 'ccv3' or 'chara' metadata: {src_name}"
         )
 
     decoded = base64.b64decode(encoded).decode("utf-8")

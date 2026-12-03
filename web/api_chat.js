@@ -8,6 +8,9 @@ let API_STREAM_STATE = null; // { userText, text, thinking, thinkAutoClosed, dic
 let API_FAILED_DRAFT = "";
 let API_AUTO_SCROLL = true;
 let _API_SCROLL_BOUND = false;
+let _API_RAF_ID = null;
+let _API_DIRTY_KINDS = new Set();
+let API_LAST_CACHE_INFO = null; // { prompt_tokens, cached_tokens, pct }
 
 function isLocalNoKeyProfile(prof) {
   if (!prof) return false;
@@ -231,6 +234,29 @@ function renderApiActionDock(dock, sess) {
   const keyWarn = prof && !prof.has_key && !isLocalNoKeyProfile(prof)
     ? `<span class="tag" style="color:var(--gold);border-color:rgba(234,185,109,0.45);cursor:pointer;" onclick="switchTab('api')">⚠️ 尚未填写 API Key，点此配置</span>`
     : `<span class="tag green">● API 直连就绪 · ${esc(prof ? prof.model : "未配置")}</span>`;
+  let effCache = API_LAST_CACHE_INFO && API_LAST_CACHE_INFO.session_id === sess.id ? API_LAST_CACHE_INFO : null;
+  if ((!effCache || !(effCache.prompt_tokens > 0)) && sess && Array.isArray(sess.messages)) {
+    for (let i = sess.messages.length - 1; i >= 0; i--) {
+      const mu = sess.messages[i]?.usage;
+      if (mu && Number(mu.prompt_tokens || 0) > 0) {
+        const pt = Number(mu.prompt_tokens || 0);
+        const ct = Number(mu.cached_tokens || 0);
+        const mt = Number(mu.miss_tokens != null ? mu.miss_tokens : Math.max(0, pt - ct));
+        effCache = {
+          prompt_tokens: pt,
+          cached_tokens: ct,
+          miss_tokens: mt,
+          pct: mu.hit_rate != null ? Number(mu.hit_rate) : Math.min(100, Math.round((ct / pt) * 100)),
+        };
+        break;
+      }
+    }
+  }
+  const cacheBadge = effCache && effCache.prompt_tokens > 0
+    ? (effCache.cached_tokens > 0
+        ? `<span class="tag green" title="最近一轮输入 ${effCache.prompt_tokens} tokens：缓存命中 ${effCache.cached_tokens}t，未命中 ${effCache.miss_tokens}t">⚡ 缓存命中 ${effCache.pct}% · 未命中 ${effCache.miss_tokens}t</span>`
+        : `<span class="tag" style="color:var(--text-muted);" title="本轮为首轮冷启动，已写入前缀缓存 ${effCache.prompt_tokens} tokens，下一轮起命中缓存">🧊 冷启动 · 未命中 ${effCache.miss_tokens}t</span>`)
+    : "";
 
   dock.innerHTML = `
     <div class="api-composer">
@@ -243,10 +269,12 @@ function renderApiActionDock(dock, sess) {
       <div class="api-composer-bar">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
           ${keyWarn}
+          ${cacheBadge}
           ${renderDeepSeekPeakBadge(prof)}
           ${sess.dice_enabled ? `<span class="tag accent">🎲 后台自动掷骰:开</span>` : ""}
         </div>
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <button class="btn sm" ${API_STREAMING ? "disabled" : ""} title="一键收尾当前闲聊并推动时间/场景向前演进" onclick="sendApiAdvanceScene()">⏩ 推进剧情</button>
           <select title="快速调节推理模型思考强度（GLM-5 / o3 等支持；普通模型选默认）" style="padding:3px 7px;font-size:11.5px;" onchange="setApiReasoningEffort(this.value)">${effortOpts}</select>
           <select style="max-width:220px;padding:3px 8px;font-size:11.5px;" onchange="selectApiProfile(this.value)">${profOpts}</select>
           <button class="btn sm" onclick="switchTab('api')">🔌 API 设置</button>
@@ -345,44 +373,67 @@ function _renderLiveStreamChoicesHtml(st) {
   return "";
 }
 
-function _updateStreamingBubbleDom(kind = "delta") {
+function _flushStreamingBubbleDom() {
   const st = API_STREAM_STATE;
-  if (!st) return;
+  if (!st || _API_DIRTY_KINDS.size === 0) return;
+  const kinds = Array.from(_API_DIRTY_KINDS);
+  _API_DIRTY_KINDS.clear();
 
-  if (kind === "thinking") {
+  if (kinds.includes("thinking")) {
     const det = document.getElementById("apiThinkDetails");
     const sum = document.getElementById("apiThinkSummary");
     const txt = document.getElementById("apiThinkText");
     if (det && det.style.display === "none") det.style.display = "block";
     if (sum) sum.textContent = `🧠 深度思考中…（${st.thinking.length} 字，点击展开查看）`;
     if (txt) txt.textContent = st.thinking;
-    return;
   }
 
-  if (kind === "meta" || kind === "choices") {
+  if (kinds.includes("delta")) {
     const proseEl = document.getElementById("apiProseText");
-    if (proseEl && st.text) proseEl.innerHTML = renderRichProse(st.text);
-    const chEl = document.getElementById("apiStreamingChoices");
-    if (chEl) chEl.innerHTML = _renderLiveStreamChoicesHtml(st);
+    if (proseEl) {
+      proseEl.innerHTML = `${renderRichProse(st.text)}<span class="stream-cursor"></span>`;
+    }
+    if (st.thinking && !st.thinkAutoClosed) {
+      st.thinkAutoClosed = true;
+      const sum = document.getElementById("apiThinkSummary");
+      if (sum) sum.textContent = `🧠 深度思考已完成（${st.thinking.length} 字，点击展开查看）`;
+    }
     if (API_AUTO_SCROLL) {
       const viewBody = document.getElementById("viewBody");
       if (viewBody) viewBody.scrollTop = viewBody.scrollHeight;
     }
+  }
+}
+
+function _updateStreamingBubbleDom(kind = "delta") {
+  const st = API_STREAM_STATE;
+  if (!st) return;
+
+  if (kind === "meta" || kind === "choices" || kind === "flush") {
+    if (_API_RAF_ID !== null) {
+      cancelAnimationFrame(_API_RAF_ID);
+      _API_RAF_ID = null;
+    }
+    _flushStreamingBubbleDom();
+    if (kind === "meta" || kind === "choices") {
+      const proseEl = document.getElementById("apiProseText");
+      if (proseEl && st.text) proseEl.innerHTML = renderRichProse(st.text);
+      const chEl = document.getElementById("apiStreamingChoices");
+      if (chEl) chEl.innerHTML = _renderLiveStreamChoicesHtml(st);
+      if (API_AUTO_SCROLL) {
+        const viewBody = document.getElementById("viewBody");
+        if (viewBody) viewBody.scrollTop = viewBody.scrollHeight;
+      }
+    }
     return;
   }
 
-  const proseEl = document.getElementById("apiProseText");
-  if (proseEl) {
-    proseEl.innerHTML = `${renderRichProse(st.text)}<span class="stream-cursor"></span>`;
-  }
-  if (st.thinking && !st.thinkAutoClosed) {
-    st.thinkAutoClosed = true;
-    const sum = document.getElementById("apiThinkSummary");
-    if (sum) sum.textContent = `🧠 深度思考已完成（${st.thinking.length} 字，点击展开查看）`;
-  }
-  if (API_AUTO_SCROLL) {
-    const viewBody = document.getElementById("viewBody");
-    if (viewBody) viewBody.scrollTop = viewBody.scrollHeight;
+  _API_DIRTY_KINDS.add(kind);
+  if (_API_RAF_ID === null) {
+    _API_RAF_ID = requestAnimationFrame(() => {
+      _API_RAF_ID = null;
+      _flushStreamingBubbleDom();
+    });
   }
 }
 
@@ -395,6 +446,11 @@ async function sendApiChoice(idx) {
 async function regenerateLastSwipeApi() {
   if (API_STREAMING) return;
   await sendApiMessage("", true);
+}
+
+async function sendApiAdvanceScene() {
+  if (API_STREAMING) return;
+  await sendApiMessage("顺势收尾当前这段对话，推进剧情并切入下一个实质事件或场景。", false);
 }
 
 function stopApiStream() {
@@ -474,7 +530,22 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
         } else if (ev.type === "error") {
           throw new Error(ev.error || "API 生成出错");
         } else if (ev.type === "done") {
-          // Final prose committed cleanly on backend
+          _updateStreamingBubbleDom("flush");
+          const u = ev.usage || {};
+          const pt = Number(u.prompt_tokens || 0);
+          const ct = Number(u.cached_tokens || 0);
+          const mt = Number(u.miss_tokens != null ? u.miss_tokens : Math.max(0, pt - ct));
+          if (pt > 0) {
+            API_LAST_CACHE_INFO = {
+              session_id: sess.id,
+              prompt_tokens: pt,
+              cached_tokens: ct,
+              miss_tokens: mt,
+              pct: Math.min(100, Math.round((ct / pt) * 100)),
+            };
+          } else {
+            API_LAST_CACHE_INFO = null;
+          }
         }
       },
       API_ABORT_CTRL.signal
@@ -487,6 +558,11 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
       if (!asSwipe && text) API_FAILED_DRAFT = text;
     }
   } finally {
+    if (_API_RAF_ID !== null) {
+      cancelAnimationFrame(_API_RAF_ID);
+      _API_RAF_ID = null;
+    }
+    _API_DIRTY_KINDS.clear();
     API_STREAMING = false;
     API_ABORT_CTRL = null;
     API_STREAM_STATE = null;
@@ -576,7 +652,7 @@ function openApiProfileModal(pid) {
   document.getElementById("apKey").value = "";
   document.getElementById("apKey").placeholder = p && p.has_key ? `已保存密钥 (${p.api_key_masked})，留空则保持不变` : "粘贴你的 sk-... 或 API Key";
   document.getElementById("apModel").value = p ? (p.model || "") : "";
-  document.getElementById("apTemp").value = p ? String(p.temperature ?? 0.85) : "0.85";
+  document.getElementById("apTemp").value = p ? String(p.temperature ?? 0.8) : "0.8";
   document.getElementById("apMaxTokens").value = p ? String(p.max_tokens ?? 6144) : "6144";
   document.getElementById("apCtxTurns").value = p ? String(p.context_turns ?? 16) : "16";
   document.getElementById("apEffort").value = p ? String(p.reasoning_effort || "") : "";
@@ -608,7 +684,7 @@ function _collectApiModalPayload() {
     base_url: document.getElementById("apBaseUrl").value.trim(),
     api_key: document.getElementById("apKey").value.trim(),
     model: document.getElementById("apModel").value.trim(),
-    temperature: Number(document.getElementById("apTemp").value || 0.85),
+    temperature: Number(document.getElementById("apTemp").value || 0.8),
     max_tokens: Number(document.getElementById("apMaxTokens").value || 6144),
     context_turns: Number(document.getElementById("apCtxTurns").value || 16),
     reasoning_effort: document.getElementById("apEffort").value || "",

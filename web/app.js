@@ -352,6 +352,31 @@ function renderStage(opts = {}) {
         const loreTags = (m.triggered_lore && m.triggered_lore.length)
           ? `<div class="lore-tags">${m.triggered_lore.map(l => `<span class="tag accent">📖 ${esc(l)}</span>`).join("")}</div>`
           : "";
+        const u = m.usage && Number(m.usage.prompt_tokens || 0) > 0 ? m.usage : null;
+        let usageFooterHtml = "";
+        if (u && m.role === "assistant") {
+          const pt = Number(u.prompt_tokens || 0);
+          const ct = Number(u.cached_tokens || 0);
+          const mt = Number(u.miss_tokens != null ? u.miss_tokens : Math.max(0, pt - ct));
+          const ot = Number(u.completion_tokens || 0);
+          const pct = u.hit_rate != null ? Number(u.hit_rate) : Math.min(100, Math.round((ct / pt) * 100));
+          const fmtNum = (n) => Number(n || 0).toLocaleString("en-US");
+          const tip = `${u.model ? `模型：${u.model} · ` : ""}总输入 ${fmtNum(pt)}t ｜ 缓存命中 ${fmtNum(ct)}t（${pct}%） ｜ 未命中 ${fmtNum(mt)}t${ot > 0 ? ` ｜ 输出 ${fmtNum(ot)}t` : ""}`;
+          const cachePill = ct > 0
+            ? `<span class="tag green" title="${esc(tip)}">⚡ 缓存命中 ${pct}% · 省 ${fmtNum(ct)}t</span>`
+            : `<span class="tag" style="color:var(--text-muted);" title="${esc(tip)}">🧊 冷启动 · 写入缓存 ${fmtNum(pt)}t</span>`;
+          const detailItems = [
+            `<span title="${esc(tip)}">未命中 ${fmtNum(mt)}t</span>`,
+            ot > 0 ? `<span>输出 ${fmtNum(ot)}t</span>` : "",
+            u.model ? `<span class="tag" style="font-size:10.5px;opacity:0.85;">${esc(u.model)}</span>` : "",
+          ].filter(Boolean).join(`<span style="opacity:0.4;">·</span>`);
+          usageFooterHtml = `
+            <div class="msg-usage-bar" title="${esc(tip)}">
+              <div class="msg-usage-group">${cachePill}</div>
+              <div class="msg-usage-group">${detailItems}</div>
+            </div>
+          `;
+        }
         const chk = m.check_result;
         const checkBadge = chk
           ? `<span class="tag ${esc(chk.color || "gold")}" title="${esc(chk.guidance || "")}">🎲 ${esc(chk.emoji || "")}${esc(chk.label)} (${chk.total}/${chk.difficulty} · ${esc(chk.stat_name)})</span>`
@@ -422,6 +447,7 @@ function renderStage(opts = {}) {
               : `<div class="msg-body">${apiOnNow && m.role === "assistant" && typeof renderRichProse === "function" ? renderRichProse(m.content) : esc(m.content)}</div>`}
             ${inlineChoicesHtml}
             ${loreTags}
+            ${usageFooterHtml}
           </article>
         `;
       }).join("")}
@@ -746,18 +772,19 @@ function renderInspector(opts = {}) {
       const pct = clk && clk.max ? Math.max(0, Math.min(100, Math.round((Number(clk.current) / Number(clk.max)) * 100))) : 0;
       const acts = sc.acts || [];
       const grNovel = sess.chapter_grounding_novel || "";
-      const grLevel = sess.chapter_grounding || "compact";
+      const grLevel = sess.chapter_grounding || "full";
       const syncAvail = Number(sess.scenario_sync_available || 0);
       return `
         <div class="panel-box" style="border-color:rgba(155,135,245,0.45);">
           <h3><span>📜 当前剧本：${esc(sc.name)}</span></h3>
           ${grNovel ? `
             <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;padding:5px 8px;border-radius:8px;background:rgba(155,135,245,0.08);border:1px solid var(--border);font-size:11.5px;">
-              <span title="自动从本地原著当前幕对应章节按需检索最相关细节（不破坏缓存）" style="color:var(--text-muted);">📖 原著细节</span>
+              <span title="每进入新幕的首轮一次性载入当前幕原著正文，同幕后续轮次自动走前缀缓存不重复计费" style="color:var(--text-muted);">📖 原著细节</span>
               <select style="padding:2px 6px;font-size:11px;" onchange="setChapterGrounding(this.value)">
+                <option value="full" ${grLevel === "full" ? "selected" : ""}>整幕原文 (推荐·幕首一次)</option>
+                <option value="rich" ${grLevel === "rich" ? "selected" : ""}>丰富 (~6000字)</option>
+                <option value="compact" ${grLevel === "compact" ? "selected" : ""}>精简 (~3000字)</option>
                 <option value="off" ${grLevel === "off" ? "selected" : ""}>关闭 (0字)</option>
-                <option value="compact" ${grLevel === "compact" ? "selected" : ""}>精简 (~1500字)</option>
-                <option value="rich" ${grLevel === "rich" ? "selected" : ""}>丰富 (~3000字)</option>
               </select>
             </div>
           ` : ""}
@@ -2052,7 +2079,12 @@ async function changePreset(pid) {
 
 async function setChapterGrounding(level) {
   const res = await api("/api/session/grounding", { level });
-  const labels = { off: "已关闭原著细节挂载", compact: "原著细节已设为「精简 ~1500字」", rich: "原著细节已设为「丰富 ~3000字」" };
+  const labels = {
+    off: "已关闭原著细节挂载",
+    compact: "原著细节已设为「精简 ~3000字（跨章均衡）」",
+    rich: "原著细节已设为「丰富 ~6000字（跨章均衡）」",
+    full: "原著细节已设为「整幕原文（幕首一次喂入·同幕走缓存）」",
+  };
   toast(labels[res.chapter_grounding] || "已更新原著细节档位");
   await refresh(true);
 }

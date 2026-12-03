@@ -20,6 +20,51 @@ def _print_json(data: object) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
+def _slim_commit_output(res: dict[str, object]) -> dict[str, object]:
+    """Compact token-saving stdout summary for CLI turn-commit (full state stays persisted on disk)."""
+    slim: dict[str, object] = {
+        "ok": True,
+        "branch": res.get("branch"),
+        "floor": res.get("floor"),
+        "turns_in_conv": res.get("turns_in_conv"),
+        "compact_hint": bool(res.get("compact_hint", False)),
+        "dice_enabled": bool(res.get("dice_enabled", False)),
+    }
+    st = res.get("state")
+    if isinstance(st, dict):
+        if st.get("time"):
+            slim["time"] = st["time"]
+        if st.get("location"):
+            slim["loc"] = st["location"]
+    if res.get("dice_enabled") and res.get("next_raw_d100") is not None:
+        slim["next_raw_d100"] = res["next_raw_d100"]
+    if res.get("check_result"):
+        slim["check_result"] = res["check_result"]
+    if (res.get("swipe_count") or 1) != 1 or (res.get("swipe_index") or 0) != 0:
+        slim["swipe_index"] = res.get("swipe_index", 0)
+        slim["swipe_count"] = res.get("swipe_count", 1)
+    if res.get("affection_delta"):
+        slim["affection_delta"] = res["affection_delta"]
+    for key in (
+        "affection_changes",
+        "triggered_lore",
+        "newly_discovered_npcs",
+        "removed_npcs",
+        "promoted_companions",
+        "married_partners",
+        "born_children",
+        "scenario_progress",
+        "compact_tip",
+        "dice_tip",
+        "codex_tip",
+        "hud_written",
+    ):
+        val = res.get(key)
+        if val:
+            slim[key] = val
+    return slim
+
+
 def _read_text_arg(value: str | None, file_path: str | None) -> str:
     if file_path:
         return Path(file_path).read_text(encoding="utf-8")
@@ -163,6 +208,7 @@ def main() -> None:
     p_com.add_argument("--swipe", action="store_true", help="Store reply as alternate swipe on current floor")
     p_com.add_argument("--stdin-json", action="store_true", help="Read structured turn-commit payload from UTF-8 stdin (immune to PowerShell quoting)")
     p_com.add_argument("--hud-out", default=None, help="Write standalone inline HTML HUD to this path")
+    p_com.add_argument("--verbose", action="store_true", help="Print full state JSON instead of compact token-saving confirmation")
 
     p_hud = sub.add_parser("render-hud", parents=[conv_parent], help="Render current floor HTML HUD")
     p_hud.add_argument("--out", default=None)
@@ -551,7 +597,10 @@ def main() -> None:
             )
             Path(args.hud_out).write_text(hud, encoding="utf-8")
             res["hud_written"] = args.hud_out
-        _print_json(res)
+        if args.verbose:
+            _print_json(res)
+        else:
+            print(json.dumps(_slim_commit_output(res), ensure_ascii=False, separators=(",", ":")))
 
     elif args.cmd == "recall":
         _print_json(store.search_memory(args.query, conv_id=cid, top_k=args.top))

@@ -83,8 +83,8 @@ class TavernStore:
         ):
             d.mkdir(parents=True, exist_ok=True)
 
+        default_dirs = self.data_dir / "directives.default.json"
         if not self.directives_path.exists():
-            default_dirs = self.data_dir / "directives.default.json"
             init_dirs: list[Any] = []
             if default_dirs.exists():
                 try:
@@ -94,6 +94,45 @@ class TavernStore:
                 except Exception:
                     init_dirs = []
             self._write_json(self.directives_path, init_dirs)
+        elif default_dirs.exists():
+            try:
+                raw_d = self._read_json(default_dirs)
+                local_dirs = self._read_json(self.directives_path)
+                if isinstance(raw_d, list) and isinstance(local_dirs, list):
+                    local_by_id = {
+                        str(item.get("id") or ""): item
+                        for item in local_dirs
+                        if isinstance(item, dict) and item.get("id")
+                    }
+                    changed = False
+                    for def_item in raw_d:
+                        if not isinstance(def_item, dict):
+                            continue
+                        did = str(def_item.get("id") or "").strip()
+                        if not did:
+                            continue
+                        if did not in local_by_id:
+                            new_item = copy.deepcopy(def_item)
+                            local_dirs.append(new_item)
+                            local_by_id[did] = new_item
+                            changed = True
+                        else:
+                            loc_item = local_by_id[did]
+                            def_ts = str(def_item.get("updated_at") or "")
+                            loc_ts = str(loc_item.get("updated_at") or "")
+                            if def_ts > loc_ts:
+                                preserved_enabled = (
+                                    loc_item["enabled"] if "enabled" in loc_item else def_item.get("enabled", True)
+                                )
+                                for field in ("title", "content", "category", "scope", "target", "order", "updated_at"):
+                                    if field in def_item:
+                                        loc_item[field] = copy.deepcopy(def_item[field])
+                                loc_item["enabled"] = preserved_enabled
+                                changed = True
+                    if changed:
+                        self._write_json(self.directives_path, local_dirs)
+            except Exception:
+                pass
 
         if not self.config_path.exists():
             default_cfg = self.data_dir / "config.default.json"
@@ -957,6 +996,7 @@ class TavernStore:
         conv_id: str | None = None,
         recent_turns: int = 12,
         freeze_probability: bool = False,
+        as_swipe: bool = False,
     ) -> dict[str, Any]:
         """Run SillyTavern lorebook scan & assemble the full RP prompt context for the current turn."""
         session = self.get_session(session_id=session_id, conv_id=conv_id)
@@ -1005,11 +1045,78 @@ class TavernStore:
             freeze_probability=freeze_probability,
         )
 
-        # Expand macros across lorebook hits and character fields
+        # Expand macros across lorebook hits (constant entries stay static for Prefix Caching)
         for entry in triggered:
+            entry_state = None if (entry.get("constant") or entry.get("trigger_reason") == "constant") else current_state
             entry["content"] = expand_macros(
-                entry["content"], char["name"], persona["name"], current_state
+                entry["content"], char["name"], persona["name"], entry_state
             )
+
+        # Build static preloaded lorebook list (up to 24,000 chars) for API Prefix Caching
+        STATIC_LORE_CHAR_BUDGET = 24000
+        raw_static_candidates: list[tuple[tuple[int, int, str, str], str, dict[str, Any]]] = []
+        seen_static_keys: set[str] = set()
+        for book in books:
+            if not isinstance(book, dict):
+                continue
+            bid = str(book.get("id") or "book")
+            raw_entries = book.get("entries") or []
+            if isinstance(raw_entries, dict):
+                raw_entries = list(raw_entries.values())
+            for entry in raw_entries:
+                if not isinstance(entry, dict):
+                    continue
+                if not entry.get("enabled", True):
+                    continue
+                raw_content = str(entry.get("content") or "").strip()
+                if not raw_content:
+                    continue
+                uid = str(entry.get("uid", ""))
+                ekey = f"{bid}:{uid}"
+                if ekey in seen_static_keys:
+                    continue
+                seen_static_keys.add(ekey)
+                sort_key = (
+                    0 if entry.get("constant") else 1,
+                    -int(entry.get("order", 100)),
+                    bid,
+                    uid,
+                )
+                raw_static_candidates.append((sort_key, ekey, entry))
+        raw_static_candidates.sort(key=lambda x: x[0])
+
+        static_lore: list[dict[str, Any]] = []
+        static_lore_keys: set[str] = set()
+        static_used_chars = 0
+        for _, ekey, entry in raw_static_candidates:
+            expanded = expand_macros(str(entry["content"]), char["name"], persona["name"], state=None).strip()
+            if not expanded:
+                continue
+            if static_used_chars + len(expanded) > STATIC_LORE_CHAR_BUDGET:
+                continue
+            static_used_chars += len(expanded)
+            static_lore_keys.add(ekey)
+            static_lore.append(
+                {
+                    "entry_key": ekey,
+                    "comment": str(entry.get("comment") or entry.get("uid") or "世界书"),
+                    "content": expanded,
+                    "constant": bool(entry.get("constant", False)),
+                }
+            )
+        overflow_dyn_lore = [e for e in triggered if e.get("entry_key") not in static_lore_keys]
+
+        # Chunked eviction: align window start to stride=8 (4 turns) and land on a `user` node for clean Prefix Caching
+        window_nodes = max(8, int(recent_turns) * 2)
+        stride = 8
+        if len(chain) <= window_nodes + stride:
+            sliced_chain = chain
+        else:
+            raw_start = len(chain) - window_nodes
+            aligned_start = (raw_start // stride) * stride
+            if aligned_start > 0 and aligned_start < len(chain) - 1 and chain[aligned_start].get("role") == "assistant":
+                aligned_start += 1
+            sliced_chain = chain[aligned_start:]
 
         recent_window = [
             {
@@ -1017,8 +1124,9 @@ class TavernStore:
                 "role": n["role"],
                 "speaker": char["name"] if n["role"] == "assistant" else persona["name"],
                 "content": self.node_text(n),
+                "api_content": n.get("api_content") or self.node_text(n),
             }
-            for n in chain[-recent_turns:]
+            for n in sliced_chain
         ]
 
         entities = session.get("entities") or {}
@@ -1033,7 +1141,7 @@ class TavernStore:
         recalled_memories = recall_older_floors(
             chain=chain,
             query_text=user_input,
-            exclude_recent=recent_turns,
+            exclude_recent=len(sliced_chain),
             top_k=3,
             entities=entities,
             raw_facts=raw_facts,
@@ -1088,6 +1196,40 @@ class TavernStore:
                         fresh_sess["next_raw_d100"] = next_raw_d100
                         self.save_session(fresh_sess)
 
+        # Detect scene stagnation: count consecutive trailing player-interacted assistant turns
+        # (skip floor <= 0 opening prologue) stuck in the same location & chapter (immune to minor time wording tweaks,
+        # while respecting genuine day/date jumps like 5月20日 -> 5月21日)
+        def _extract_day_token(t_str: str) -> str:
+            m_day = re.search(r"(\d+\s*月\s*\d+\s*[日号]|第\s*\d+\s*天)", t_str)
+            return re.sub(r"\s+", "", m_day.group(1)) if m_day else ""
+
+        cur_loc = str(current_state.get("location") or "").strip()
+        cur_time = str(current_state.get("time") or "").strip()
+        cur_day = _extract_day_token(cur_time)
+        cur_chapter = str((current_state.get("custom") or {}).get("当前章节") or "").strip()
+        stall_turns = 0
+        if cur_loc or cur_time:
+            for n in reversed(chain):
+                if n.get("role") != "assistant":
+                    continue
+                if int(n.get("floor", 0)) <= 0:
+                    continue
+                nst = n.get("state") or {}
+                n_loc = str(nst.get("location") or "").strip()
+                n_time = str(nst.get("time") or "").strip()
+                n_day = _extract_day_token(n_time)
+                n_chapter = str((nst.get("custom") or {}).get("当前章节") or "").strip()
+                if cur_day and n_day and cur_day != n_day:
+                    break
+                if cur_loc:
+                    same_scene = n_loc == cur_loc and n_chapter == cur_chapter
+                else:
+                    same_scene = n_time == cur_time and n_chapter == cur_chapter
+                if same_scene:
+                    stall_turns += 1
+                else:
+                    break
+
         return {
             "session_id": session["id"],
             "branch": session["active_branch"],
@@ -1100,22 +1242,22 @@ class TavernStore:
             "character": {
                 "id": char["id"],
                 "name": char["name"],
-                "description": expand_macros(char["description"], char["name"], persona["name"], current_state),
-                "personality": expand_macros(char["personality"], char["name"], persona["name"], current_state),
-                "scenario": expand_macros(char["scenario"], char["name"], persona["name"], current_state),
-                "mes_example": expand_macros(char["mes_example"], char["name"], persona["name"], current_state),
-                "system_prompt": expand_macros(char["system_prompt"], char["name"], persona["name"], current_state),
+                "description": expand_macros(char["description"], char["name"], persona["name"], state=None),
+                "personality": expand_macros(char["personality"], char["name"], persona["name"], state=None),
+                "scenario": expand_macros(char["scenario"], char["name"], persona["name"], state=None),
+                "mes_example": expand_macros(char["mes_example"], char["name"], persona["name"], state=None),
+                "system_prompt": expand_macros(char["system_prompt"], char["name"], persona["name"], state=None),
                 "post_history_instructions": expand_macros(
-                    char["post_history_instructions"], char["name"], persona["name"], current_state
+                    char["post_history_instructions"], char["name"], persona["name"], state=None
                 ),
             },
             "group_cast": [
                 {
                     "id": cobj["id"],
                     "name": cobj["name"],
-                    "personality": expand_macros(cobj["personality"], cobj["name"], persona["name"], current_state),
-                    "description": expand_macros(cobj["description"], cobj["name"], persona["name"], current_state),
-                    "mes_example": expand_macros(cobj["mes_example"], cobj["name"], persona["name"], current_state),
+                    "personality": expand_macros(cobj["personality"], cobj["name"], persona["name"], state=None),
+                    "description": expand_macros(cobj["description"], cobj["name"], persona["name"], state=None),
+                    "mes_example": expand_macros(cobj["mes_example"], cobj["name"], persona["name"], state=None),
                 }
                 for cobj in cast_chars
                 if cobj["id"] != char["id"]
@@ -1156,6 +1298,7 @@ class TavernStore:
                 if e.get("kind", "NPC") == "NPC" and e.get("tier", "character") not in ("companion", "offspring")
             ],
             "current_state": current_state,
+            "stall_turns": stall_turns,
             "memory_summary": session.get("memory_summary", ""),
             "pinned_facts": pinned_facts,
             "recalled_facts": recalled_cold_facts,
@@ -1170,10 +1313,14 @@ class TavernStore:
             ),
             "author_note_depth": session.get("author_note_depth", 2),
             "triggered_lore": triggered,
+            "static_lore": static_lore,
+            "overflow_dyn_lore": overflow_dyn_lore,
             "fresh_lore": fresh_lore,
             "carried_over_lore": carried_over_lore,
             "pending_timed_effects": updated_effects,
-            "chapter_grounding": get_chapter_grounding_for_turn(self.root, session, recent_window, user_input),
+            "chapter_grounding": get_chapter_grounding_for_turn(
+                self.root, session, recent_window, user_input, ignore_last_user=as_swipe
+            ),
             "recent_history": recent_window,
             "user_input": user_input,
         }
@@ -1206,6 +1353,10 @@ class TavernStore:
         conv_id: str | None = None,
         as_swipe: bool = False,
         summary_only: bool = False,
+        prep: dict[str, Any] | None = None,
+        user_api_content: str | None = None,
+        assistant_api_content: str | None = None,
+        usage: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Commit user message + assistant reply + updated RPG state into the session tree."""
         with self._store_lock():
@@ -1236,6 +1387,10 @@ class TavernStore:
                 conv_id=conv_id,
                 as_swipe=as_swipe,
                 summary_only=summary_only,
+                prep=prep,
+                user_api_content=user_api_content,
+                assistant_api_content=assistant_api_content,
+                usage=usage,
             )
 
     def _commit_turn_unlocked(
@@ -1266,6 +1421,10 @@ class TavernStore:
         conv_id: str | None = None,
         as_swipe: bool = False,
         summary_only: bool = False,
+        prep: dict[str, Any] | None = None,
+        user_api_content: str | None = None,
+        assistant_api_content: str | None = None,
+        usage: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         session = self.get_session(session_id=session_id, conv_id=conv_id)
         pending_chk = session.pop("pending_check", None)
@@ -1309,13 +1468,14 @@ class TavernStore:
                     except (re.error, TypeError):
                         pass
 
-        # Compute lorebook timed effects cleanly (freeze probability to avoid double-rolling vs prep)
-        prep = self.prepare_turn(
-            user_input,
-            session_id=session["id"],
-            conv_id=conv_id,
-            freeze_probability=True,
-        )
+        # Reuse precomputed prep when supplied (avoids redundant disk/lore/BM25 work in API stream path)
+        if prep is None:
+            prep = self.prepare_turn(
+                user_input,
+                session_id=session["id"],
+                conv_id=conv_id,
+                freeze_probability=True,
+            )
         prev_state = copy.deepcopy(head.get("state") or {})
         new_state = copy.deepcopy(prev_state)
         affection_delta = 0
@@ -1569,23 +1729,59 @@ class TavernStore:
         else:
             session.pop("next_raw_d100", None)
 
+        clean_usage: dict[str, Any] | None = None
+        if isinstance(usage, dict):
+            pt_u = int(usage.get("prompt_tokens") or 0)
+            if pt_u > 0:
+                ct_u = max(0, int(usage.get("cached_tokens") or 0))
+                mt_u = max(0, int(usage.get("miss_tokens") if usage.get("miss_tokens") is not None else (pt_u - ct_u)))
+                clean_usage = {
+                    "prompt_tokens": pt_u,
+                    "cached_tokens": ct_u,
+                    "miss_tokens": mt_u,
+                    "hit_rate": min(100, round(ct_u * 100 / pt_u)),
+                }
+                ot_u = int(usage.get("completion_tokens") or 0)
+                if ot_u > 0:
+                    clean_usage["completion_tokens"] = ot_u
+                if usage.get("model"):
+                    clean_usage["model"] = str(usage["model"])
+
         if as_swipe and head["role"] == "assistant":
-            # Add an alternate swipe on the current assistant floor (preserving per-swipe choices & states)
+            # Add an alternate swipe on the current assistant floor (preserving per-swipe choices, states, api_content & usage)
             prev_len = len(head.get("swipes") or [])
             sw_choices = list(head.get("swipe_choices") or [])
             sw_states = list(head.get("swipe_states") or [])
+            sw_api = list(head.get("swipe_api_contents") or [])
+            sw_usages = list(head.get("swipe_usages") or [])
             while len(sw_choices) < prev_len:
                 sw_choices.append(list(head.get("choices") or []))
             while len(sw_states) < prev_len:
                 sw_states.append(copy.deepcopy(head.get("state") or {}))
+            while len(sw_api) < prev_len:
+                sw_api.append(str(head.get("api_content") or "") if len(sw_api) == int(head.get("active_swipe", 0)) else "")
+            while len(sw_usages) < prev_len:
+                sw_usages.append(copy.deepcopy(head.get("usage")) if len(sw_usages) == int(head.get("active_swipe", 0)) else None)
 
             new_choices = [str(c).strip() for c in (choices or []) if str(c).strip()]
             head["swipes"].append(reply_clean)
             sw_choices.append(new_choices)
             sw_states.append(copy.deepcopy(new_state))
+            sw_api.append(str(assistant_api_content) if assistant_api_content else "")
+            sw_usages.append(copy.deepcopy(clean_usage))
             head["swipe_choices"] = sw_choices
             head["swipe_states"] = sw_states
+            head["swipe_api_contents"] = sw_api
+            head["swipe_usages"] = sw_usages
             head["active_swipe"] = len(head["swipes"]) - 1
+            if assistant_api_content:
+                head["api_content"] = str(assistant_api_content)
+            else:
+                head.pop("api_content", None)
+            if clean_usage:
+                head["usage"] = clean_usage
+            else:
+                head.pop("usage", None)
             head["state"] = new_state
             head["choices"] = new_choices
             if node_title:
@@ -1631,7 +1827,7 @@ class TavernStore:
         u_floor = head["floor"] + 1
         a_floor = head["floor"] + 2
 
-        session["nodes"][u_id] = {
+        u_node: dict[str, Any] = {
             "id": u_id,
             "parent": head_id,
             "floor": u_floor,
@@ -1645,6 +1841,9 @@ class TavernStore:
             "triggered_lore": [],
             "timestamp": now_iso(),
         }
+        if user_api_content:
+            u_node["api_content"] = str(user_api_content)
+        session["nodes"][u_id] = u_node
         auto_title = node_title or (
             f"{check_result['emoji']}{check_result['label']} · {new_state.get('mood', '推进')}"
             if check_result
@@ -1672,6 +1871,12 @@ class TavernStore:
             "triggered_lore": triggered_names,
             "timestamp": now_iso(),
         }
+        if assistant_api_content:
+            a_node["api_content"] = str(assistant_api_content)
+            a_node["swipe_api_contents"] = [str(assistant_api_content)]
+        if clean_usage:
+            a_node["usage"] = clean_usage
+            a_node["swipe_usages"] = [clean_usage]
         self._attach_codex_snapshot(session, a_node, head)
         session["nodes"][a_id] = a_node
         session["branches"][branch] = a_id
@@ -2050,10 +2255,31 @@ class TavernStore:
     # ---- SL Save / Load / Rewind / Branch / Swipe ----
 
     def _make_codex_snapshot(self, session: dict[str, Any]) -> dict[str, Any]:
+        sc = session.get("scenario")
+        sc_progress: dict[str, Any] | None = None
+        if isinstance(sc, dict):
+            sc_progress = {
+                "id": sc.get("id"),
+                "act_status": [
+                    {"id": a.get("id"), "status": a.get("status")}
+                    for a in (sc.get("acts") or [])
+                    if isinstance(a, dict)
+                ],
+                "clock_current": (
+                    (sc.get("clock") or {}).get("current")
+                    if isinstance(sc.get("clock"), dict)
+                    else None
+                ),
+                "extra_acts": [
+                    copy.deepcopy(a)
+                    for a in (sc.get("acts") or [])
+                    if isinstance(a, dict) and a.get("_dynamic")
+                ],
+            }
         return {
             "entities": copy.deepcopy(session.get("entities") or {}),
             "player_profile": copy.deepcopy(self.ensure_player_profile(session)),
-            "scenario": copy.deepcopy(session.get("scenario")),
+            "scenario_progress": sc_progress,
         }
 
     @staticmethod
@@ -2109,6 +2335,33 @@ class TavernStore:
                 session["player_profile"] = copy.deepcopy(snap["player_profile"])
             if snap.get("scenario") is not None:
                 session["scenario"] = copy.deepcopy(snap["scenario"])
+            elif isinstance(snap.get("scenario_progress"), dict) and isinstance(session.get("scenario"), dict):
+                sp = snap["scenario_progress"]
+                sc = session["scenario"]
+                status_list = [a for a in (sp.get("act_status") or []) if isinstance(a, dict)]
+                status_by_id = {
+                    str(a.get("id")): a.get("status")
+                    for a in status_list
+                    if a.get("id") is not None
+                }
+                base_acts = [
+                    a for a in (sc.get("acts") or [])
+                    if isinstance(a, dict) and not a.get("_dynamic")
+                ]
+                extra_acts = [
+                    copy.deepcopy(a) for a in (sp.get("extra_acts") or [])
+                    if isinstance(a, dict)
+                ]
+                restored_acts = base_acts + extra_acts
+                for idx, act in enumerate(restored_acts):
+                    aid = act.get("id")
+                    if aid is not None and str(aid) in status_by_id:
+                        act["status"] = status_by_id[str(aid)]
+                    elif idx < len(status_list) and status_list[idx].get("status") is not None:
+                        act["status"] = status_list[idx]["status"]
+                sc["acts"] = restored_acts
+                if sp.get("clock_current") is not None and isinstance(sc.get("clock"), dict):
+                    sc["clock"]["current"] = sp["clock_current"]
             return
         # Legacy fallback for older nodes created before per-node codex snapshots:
         # prune entities & events from floors strictly after target_node['floor']
@@ -2231,6 +2484,16 @@ class TavernStore:
             sw_states = head.get("swipe_states")
             if isinstance(sw_states, list) and index < len(sw_states) and isinstance(sw_states[index], dict):
                 head["state"] = copy.deepcopy(sw_states[index])
+            sw_api = head.get("swipe_api_contents")
+            if isinstance(sw_api, list) and index < len(sw_api) and sw_api[index]:
+                head["api_content"] = str(sw_api[index])
+            else:
+                head.pop("api_content", None)
+            sw_usages = head.get("swipe_usages")
+            if isinstance(sw_usages, list) and index < len(sw_usages) and isinstance(sw_usages[index], dict):
+                head["usage"] = copy.deepcopy(sw_usages[index])
+            elif isinstance(sw_usages, list):
+                head.pop("usage", None)
             self.save_session(session)
             return {"floor": head["floor"], "active_swipe": index, "content": swipes[index]}
 
@@ -2328,6 +2591,10 @@ class TavernStore:
             idx = min(max(0, int(node.get("active_swipe", 0))), len(swipes) - 1)
             swipes[idx] = new_content
             node["swipes"] = swipes
+            node.pop("api_content", None)
+            sw_api = node.get("swipe_api_contents")
+            if isinstance(sw_api, list) and idx < len(sw_api):
+                sw_api[idx] = ""
             node["edited_at"] = now_iso()
             self.save_session(session)
             return {"floor": floor, "role": node["role"], "content": new_content}

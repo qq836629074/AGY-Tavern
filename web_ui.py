@@ -23,7 +23,22 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parent
 WEB_DIR = ROOT / "web"
-INSTANCE_ID = hashlib.sha256(str(ROOT.resolve()).lower().encode("utf-8")).hexdigest()[:12]
+
+
+def _compute_instance_id() -> str:
+    h = hashlib.sha256()
+    h.update(str(ROOT.resolve()).lower().encode("utf-8"))
+    for rel in ("web_ui.py", "core/llm_api.py", "core/session.py", "core/tavern_agent.py"):
+        fp = ROOT / rel
+        try:
+            st = fp.stat()
+            h.update(f"|{rel}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+        except OSError:
+            h.update(f"|{rel}:missing".encode("utf-8"))
+    return h.hexdigest()[:12]
+
+
+INSTANCE_ID = _compute_instance_id()
 sys.path.insert(0, str(ROOT))
 
 from core.chapter_grounding import normalize_grounding_level, resolve_source_novel_id
@@ -35,8 +50,10 @@ from core.llm_api import (
     extract_streaming_choices,
     fetch_available_models,
     generate_fallback_choices,
+    generate_fallback_meta,
     parse_tavern_meta,
     stream_llm_events,
+    summarize_overflow_history,
     test_api_connection,
 )
 from core.lorebook import evaluate_lorebooks
@@ -48,6 +65,8 @@ from core.tavern_agent import run_tavern_agent_stream
 
 MAX_BODY_BYTES = 25 * 1024 * 1024  # 25 MB upload limit
 ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_SESSION_LIST_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
+_SESSION_LIST_CACHE_LOCK = threading.Lock()
 CSP_HEADER = (
     "default-src 'self'; "
     "script-src 'self' 'unsafe-inline'; "
@@ -112,8 +131,22 @@ def compute_data_etag(store: TavernStore) -> str:
     return f'W/"{h.hexdigest()[:16]}"'
 
 
+_LIVE_PAYLOAD_CACHE_LOCK = threading.Lock()
+_LIVE_PAYLOAD_CACHE: dict[str, Any] = {"root": None, "etag": None, "payload": None}
+
+
 def build_state_payload(store: TavernStore) -> dict[str, Any]:
-    """Assemble full snapshot for the Web UI live sync."""
+    """Assemble full snapshot for the Web UI live sync (ETag-keyed in-memory cache)."""
+    root_key = str(store.root.resolve())
+    etag = compute_data_etag(store)
+    with _LIVE_PAYLOAD_CACHE_LOCK:
+        if (
+            _LIVE_PAYLOAD_CACHE["root"] == root_key
+            and _LIVE_PAYLOAD_CACHE["etag"] == etag
+            and _LIVE_PAYLOAD_CACHE["payload"] is not None
+        ):
+            return _LIVE_PAYLOAD_CACHE["payload"]
+
     cfg = store.get_config()
 
     characters = []
@@ -170,6 +203,13 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
     sessions = []
     for p in sorted(store.sessions_dir.glob("*.json"), reverse=True):
         try:
+            st = p.stat()
+            cache_key = str(p)
+            with _SESSION_LIST_CACHE_LOCK:
+                cached = _SESSION_LIST_CACHE.get(cache_key)
+            if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                sessions.append(dict(cached[2]))
+                continue
             s = store._read_json(p)
             head = store.current_head(s)
             sc_obj = s.get("scenario") if isinstance(s.get("scenario"), dict) else None
@@ -180,19 +220,21 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                 pass
             display_title = f"📜 {sc_obj['name']}" if sc_obj and sc_obj.get("name") else char_label
             ent_vals = list((s.get("entities") or {}).values())
-            sessions.append(
-                {
-                    "id": s["id"],
-                    "character_id": s["character_id"],
-                    "scenario_id": s.get("scenario_id"),
-                    "scenario_name": sc_obj.get("name") if sc_obj else None,
-                    "display_title": display_title,
-                    "codex_count": len(ent_vals),
-                    "active_branch": s["active_branch"],
-                    "floor": head["floor"],
-                    "updated_at": s.get("updated_at", ""),
-                }
-            )
+            summary = {
+                "id": s["id"],
+                "character_id": s["character_id"],
+                "char_label": char_label,
+                "scenario_id": s.get("scenario_id"),
+                "scenario_name": sc_obj.get("name") if sc_obj else None,
+                "display_title": display_title,
+                "codex_count": len(ent_vals),
+                "active_branch": s["active_branch"],
+                "floor": head["floor"],
+                "updated_at": s.get("updated_at", ""),
+            }
+            with _SESSION_LIST_CACHE_LOCK:
+                _SESSION_LIST_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, summary)
+            sessions.append(dict(summary))
         except Exception:
             continue
 
@@ -231,6 +273,7 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                         "swipe_index": aidx,
                         "swipe_count": len(swipes),
                         "triggered_lore": n.get("triggered_lore", []),
+                        "usage": n.get("usage"),
                         "timestamp": n.get("timestamp", ""),
                     }
                 )
@@ -335,7 +378,7 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
         except Exception:
             active_session_data = None
 
-    return {
+    payload = {
         "config": cfg,
         "api_config": LLMApiManager(store).get_public_config(),
         "genre_presets": list_genre_presets(),
@@ -349,6 +392,11 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
         "sessions": sessions,
         "active_session": active_session_data,
     }
+    with _LIVE_PAYLOAD_CACHE_LOCK:
+        _LIVE_PAYLOAD_CACHE["root"] = root_key
+        _LIVE_PAYLOAD_CACHE["etag"] = etag
+        _LIVE_PAYLOAD_CACHE["payload"] = payload
+    return payload
 
 
 class TavernRequestHandler(BaseHTTPRequestHandler):
@@ -557,14 +605,56 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
             )
 
         ctx_turns = int(profile.get("context_turns", 16))
-        prep = store.prepare_turn(user_input, session_id=sess["id"], recent_turns=ctx_turns)
         enable_meta = bool(profile.get("enable_meta_sync", True))
+        chain_now = store.get_branch_chain(sess)
+
+        # Mirror prepare_turn's chunked eviction alignment (window_nodes = max(8, ctx_turns * 2), stride = 8)
+        window_nodes = max(8, int(ctx_turns) * 2)
+        stride = 8
+        if len(chain_now) <= window_nodes + stride:
+            win_start = 0
+        else:
+            win_start = ((len(chain_now) - window_nodes) // stride) * stride
+            if win_start > 0 and win_start < len(chain_now) - 1 and chain_now[win_start].get("role") == "assistant":
+                win_start += 1
+
+        pending_overflow: dict[str, Any] | None = None
+        if not as_swipe and enable_meta and win_start > 0:
+            newest_overflow_floor = int(chain_now[win_start - 1].get("floor", 0))
+            last_auto_floor = int(sess.get("last_auto_summary_floor", -1))
+            if last_auto_floor > newest_overflow_floor:
+                last_auto_floor = -1
+            if (not str(sess.get("memory_summary") or "").strip()) or (newest_overflow_floor > last_auto_floor):
+                overflow_slice = [
+                    {
+                        "floor": n.get("floor", 0),
+                        "role": n.get("role", "assistant"),
+                        "content": store.node_text(n),
+                    }
+                    for n in chain_now[:win_start]
+                    if int(n.get("floor", 0)) > last_auto_floor
+                ][-20:]
+                if overflow_slice:
+                    pending_overflow = {
+                        "session_id": sess["id"],
+                        "newest_overflow_floor": newest_overflow_floor,
+                        "overflow_slice": overflow_slice,
+                        "existing_summary": str(sess.get("memory_summary") or ""),
+                        "persona_id": sess["persona_id"],
+                        "character_id": sess["character_id"],
+                        "profile": dict(profile),
+                    }
+
+        prep = store.prepare_turn(user_input, session_id=sess["id"], recent_turns=ctx_turns, as_swipe=as_swipe)
         system_prompt, messages = build_chat_messages(
             prep=prep,
             user_input=user_input,
             enable_meta_sync=enable_meta,
             dice_check=dice_check,
             as_swipe=as_swipe,
+        )
+        sent_user_api_content = (
+            messages[-1]["content"] if (messages and messages[-1]["role"] == "user") else user_input
         )
 
         # Start SSE response stream
@@ -603,7 +693,8 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     "complete": closed,
                 })
 
-            for kind, delta in stream_llm_events(profile, system_prompt, messages):
+            usage_out: dict[str, Any] = {}
+            for kind, delta in stream_llm_events(profile, system_prompt, messages, usage_out=usage_out):
                 if kind == "thinking":
                     thinking_chars += len(delta)
                     self._send_sse_event({"type": "thinking", "text": delta})
@@ -672,11 +763,41 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 return None
 
             choices_list = _as_str_list(meta.get("choices"))
-            if enable_meta and not choices_list:
-                backfill = generate_fallback_choices(profile, prose, prep["character"].get("name", ""))
-                if backfill:
-                    choices_list = backfill
-                    meta["choices"] = backfill
+            need_choices = not choices_list
+            need_state = not any(meta.get(k) for k in ("title", "mood", "location", "time"))
+            if enable_meta and need_choices:
+                fb_meta = generate_fallback_meta(
+                    profile=profile,
+                    prose=prose,
+                    persona_name=prep["persona"].get("name", "主角"),
+                    character_name=prep["character"].get("name", ""),
+                    current_state=prep.get("current_state"),
+                    user_input=user_input,
+                    memory_summary=str(prep.get("memory_summary") or ""),
+                    need_state=need_state,
+                    need_choices=need_choices,
+                )
+                if fb_meta:
+                    if need_choices and fb_meta.get("choices"):
+                        choices_list = list(fb_meta["choices"])
+                        meta["choices"] = choices_list
+                    if need_state:
+                        if fb_meta.get("title") and not meta.get("title"):
+                            meta["title"] = fb_meta["title"]
+                        for k in ("mood", "location", "time"):
+                            if fb_meta.get(k) and k not in state_patch:
+                                state_patch[k] = str(fb_meta[k])
+                                meta[k] = str(fb_meta[k])
+
+            usage_for_save: dict[str, Any] | None = None
+            if usage_out:
+                pt_val = int(usage_out.get("prompt_tokens") or 0)
+                ct_val = int(usage_out.get("cached_tokens") or 0)
+                usage_out["miss_tokens"] = max(0, pt_val - ct_val)
+                if pt_val > 0:
+                    usage_for_save = dict(usage_out)
+                    if profile.get("model"):
+                        usage_for_save["model"] = str(profile.get("model"))
 
             commit_res = store.commit_turn(
                 user_input=user_input,
@@ -699,8 +820,75 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 session_id=sess["id"],
                 as_swipe=as_swipe,
                 summary_only=False,
+                prep=prep,
+                user_api_content=sent_user_api_content,
+                assistant_api_content=raw_full,
+                usage=usage_for_save,
             )
-            self._send_sse_event({"type": "done", "result": commit_res, "prose": prose, "meta": meta})
+            self._send_sse_event({
+                "type": "done",
+                "result": commit_res,
+                "prose": prose,
+                "meta": meta,
+                "usage": usage_out,
+            })
+
+            if pending_overflow:
+                ov = pending_overflow
+                ov_sid = ov["session_id"]
+                ov_floor = int(ov["newest_overflow_floor"])
+                # Persist last_auto_summary_floor immediately to prevent retry loops on timeout/unchanged summary
+                try:
+                    with store._store_lock():
+                        fresh = store.get_session(session_id=ov_sid)
+                        fresh["last_auto_summary_floor"] = max(
+                            int(fresh.get("last_auto_summary_floor", -1)), ov_floor
+                        )
+                        store.save_session(fresh)
+                except Exception:
+                    pass
+
+                def _bg_summarize_overflow() -> None:
+                    try:
+                        p_obj = store.get_persona(ov["persona_id"])
+                        c_obj = store.get_character(ov["character_id"])
+                        new_sum, new_facts = summarize_overflow_history(
+                            profile=ov["profile"],
+                            existing_summary=ov["existing_summary"],
+                            overflow_messages=ov["overflow_slice"],
+                            persona_name=p_obj.get("name", "主角"),
+                            character_name=c_obj.get("name", ""),
+                        )
+                        if new_sum and (new_sum != ov["existing_summary"] or new_facts):
+                            with store._store_lock():
+                                fresh = store.get_session(session_id=ov_sid)
+                                fresh["memory_summary"] = new_sum
+                                fresh["last_auto_summary_floor"] = max(
+                                    int(fresh.get("last_auto_summary_floor", -1)), ov_floor
+                                )
+                                if new_facts:
+                                    kf = list(fresh.get("key_facts") or [])
+                                    existing_texts = {
+                                        str(f.get("text") if isinstance(f, dict) else f).strip()
+                                        for f in kf
+                                    }
+                                    for ft in new_facts:
+                                        if ft not in existing_texts:
+                                            kf.append(
+                                                {
+                                                    "text": ft,
+                                                    "floor": ov_floor,
+                                                    "importance": 5,
+                                                    "pinned": True,
+                                                }
+                                            )
+                                            existing_texts.add(ft)
+                                    fresh["key_facts"] = kf
+                                store.save_session(fresh)
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_bg_summarize_overflow, daemon=True).start()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             # Client cancelled generation cleanly
             return
@@ -757,9 +945,12 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
             self._send_json({"error": "请先在「🔌 API 接入」中填写模型名称与密钥"}, 400)
             return
         message = str(body.get("message") or "").strip()
-        if not message:
-            self._send_json({"error": "指令不能为空"}, 400)
+        attachments = body.get("attachments") if isinstance(body.get("attachments"), list) else []
+        if not message and not attachments:
+            self._send_json({"error": "指令或附件不能同时为空"}, 400)
             return
+        if not message and attachments:
+            message = "请查看我上传的文件或图片，并告诉我需要如何处理。"
         history = body.get("history") if isinstance(body.get("history"), list) else []
         self._begin_sse_response()
         try:
@@ -769,6 +960,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 history=history,
                 user_message=message,
                 max_steps=min(8, max(1, int(body.get("max_steps", 6)))),
+                attachments=attachments,
             ):
                 self._send_sse_event(ev)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):

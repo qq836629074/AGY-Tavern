@@ -258,7 +258,9 @@
         <div class="form-row"><label>规则标题</label><input id="dmName" type="text" placeholder="例如：禁用龙王打脸浮夸腔" /></div>
         <div class="form-row"><label>分类标签</label>
           <select id="dmCategory">
+            <option value="红线">红线</option>
             <option value="文风">文风</option>
+            <option value="节奏">节奏</option>
             <option value="防OOC">防OOC</option>
             <option value="系统">系统</option>
             <option value="视角">视角</option>
@@ -314,9 +316,9 @@
         <div id="apModelList" style="margin-top:5px;"></div>
       </div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-        <div class="form-row"><label>Temperature</label><input id="apTemp" type="text" value="0.85" /></div>
+        <div class="form-row"><label>Temperature</label><input id="apTemp" type="text" value="0.8" /></div>
         <div class="form-row"><label>最大输出 Tokens</label><input id="apMaxTokens" type="text" value="6144" /></div>
-        <div class="form-row"><label>携带历史轮数</label><input id="apCtxTurns" type="text" value="16" /></div>
+        <div class="form-row"><label>携带历史轮数（16轮=32条消息）</label><input id="apCtxTurns" type="text" value="16" /></div>
         <div class="form-row"><label>思考强度（推理模型专用）</label>
           <select id="apEffort">
             <option value="">默认不传</option>
@@ -375,11 +377,16 @@
       </div>
     </div>
     <div id="copilotMsgs" class="copilot-msgs"></div>
-    <div class="copilot-input-bar">
-      <textarea id="copilotInput" rows="2" placeholder="吩咐 AI 操作酒馆（如：写张角色卡、补世界书、加规则、改好感、蒸馏小说… Enter 发送）" onkeydown="onCopilotKeydown(event)"></textarea>
+    <div class="copilot-input-bar" ondragover="onCopilotDragOver(event)" ondrop="onCopilotDrop(event)">
+      <div id="copilotAttachBar" class="copilot-attach-bar" style="display:none;"></div>
+      <textarea id="copilotInput" rows="2" placeholder="吩咐 AI 操作酒馆（支持传文件/图片或 Ctrl+V 粘贴截图… Enter 发送）" onkeydown="onCopilotKeydown(event)" onpaste="onCopilotPaste(event)"></textarea>
       <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-top:6px;">
-        <span style="font-size:11px;color:var(--text-muted);">支持连续自动调用酒馆工具 · 修改实时生效</span>
-        <div style="display:flex;gap:6px;">
+        <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+          <input id="copilotFileInput" type="file" multiple accept="image/*,.txt,.md,.json,.csv,.yaml,.yml,.xml,.html,.py,.js,.log" style="display:none" onchange="onCopilotFilesSelected(this.files); this.value='';" />
+          <button class="btn sm" type="button" onclick="document.getElementById('copilotFileInput')?.click()" title="上传图片或文本/JSON/MD/角色卡文件（也支持拖拽或 Ctrl+V 粘贴图片）">📎 文件/图片</button>
+          <span style="font-size:11px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">支持识图、PNG卡与文本</span>
+        </div>
+        <div style="display:flex;gap:6px;flex-shrink:0;">
           <button id="copilotStopBtn" class="btn sm danger" style="display:none" onclick="stopCopilotStream()">⏹ 停止</button>
           <button id="copilotSendBtn" class="btn sm primary" onclick="sendCopilotMessage()">🚀 执行</button>
         </div>
@@ -389,9 +396,9 @@
 
   <div id="toast" class="toast"></div>
   <script src="/manage_actions.js?v=1"></script>
-  <script src="/api_chat.js?v=14"></script>
+  <script src="/api_chat.js?v=16"></script>
   <script src="/novel_api.js?v=4"></script>
-  <script src="/copilot_ui.js?v=8"></script>
+  <script src="/copilot_ui.js?v=10"></script>
   <script src="/onboarding.js?v=2"></script>
   <script src="/app.js?v=35"></script>
 </body>
