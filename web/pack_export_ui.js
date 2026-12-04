@@ -1,0 +1,247 @@
+/* AGY-Tavern v0.3.0 — Worldline Pack (.agypack.zip), SillyTavern PNG Export & Hardcover Story Export UI */
+
+let PENDING_PACK_IMPORT = null;
+
+function _downloadUrl(url) {
+  const a = document.createElement("a");
+  a.href = url;
+  a.style.display = "none";
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => a.remove(), 300);
+}
+
+function _downloadBase64File(b64, filename, mime) {
+  const bin = atob(b64);
+  const arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  const blob = new Blob([arr], { type: mime || "application/octet-stream" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => {
+    URL.revokeObjectURL(url);
+    a.remove();
+  }, 500);
+}
+
+function exportWorldPack(scenarioId) {
+  if (!scenarioId) return;
+  toast("📦 正在打包世界线整合包 (.agypack.zip)...");
+  _downloadUrl(`/api/pack/export?scenario_id=${encodeURIComponent(scenarioId)}`);
+}
+
+function _renderCanvasCardCoverBase64(card) {
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = 400;
+    canvas.height = 520;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return "";
+
+    // Deterministic jewel palette from card id/name
+    const seedStr = `${card.id || ""}:${card.name || ""}`;
+    let hash = 2166136261;
+    for (let i = 0; i < seedStr.length; i++) {
+      hash ^= seedStr.charCodeAt(i);
+      hash = Math.imul(hash, 16777619);
+    }
+    const hue1 = Math.abs(hash) % 360;
+    const hue2 = (hue1 + 42) % 360;
+
+    const grad = ctx.createLinearGradient(0, 0, 400, 520);
+    grad.addColorStop(0, `hsl(${hue1}, 42%, 14%)`);
+    grad.addColorStop(0.55, `hsl(${hue2}, 38%, 20%)`);
+    grad.addColorStop(1, `hsl(${(hue2 + 30) % 360}, 45%, 10%)`);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 400, 520);
+
+    // Soft halo
+    const rad = ctx.createRadialGradient(200, 190, 12, 200, 190, 170);
+    rad.addColorStop(0, `hsla(${hue2}, 75%, 72%, 0.34)`);
+    rad.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = rad;
+    ctx.fillRect(0, 0, 400, 520);
+
+    // Decorative frame
+    ctx.strokeStyle = "rgba(234,185,109,0.42)";
+    ctx.lineWidth = 2;
+    ctx.strokeRect(18, 18, 364, 484);
+    ctx.strokeStyle = "rgba(255,255,255,0.12)";
+    ctx.lineWidth = 1;
+    ctx.strokeRect(26, 26, 348, 468);
+
+    // Center 4-point star emblem
+    ctx.save();
+    ctx.translate(200, 168);
+    ctx.fillStyle = "rgba(250,242,255,0.9)";
+    ctx.beginPath();
+    for (let i = 0; i < 8; i++) {
+      const ang = (i * Math.PI) / 4;
+      const r = i % 2 === 0 ? 52 : 14;
+      const px = Math.cos(ang) * r;
+      const py = Math.sin(ang) * r;
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+
+    // Character Name
+    const name = String(card.name || card.id || "Unnamed").trim();
+    ctx.fillStyle = "#f5f4fc";
+    ctx.textAlign = "center";
+    ctx.font = name.length > 8 ? "700 28px 'Microsoft YaHei', sans-serif" : "700 36px 'Microsoft YaHei', sans-serif";
+    ctx.fillText(name.slice(0, 14), 200, 292, 330);
+
+    // Personality / subtitle
+    const sub = String(card.personality || (card.tags || []).slice(0, 3).join(" · ") || "AGY-Tavern 角色卡").trim();
+    ctx.fillStyle = "rgba(220,224,245,0.78)";
+    ctx.font = "400 15px 'Microsoft YaHei', sans-serif";
+    ctx.fillText(sub.slice(0, 24), 200, 332, 320);
+
+    // Footer badge
+    ctx.fillStyle = "rgba(234,185,109,0.86)";
+    ctx.font = "600 12px system-ui, sans-serif";
+    ctx.fillText("✦ AGY-TAVERN · SILLYTAVERN V2 CARD ✦", 200, 468);
+
+    const dataUrl = canvas.toDataURL("image/png");
+    const prefix = "data:image/png;base64,";
+    return dataUrl.startsWith(prefix) ? dataUrl.slice(prefix.length) : "";
+  } catch {
+    return "";
+  }
+}
+
+async function exportCharacterPng(charId) {
+  if (!charId) return;
+  const card = (DATA && DATA.characters || []).find(c => c.id === charId);
+  if (card && card.avatar) {
+    toast(`🖼️ 正在导出「${card.name}」的 SillyTavern PNG 角色卡...`);
+    _downloadUrl(`/api/character/export_png?id=${encodeURIComponent(charId)}`);
+    return;
+  }
+  try {
+    toast(`🖼️ 正在绘制封面并封装「${card ? card.name : charId}」的 PNG 角色卡...`);
+    const cover_base64 = card ? _renderCanvasCardCoverBase64(card) : "";
+    const res = await api("/api/character/export_png", { id: charId, cover_base64 });
+    _downloadBase64File(res.data_base64, res.filename || `${charId}_card.png`, "image/png");
+    toast(`✅ 已导出 SillyTavern V2 PNG 角色卡：${res.filename}`);
+  } catch (e) {
+    toast("导出 PNG 角色卡失败：" + e.message);
+  }
+}
+
+async function inspectAndOpenPackModal(filename, b64) {
+  const res = await api("/api/pack/inspect", { filename, data_base64: b64 });
+  const prev = res.preview;
+  PENDING_PACK_IMPORT = { filename, data_base64: b64, preview: prev };
+
+  const titleEl = document.getElementById("packModalTitle");
+  const bodyEl = document.getElementById("packModalBody");
+  const policyEl = document.getElementById("packConflictPolicy");
+  if (!titleEl || !bodyEl) return;
+
+  titleEl.textContent = `📦 世界线整合包预览：${prev.name}`;
+  const kindLabels = {
+    scenarios: "📜 剧本",
+    characters: "🪪 角色卡",
+    avatars: "🖼️ 头像",
+    lorebooks: "📖 世界书",
+    personas: "👤 玩家人设",
+    presets: "✍️ 文风预设",
+    directives: "📌 世界规则",
+  };
+
+  const sections = Object.entries(kindLabels).map(([k, label]) => {
+    const arr = (prev.items && prev.items[k]) || [];
+    if (!arr.length) return "";
+    const chips = arr.map(it =>
+      `<span class="tag ${it.conflict ? "gold" : "accent"}">${esc(it.name || it.id)}${it.conflict ? " ⚠️同名" : ""}</span>`
+    ).join("");
+    return `<div style="margin-bottom:8px;"><div style="font-size:12px;color:var(--text-muted);margin-bottom:4px;">${label}（${arr.length}）</div><div style="display:flex;flex-wrap:wrap;gap:5px;">${chips}</div></div>`;
+  }).filter(Boolean).join("");
+
+  const conflictBanner = prev.has_conflicts
+    ? `<div style="padding:8px 10px;border-radius:8px;background:rgba(234,185,109,0.14);border:1px solid rgba(234,185,109,0.4);font-size:12px;color:#f3d296;margin-bottom:10px;">
+         ⚠️ 检测到 <strong>${prev.conflicts.length}</strong> 项与本地已有资产同 ID，请在下方选择冲突处理方式。
+       </div>`
+    : `<div style="padding:8px 10px;border-radius:8px;background:rgba(90,210,157,0.12);border:1px solid rgba(90,210,157,0.35);font-size:12px;color:#8be4ba;margin-bottom:10px;">
+         ✅ 全部资产均无本地冲突，可安全一键导入！
+       </div>`;
+
+  bodyEl.innerHTML = `
+    <div style="font-size:12.5px;color:var(--text-muted);margin-bottom:8px;">
+      世界观：<strong style="color:var(--text);">${esc(prev.world)}</strong> · 包版本 v${esc(prev.pack_version)}
+    </div>
+    ${prev.summary ? `<div style="font-size:12.5px;color:#d6d9ec;background:rgba(12,14,23,0.45);padding:8px 10px;border-radius:8px;border:1px solid var(--border);margin-bottom:10px;">${esc(prev.summary)}</div>` : ""}
+    ${conflictBanner}
+    <div style="max-height:240px;overflow-y:auto;padding-right:4px;">${sections || "<div style='font-size:12px;color:var(--text-muted);'>（未检测到可安装资产）</div>"}</div>
+  `;
+  if (policyEl) policyEl.value = prev.has_conflicts ? "rename" : "skip";
+  openModal("packImportModal");
+}
+
+async function confirmPackImport() {
+  if (!PENDING_PACK_IMPORT) return;
+  const policyEl = document.getElementById("packConflictPolicy");
+  const conflict_policy = policyEl ? policyEl.value : "skip";
+  try {
+    const res = await api("/api/pack/import", {
+      data_base64: PENDING_PACK_IMPORT.data_base64,
+      conflict_policy,
+    });
+    const rep = res.report || {};
+    closeModal("packImportModal");
+    PENDING_PACK_IMPORT = null;
+    const ins = (rep.installed || []).length;
+    const ov = (rep.overwritten || []).length;
+    const sk = (rep.skipped || []).length;
+    toast(`🎉 世界线包「${rep.name || "整合包"}」导入完成：新增 ${ins} · 覆盖 ${ov} · 跳过 ${sk}`);
+    switchTab("scenarios");
+    await refresh(true);
+  } catch (e) {
+    toast("导入世界线包失败：" + e.message);
+  }
+}
+
+function openBookExportModal() {
+  const sess = DATA && DATA.active_session;
+  if (!sess) return toast("请先打开一个剧场存档再导出书稿");
+  const infoEl = document.getElementById("bookExportInfo");
+  if (infoEl) {
+    const scName = (sess.scenario && sess.scenario.name) || `${sess.character_name} · 剧场物语`;
+    infoEl.textContent = `当前存档：${scName}（分支 ${sess.active_branch} · 共 ${(sess.messages || []).length} 条记录）`;
+  }
+  openModal("bookExportModal");
+}
+
+function downloadSessionBook(format) {
+  const sess = DATA && DATA.active_session;
+  if (!sess) return toast("当前没有激活存档");
+  closeModal("bookExportModal");
+  const fmt = format === "md" ? "md" : "html";
+  toast(fmt === "html" ? "📖 正在生成离线精装 HTML 典藏书..." : "📝 正在生成 Markdown 电子书稿...");
+  _downloadUrl(`/api/session/export?format=${fmt}&session_id=${encodeURIComponent(sess.id)}`);
+}
+
+function renderActClearBanner(ac) {
+  if (!ac || typeof ac !== "object") return "";
+  const cleared = esc(ac.cleared_title || "阶段章节");
+  const nextTitle = esc(ac.next_title || "全章完结");
+  const doneCnt = Number(ac.done_count || 0);
+  const totalCnt = Number(ac.total_acts || 0);
+  const pct = totalCnt > 0 ? Math.min(100, Math.round((doneCnt / totalCnt) * 100)) : 100;
+  return `
+    <div class="act-clear-banner">
+      <div class="act-clear-kicker">🏆 ACT CLEAR · ${ac.all_done ? "全章通关" : `章节通关（${doneCnt}/${totalCnt}）`}</div>
+      <div class="act-clear-main">已完成：${cleared}</div>
+      <div class="act-clear-sub">${ac.all_done ? "✨ 这段史诗篇章已圆满落幕，可继续自由续写或导出典藏书留念" : `下一幕启程 → <strong>${nextTitle}</strong>`}</div>
+      ${totalCnt > 0 ? `<div class="act-clear-bar"><div class="act-clear-bar-fill" style="width:${pct}%"></div></div>` : ""}
+    </div>
+  `;
+}

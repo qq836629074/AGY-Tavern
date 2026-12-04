@@ -54,7 +54,7 @@ TOOL_CN_LABELS = {
 def _build_agent_system_prompt(store: TavernStore | None = None) -> str:
     """Return a strictly static system prompt so Copilot ReAct steps hit Prefix Caching."""
     _ = store
-    return f"""你是 **AGY-Tavern 酒馆全能 AI 管家**（类似 Antigravity / DSH 操控台），专门帮助玩家通过自然语言直接管理、创作、修改、操控本机酒馆的一切功能。
+    return f"""你是 **AGY-Tavern 酒馆全能 AI 管家**（类似 Antigravity 操控台），专门帮助玩家通过自然语言直接管理、创作、修改、操控本机酒馆的一切功能。
 
 ## 核心工作方式
 1. 始终使用自然、清晰、友好的中文与玩家交流。
@@ -332,13 +332,18 @@ def _prepare_agent_attachments(
                     if isinstance(card_obj, dict) and card_obj:
                         extracted_card = True
                         has_png_card = True
-                        card_json = json.dumps(card_obj, ensure_ascii=False, indent=2)
-                        if len(card_json) > max_file_chars:
-                            card_json = card_json[:max_file_chars] + "\n...(已截断)"
-                        text_blocks.append(
-                            f"【自动识别到 SillyTavern PNG 角色卡内嵌数据：{name}】\n```json\n{card_json}\n```"
-                        )
-                        total_chars += len(card_json)
+                        remain = max(0, max_total_chars - total_chars)
+                        if remain <= 0:
+                            text_blocks.append(f"【PNG 角色卡附件因超出总字数上限已省略：{name}】")
+                        else:
+                            card_json = json.dumps(card_obj, ensure_ascii=False, indent=2)
+                            cap = min(max_file_chars, remain)
+                            if len(card_json) > cap:
+                                card_json = card_json[:cap] + "\n...(已截断)"
+                            text_blocks.append(
+                                f"【自动识别到 SillyTavern PNG 角色卡内嵌数据：{name}】\n```json\n{card_json}\n```"
+                            )
+                            total_chars += len(card_json)
                 except Exception:
                     pass
             # Only send raw image bytes when it is NOT already extracted as a SillyTavern PNG card
@@ -509,8 +514,9 @@ def run_tavern_agent_stream(
         for r in executed_log[-4:]:
             obs_recap_parts.append(format_tool_observation(r["tool"], r.get("result") or {})[:1200])
         obs_recap = "\n\n".join(obs_recap_parts)
+        safe_user_msg = (user_message or "").strip() or "请查看我上传的附件并汇报处理结果。"
         summary_msgs = [
-            {"role": "user", "content": user_message.strip()},
+            {"role": "user", "content": safe_user_msg},
             {"role": "assistant", "content": f"已在后台完成以下酒馆工具操作：\n{tool_recap}"},
             {
                 "role": "user",

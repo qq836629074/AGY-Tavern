@@ -92,7 +92,8 @@ class LLMApiModeTests(unittest.TestCase):
 
     def test_profile_key_masking_and_mode_isolation(self) -> None:
         pub0 = self.mgr.get_public_config()
-        self.assertEqual(pub0["engine_mode"], "antigravity")
+        self.assertEqual(pub0["engine_mode"], "api")
+        self.assertEqual(pub0["active_profile"], "deepseek_official")
 
         pub1 = self.mgr.save_profile(
             {
@@ -1108,6 +1109,8 @@ class LLMApiModeTests(unittest.TestCase):
         )
         sess = self.store.start_session("su_xingci", session_id="ds_end_unit_sess")
         sess["lorebook_ids"] = ["ds_cache_lore"]
+        # Opt into aggressive all-lore preload to verify 100% byte-identical prefix caching
+        sess["preload_all_lore"] = True
         self.store.save_session(sess)
 
         turns = [
@@ -1291,6 +1294,347 @@ class LLMApiModeTests(unittest.TestCase):
         self.assertIn("[ACT_BRIEFING:ch04_04:full]", m3[-1]["content"])
         self.assertIn("第四章 艺展封神", m3[-1]["content"])
         self.assertIn("陈玉伯大师怒批海鸥", m3[-1]["content"])
+
+    def test_p0_network_proxy_timeout_redirect_and_max_tokens_clamp(self) -> None:
+        from unittest import mock
+        import core.llm_api as llm_mod
+
+        # 1) System proxy detection: external HTTPS uses proxy, loopback never uses proxy
+        with mock.patch("urllib.request.getproxies", return_value={"https": "http://127.0.0.1:7890"}), \
+             mock.patch("urllib.request.proxy_bypass", return_value=False):
+            self.assertTrue(llm_mod._should_use_system_proxy("https://api.openai.com/v1/chat/completions"))
+            self.assertFalse(llm_mod._should_use_system_proxy("http://127.0.0.1:11434/v1/chat/completions"))
+            self.assertFalse(llm_mod._should_use_system_proxy("http://localhost:11434/v1/chat/completions"))
+
+        # 2) TimeoutError MUST NEVER trigger a second request (prevents double billing)
+        req_count = {"n": 0}
+
+        class _TimeoutConn:
+            sock = object()
+
+            def request(self, *args, **kwargs):
+                req_count["n"] += 1
+
+            def getresponse(self):
+                raise TimeoutError("timed out")
+
+            def close(self):
+                pass
+
+        prof = {
+            "id": "t_prof",
+            "provider": "openai_compat",
+            "base_url": "https://api.example.com/v1",
+            "api_key": "sk-secret-key",
+            "model": "gpt-4o-mini",
+            "timeout": 5,
+        }
+        with mock.patch.object(llm_mod, "_should_use_system_proxy", return_value=False), \
+             mock.patch.object(llm_mod._HTTP_POOL, "acquire", return_value=(_TimeoutConn(), True)), \
+             mock.patch.object(llm_mod._HTTP_POOL, "_new_conn", side_effect=AssertionError("Must not retry on timeout")):
+            with self.assertRaises(RuntimeError) as ctx:
+                list(llm_mod.stream_llm_events(prof, "sys", [{"role": "user", "content": "hi"}]))
+            self.assertIn("超时", str(ctx.exception))
+            self.assertEqual(req_count["n"], 1)
+
+        # 3) Redirect security: block HTTPS->HTTP downgrade & strip auth headers across origins
+        captured_headers: list[dict[str, str]] = []
+
+        class _FakeResp:
+            def __init__(self, status: int, headers: dict[str, str], body: bytes = b""):
+                self.status = status
+                self.reason = "OK"
+                self._headers = headers
+                self._body = body
+                self.will_close = True
+                self._closed = False
+
+            def getheader(self, name: str, default=None):
+                for k, v in self._headers.items():
+                    if k.lower() == name.lower():
+                        return v
+                return default
+
+            def read(self):
+                self._closed = True
+                return self._body
+
+            def isclosed(self):
+                return self._closed
+
+        class _RedirectConn:
+            sock = object()
+
+            def __init__(self, responses):
+                self._responses = responses
+
+            def request(self, method, path, body=None, headers=None):
+                captured_headers.append(dict(headers or {}))
+
+            def getresponse(self):
+                return self._responses.pop(0)
+
+            def close(self):
+                pass
+
+        # 3a) HTTPS -> HTTP downgrade blocked
+        downgrade_resps = [_FakeResp(302, {"Location": "http://evil.example.com/steal"})]
+        req_down = llm_mod._build_stream_request(prof, "sys", [{"role": "user", "content": "hi"}])
+        with mock.patch.object(llm_mod, "_should_use_system_proxy", return_value=False), \
+             mock.patch.object(llm_mod._HTTP_POOL, "acquire", side_effect=lambda *a: (_RedirectConn(downgrade_resps), False)):
+            with self.assertRaises(RuntimeError) as ctx:
+                llm_mod._open_keepalive_stream(req_down, timeout=10)
+            self.assertIn("降级", str(ctx.exception))
+
+        # 3b) Cross-origin HTTPS redirect strips Authorization
+        captured_headers.clear()
+        xorigin_resps = [
+            _FakeResp(307, {"Location": "https://other-cdn.example.net/v1/chat"}),
+            _FakeResp(200, {"Content-Type": "application/json"}, b"{}"),
+        ]
+        with mock.patch.object(llm_mod, "_should_use_system_proxy", return_value=False), \
+             mock.patch.object(llm_mod._HTTP_POOL, "acquire", side_effect=lambda *a: (_RedirectConn(xorigin_resps), False)):
+            llm_mod._open_keepalive_stream(req_down, timeout=10)
+        self.assertEqual(len(captured_headers), 2)
+        self.assertTrue(any(k.lower() == "authorization" for k in captured_headers[0]))
+        self.assertFalse(any(k.lower() == "authorization" for k in captured_headers[1]))
+
+        # 4) HTTP 400 max_tokens self-echo must clamp strictly downward instead of echoing 32768
+        seen_max_tokens: list[int] = []
+
+        def _fake_open_400(req, timeout):
+            body_obj = json.loads(req.data.decode("utf-8"))
+            seen_max_tokens.append(int(body_obj["max_tokens"]))
+            if len(seen_max_tokens) == 1:
+                err_b = b'{"error":{"message":"max_tokens 32768 exceeds context window"}}'
+                return None, None, _FakeResp(400, {"Content-Type": "application/json"}, err_b)
+            ok_b = json.dumps({"choices": [{"message": {"content": "ok"}}]}).encode("utf-8")
+            return None, None, _FakeResp(200, {"Content-Type": "application/json"}, ok_b)
+
+        big_prof = dict(prof, max_tokens=32768)
+        with mock.patch.object(llm_mod, "_open_keepalive_stream", side_effect=_fake_open_400):
+            evs = list(llm_mod.stream_llm_events(big_prof, "sys", [{"role": "user", "content": "hi"}]))
+        self.assertEqual(len(seen_max_tokens), 2)
+        self.assertEqual(seen_max_tokens[0], 32768)
+        self.assertLess(seen_max_tokens[1], 32768)
+        self.assertTrue(any(k == "content" and v == "ok" for k, v in evs))
+
+    def test_p0_p1_lore_gates_swipe_no_stack_directives_grounding_and_distill_id(self) -> None:
+        from core.chapter_grounding import retrieve_chapter_excerpts
+        from core.novel_distill import _calibrate_act_chapter_ranges
+        from core.novel import NovelWorkshop
+
+        # 1) static_lore respects constant=False, delay > floor, and probability=0
+        lb = {
+            "id": "gate_lore",
+            "name": "防剧透测试书",
+            "entries": [
+                {"uid": "c1", "comment": "常驻背景", "keys": [], "content": "世界观基础规则。", "constant": True, "enabled": True, "delay": 0, "probability": 100},
+                {"uid": "k1", "comment": "隐藏真相", "keys": ["终极秘密"], "content": "反派其实是主角的哥哥。", "constant": False, "enabled": True, "delay": 0, "probability": 100},
+                {"uid": "d1", "comment": "后期解锁", "keys": [], "content": "第10层才揭晓的伏笔。", "constant": True, "enabled": True, "delay": 10, "probability": 100},
+                {"uid": "p0", "comment": "零概率禁用", "keys": [], "content": "绝不应出现的废案。", "constant": True, "enabled": True, "delay": 0, "probability": 0},
+            ],
+        }
+        (self.store.lore_dir / "gate_lore.json").write_text(json.dumps(lb, ensure_ascii=False), encoding="utf-8")
+        sess = self.store.start_session("su_xingci", session_id="gate_lore_sess")
+        sess["lorebook_ids"] = ["gate_lore"]
+        self.store.save_session(sess)
+
+        prep_def = self.store.prepare_turn("今天天气不错", session_id=sess["id"])
+        skeys = {e["entry_key"] for e in prep_def["static_lore"]}
+        self.assertIn("gate_lore:c1", skeys)
+        self.assertNotIn("gate_lore:k1", skeys)
+        self.assertNotIn("gate_lore:d1", skeys)
+        self.assertNotIn("gate_lore:p0", skeys)
+
+        # Even with preload_all_lore=True, delay > floor & probability=0 MUST stay blocked
+        sess["preload_all_lore"] = True
+        self.store.save_session(sess)
+        prep_all = self.store.prepare_turn("今天天气不错", session_id=sess["id"])
+        skeys_all = {e["entry_key"] for e in prep_all["static_lore"]}
+        self.assertIn("gate_lore:c1", skeys_all)
+        self.assertIn("gate_lore:k1", skeys_all)
+        self.assertNotIn("gate_lore:d1", skeys_all)
+        self.assertNotIn("gate_lore:p0", skeys_all)
+
+        # 2) Repeated Swipe MUST NOT stack affection_delta and MUST update parent user api_content
+        self.store.commit_turn(
+            user_input="送她一杯热拿铁",
+            assistant_reply="版本一回复",
+            state_patch={"affection_delta": 5},
+            session_id=sess["id"],
+            user_api_content="OLD_API_CTX",
+        )
+        s_after_1 = self.store.get_session(session_id=sess["id"])
+        aff_after_1 = self.store.current_head(s_after_1)["state"]["affection"]
+
+        self.store.commit_turn(
+            user_input="送她一杯热拿铁",
+            assistant_reply="版本二回复",
+            state_patch={"affection_delta": 5},
+            session_id=sess["id"],
+            as_swipe=True,
+            user_api_content="NEW_SWIPE_API_CTX",
+        )
+        s_after_sw = self.store.get_session(session_id=sess["id"])
+        head_sw = self.store.current_head(s_after_sw)
+        self.assertEqual(head_sw["state"]["affection"], aff_after_1)
+        parent_u = s_after_sw["nodes"][head_sw["parent"]]
+        self.assertEqual(parent_u["api_content"], "NEW_SWIPE_API_CTX")
+
+        # 3) Deleted built-in directive must NOT resurrect; user-edited directive content must NOT be overwritten
+        def_path = self.store.data_dir / "directives.default.json"
+        def_path.write_text(
+            json.dumps(
+                [
+                    {"id": "d_del", "title": "将被删除", "content": "原内容", "scope": "global", "enabled": True, "order": 1, "updated_at": "2026-01-01T00:00:00"},
+                    {"id": "d_edit", "title": "将被手改", "content": "原内容", "scope": "global", "enabled": True, "order": 2, "updated_at": "2026-01-01T00:00:00"},
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        self.store.directives_path.unlink(missing_ok=True)
+        store_r1 = TavernStore(self.sb)
+        self.assertTrue(store_r1.delete_directive("d_del"))
+        store_r1.upsert_directive(title="用户定制", content="用户手写正文", dir_id="d_edit")
+
+        # Bump default updated_at and re-init store
+        def_path.write_text(
+            json.dumps(
+                [
+                    {"id": "d_del", "title": "新版", "content": "新版内容", "scope": "global", "enabled": True, "order": 1, "updated_at": "2026-12-31T00:00:00"},
+                    {"id": "d_edit", "title": "新版", "content": "新版内容", "scope": "global", "enabled": True, "order": 2, "updated_at": "2026-12-31T00:00:00"},
+                ],
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        store_r2 = TavernStore(self.sb)
+        dirs_r2 = {d["id"]: d for d in store_r2.list_directives()}
+        self.assertNotIn("d_del", dirs_r2)
+        self.assertEqual(dirs_r2["d_edit"]["content"], "用户手写正文")
+
+        # 4) Cross-chapter balanced grounding quota must NOT let Ch.1 starve Ch.2 & Ch.3
+        long_ch1 = ("第一章开场" + "甲乙丙丁戊己庚辛" * 160)
+        long_ch2 = ("第二章中段" + "子丑寅卯辰巳午未" * 160)
+        long_ch3 = ("第三章高潮" + "天地玄黄宇宙洪荒" * 160)
+        novel_txt = f"第一章 序幕\n{long_ch1}\n\n第二章 推进\n{long_ch2}\n\n第三章 高潮\n{long_ch3}\n"
+        nw = NovelWorkshop(self.sb)
+        man = nw.import_novel_bytes("quota_test.txt", novel_txt.encode("utf-8"))
+        res_g = retrieve_chapter_excerpts(self.sb, man["id"], 1, 3, "高潮", budget_chars=1200, prefer_full=False)
+        self.assertIsNotNone(res_g)
+        covered_chs = {ex["chapter"] for ex in res_g["excerpts"]}
+        self.assertEqual(covered_chs, {1, 2, 3})
+
+        # 5) Distill calibration preserves precise chapter range from title when act id is empty
+        calibrated = _calibrate_act_chapter_ranges(
+            [
+                {"id": "", "title": "第1-3章 · 破局开端", "goal": "开端"},
+                {"id": "ch04_10", "title": "第4-10章 · 发展", "goal": "发展"},
+            ],
+            start_ch=1,
+            end_ch=20,
+        )
+        self.assertEqual(calibrated[0]["id"], "ch01_03")
+        self.assertEqual(calibrated[1]["id"], "ch04_10")
+
+    def test_dynamic_lore_window_dedup_in_precise_mode(self) -> None:
+        from core.llm_api import build_chat_messages
+
+        lb = {
+            "id": "lb_dedup_test",
+            "name": "窗口去重测试世界书",
+            "entries": [
+                {
+                    "uid": 1,
+                    "comment": "常驻底色",
+                    "keys": [],
+                    "constant": True,
+                    "enabled": True,
+                    "content": "这是常驻世界观说明。",
+                    "priority": 100,
+                },
+                {
+                    "uid": 2,
+                    "comment": "龙脉秘闻",
+                    "keys": ["龙脉"],
+                    "constant": False,
+                    "enabled": True,
+                    "sticky": 4,
+                    "content": "龙脉深藏于北境冰川之下，每隔百年潮汐涌动一次。" * 6,
+                    "priority": 90,
+                },
+                {
+                    "uid": 3,
+                    "comment": "星塔暗门",
+                    "keys": ["星塔暗门"],
+                    "constant": False,
+                    "enabled": True,
+                    "sticky": 3,
+                    "content": "星塔三层书架后藏有一道仅在月食开启的青铜暗门。",
+                    "priority": 80,
+                },
+            ],
+        }
+        (self.store.data_dir / "lorebooks" / "lb_dedup_test.json").write_text(
+            json.dumps(lb, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+        cfg = self.store.get_config()
+        cfg["preload_all_lore"] = False
+        self.store.save_config(cfg)
+        sess = self.store.start_session(
+            char_id="su_xingci",
+            lorebook_ids=["lb_dedup_test"],
+            session_id="dedup_precise_sess",
+        )
+
+        # Turn 1 triggers "龙脉秘闻"
+        p1 = self.store.prepare_turn("我们去调查龙脉的异动吧。", session_id=sess["id"], recent_turns=16)
+        self.assertFalse(p1.get("preload_all_lore"))
+        sp1, m1 = build_chat_messages(p1, "我们去调查龙脉的异动吧。", enable_meta_sync=True)
+        self.assertIn("- [龙脉秘闻] ", m1[-1]["content"])
+        self.assertNotIn("- [星塔暗门] ", m1[-1]["content"])
+
+        raw_a1 = '苏星辞展开地图指向北境。\n<tavern_meta>{"choices":["A. 前往冰川","B. 查资料","C. 休整"]}</tavern_meta>'
+        self.store.commit_turn(
+            user_input="我们去调查龙脉的异动吧。",
+            assistant_reply="苏星辞展开地图指向北境。",
+            session_id=sess["id"],
+            prep=p1,
+            user_api_content=m1[-1]["content"],
+            assistant_api_content=raw_a1,
+        )
+
+        # Turn 2: "龙脉秘闻" is still sticky/re-matched in prep["triggered_lore"], while "星塔暗门" newly triggers
+        p2 = self.store.prepare_turn("先去确认星塔暗门的机关。", session_id=sess["id"], recent_turns=16)
+        trig_comments = {e["comment"] for e in (p2.get("triggered_lore") or [])}
+        self.assertIn("龙脉秘闻", trig_comments)
+        self.assertIn("星塔暗门", trig_comments)
+
+        sp2, m2 = build_chat_messages(p2, "先去确认星塔暗门的机关。", enable_meta_sync=True)
+        self.assertEqual(sp1, sp2)
+        self.assertEqual(m2[: len(m1)], m1)
+        # Turn 2 <turn_context> MUST deduplicate already-injected "龙脉秘闻", while still injecting new "星塔暗门"
+        self.assertNotIn("- [龙脉秘闻] ", m2[-1]["content"])
+        self.assertIn("- [星塔暗门] ", m2[-1]["content"])
+
+        # Turn 3: neither is new -> no duplicate lore section at all
+        raw_a2 = '我们在书架后摸到了青铜锁孔。\n<tavern_meta>{"choices":["A. 转动","B. 观察","C. 撤退"]}</tavern_meta>'
+        self.store.commit_turn(
+            user_input="先去确认星塔暗门的机关。",
+            assistant_reply="我们在书架后摸到了青铜锁孔。",
+            session_id=sess["id"],
+            prep=p2,
+            user_api_content=m2[-1]["content"],
+            assistant_api_content=raw_a2,
+        )
+        p3 = self.store.prepare_turn("我凑近观察锁孔上的星纹。", session_id=sess["id"], recent_turns=16)
+        _, m3 = build_chat_messages(p3, "我凑近观察锁孔上的星纹。", enable_meta_sync=True)
+        self.assertNotIn("- [龙脉秘闻] ", m3[-1]["content"])
+        self.assertNotIn("- [星塔暗门] ", m3[-1]["content"])
+        self.assertNotIn("本轮命中的世界书词条", m3[-1]["content"])
 
 
 if __name__ == "__main__":

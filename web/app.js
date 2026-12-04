@@ -227,6 +227,9 @@ function renderAll(opts = {}) {
 
   const shouldPinBottom = ACTIVE_TAB === "stage" && !opts.fromTabSwitch && (isFirstStageLoad || (hasNewFloor && snap.viewWasNearBottom));
   restoreScrollState(snap, { scrollToBottom: shouldPinBottom });
+  if (typeof syncAmbianceWithSession === "function") syncAmbianceWithSession();
+  if (typeof syncOpenAvatarStudioPreview === "function") syncOpenAvatarStudioPreview();
+  if (typeof maybeAutoReadLatestFloor === "function") maybeAutoReadLatestFloor(DATA.active_session);
   if (typeof maybeAutoStartOnboarding === "function") maybeAutoStartOnboarding();
 }
 
@@ -236,6 +239,7 @@ function renderTopbar() {
   const sess = DATA.active_session;
 
   if (ACTIVE_TAB === "stage" && sess) {
+    bar.classList.add("stage-topbar");
     const branchOpts = Object.entries(sess.branches)
       .map(([b, fl]) => `<option value="${esc(b)}" ${b === sess.active_branch ? "selected" : ""}>🌿 ${esc(b)} (F${fl})</option>`)
       .join("");
@@ -243,27 +247,38 @@ function renderTopbar() {
       .map(p => `<option value="${esc(p.id)}" ${p.id === sess.preset_id ? "selected" : ""}>✍️ ${esc(p.name)}</option>`)
       .join("");
     const personaOpts = (DATA.personas || [])
-      .map(p => `<option value="${esc(p.id)}" ${p.id === sess.persona_id ? "selected" : ""}>👤 ${esc(p.name)}${p.world ? ` (${esc(p.world)})` : ""}</option>`)
+      .map(p => `<option value="${esc(p.id)}" ${p.id === sess.persona_id ? "selected" : ""}>👤 ${esc(p.name)}${p.world ? ` · ${esc(p.world)}` : ""}</option>`)
       .join("");
     bar.innerHTML = `
-      <div class="topbar-left">
-        <strong>✦ ${esc(sess.character_name)}</strong>
-        <span class="pill">F${sess.current_floor}</span>
-        <select onchange="checkoutBranch(this.value)">${branchOpts}</select>
-        <button class="btn sm" onclick="forkBranchPrompt()">＋ 分支</button>
+      <div class="topbar-row">
+        <div class="topbar-title-group">
+          <strong class="topbar-title" title="${esc(sess.character_name)}">✦ ${esc(sess.character_name)}</strong>
+          <span class="pill" style="flex-shrink:0;">F${sess.current_floor}</span>
+        </div>
+        <div class="topbar-actions-group">
+          <select class="topbar-sel branch-sel" title="切换时间线分支" onchange="checkoutBranch(this.value)">${branchOpts}</select>
+          <button class="btn sm" onclick="forkBranchPrompt()">＋ 分支</button>
+          <button class="btn sm primary" onclick="saveSlotPrompt()">💾 SL 存档</button>
+        </div>
       </div>
-      <div class="topbar-right">
-        <button class="btn sm ${sess.dice_enabled ? "primary" : ""}" title="控制后台引擎是否开启自动 d100 掷骰检定（默认关闭；开启后由 AI 在后台自动投骰并公示结果）" onclick="toggleDiceMode(${!sess.dice_enabled})">🎲 掷骰:${sess.dice_enabled ? "开" : "关"}</button>
-        <button class="btn sm" title="管理全局与本世界长期导演准则" onclick="switchTab('directives')">📌 规则(${sess.active_directive_count ?? 0})</button>
-        <select title="切换当前剧场玩家人设（同步对应世界书）" onchange="selectPersona(this.value, true)">${personaOpts}</select>
-        <select onchange="changePreset(this.value)">${presetOpts}</select>
-        <button class="btn sm primary" onclick="saveSlotPrompt()">💾 SL 存档</button>
+      <div class="topbar-row secondary">
+        <div class="topbar-selects-group">
+          <select class="topbar-sel persona-sel" title="切换当前剧场玩家人设（同步对应世界书）" onchange="selectPersona(this.value, true)">${personaOpts}</select>
+          <select class="topbar-sel preset-sel" title="切换文风预设" onchange="changePreset(this.value)">${presetOpts}</select>
+        </div>
+        <div class="topbar-tools-group">
+          <button class="btn sm ${sess.dice_enabled ? "primary" : ""}" title="控制后台引擎是否开启自动 d100 掷骰检定（默认关闭；开启后由 AI 在后台自动投骰并公示结果）" onclick="toggleDiceMode(${!sess.dice_enabled})">🎲 掷骰:${sess.dice_enabled ? "开" : "关"}</button>
+          <button class="btn sm" title="管理全局与本世界长期导演准则" onclick="switchTab('directives')">📌 规则(${sess.active_directive_count ?? 0})</button>
+          <button class="btn sm" title="环境天气粒子氛围与 Web Speech 语音朗读设置" onclick="openImmersionModal()">✨ 氛围</button>
+          <button class="btn sm" title="将当前分支导出为离线精装 HTML 电子书或 Markdown 书稿" onclick="openBookExportModal()">📖 导出书</button>
+        </div>
       </div>
     `;
     anBar.style.display = "flex";
     const anInput = document.getElementById("anInput");
     if (document.activeElement !== anInput) anInput.value = sess.author_note || "";
   } else {
+    bar.classList.remove("stage-topbar");
     anBar.style.display = "none";
     const titles = {
       stage: "🎭 剧场大厅",
@@ -338,9 +353,13 @@ function renderStage(opts = {}) {
       ${expandBar}
       ${msgs.map((m, idx) => {
         const isLast = idx === msgs.length - 1;
-        const avatarHtml = m.role === "assistant" && sess.character_avatar
-          ? `<img class="avatar" src="${esc(sess.character_avatar)}" />`
-          : `<div class="avatar">${m.role === "assistant" ? "✦" : "👤"}</div>`;
+        const avatarHtml = m.role === "assistant"
+          ? (sess.character_avatar
+              ? `<img class="avatar" style="cursor:pointer;" title="点击更换或 AI 生成角色头像" onclick="openAvatarStudio('character','${escJs(sess.character_id)}','${escJs(sess.character_name)}','${escJs(sess.character_avatar)}')" src="${esc(sess.character_avatar)}" />`
+              : `<div class="avatar" style="cursor:pointer;" title="点击上传或 AI 生成角色头像" onclick="openAvatarStudio('character','${escJs(sess.character_id)}','${escJs(sess.character_name)}','')">✦</div>`)
+          : (sess.persona_avatar
+              ? `<img class="avatar" style="cursor:pointer;" title="点击更换或 AI 生成主角头像" onclick="openAvatarStudio('persona','${escJs(sess.persona_id)}','${escJs(sess.persona_name)}','${escJs(sess.persona_avatar)}')" src="${esc(sess.persona_avatar)}" />`
+              : `<div class="avatar" style="cursor:pointer;" title="点击上传或 AI 生成主角头像" onclick="openAvatarStudio('persona','${escJs(sess.persona_id)}','${escJs(sess.persona_name)}','')">👤</div>`);
         const apiOnNow = typeof isApiMode === "function" && isApiMode();
         const swipeCtrl = isLast && m.role === "assistant"
           ? `${m.swipe_count > 1
@@ -413,29 +432,25 @@ function renderStage(opts = {}) {
                </div>
              </div>`
           : "";
+        const eventBadgesStr = [npcBadges, rmNpcBadges, compBadges, marryBadges, childBadges, affBadges, checkBadge].filter(Boolean).join("");
         return `
           <article class="msg-card ${m.role}">
             <div class="msg-head">
               <div class="msg-speaker">
                 ${avatarHtml}
-                <span>${esc(m.speaker)}</span>
-                <span class="tag">F${m.floor}</span>
+                <span class="msg-speaker-name" title="${esc(m.speaker)}">${esc(m.speaker)}</span>
+                <span class="tag" style="flex-shrink:0;white-space:nowrap;">F${m.floor}</span>
                 ${summaryBadge}
-                ${npcBadges}
-                ${rmNpcBadges}
-                ${compBadges}
-                ${marryBadges}
-                ${childBadges}
-                ${affBadges}
-                ${checkBadge}
               </div>
               <div class="msg-actions">
                 ${swipeCtrl}
+                ${m.role === "assistant" && typeof speakFloor === "function" ? `<button class="btn sm ${typeof TTS_SPEAKING_FLOOR !== "undefined" && TTS_SPEAKING_FLOOR === m.floor ? "primary" : ""}" data-tts-floor="${m.floor}" title="使用浏览器原生语音分句朗读本楼剧情" onclick="speakFloor(${m.floor})">${typeof TTS_SPEAKING_FLOOR !== "undefined" && TTS_SPEAKING_FLOOR === m.floor ? "⏹ 停止" : "🔊 朗读"}</button>` : ""}
                 <button class="btn sm" onclick="startEditFloor(${m.floor})">✏️ 编辑</button>
                 <button class="btn sm" onclick="forkFromFloor(${m.floor})">🌿 分支</button>
                 <button class="btn sm" onclick="rewindToFloor(${m.floor})">⏪ 回溯</button>
               </div>
             </div>
+            ${eventBadgesStr ? `<div class="msg-meta-badges">${eventBadgesStr}</div>` : ""}
             ${EDITING_FLOOR === m.floor
               ? `<div style="display:flex;flex-direction:column;gap:8px;">
                    <textarea id="editBox_${m.floor}" rows="5" style="width:100%;line-height:1.65;">${esc(m.content)}</textarea>
@@ -444,7 +459,8 @@ function renderStage(opts = {}) {
                      <button class="btn sm primary" onclick="saveEditFloor(${m.floor})">保存修改</button>
                    </div>
                  </div>`
-              : `<div class="msg-body">${apiOnNow && m.role === "assistant" && typeof renderRichProse === "function" ? renderRichProse(m.content) : esc(m.content)}</div>`}
+              : `<div class="msg-body">${m.role === "assistant" && typeof renderRichProse === "function" ? renderRichProse(m.content) : esc(m.content)}</div>`}
+            ${m.act_clear && typeof renderActClearBanner === "function" ? renderActClearBanner(m.act_clear) : ""}
             ${inlineChoicesHtml}
             ${loreTags}
             ${usageFooterHtml}
@@ -779,8 +795,8 @@ function renderInspector(opts = {}) {
           <h3><span>📜 当前剧本：${esc(sc.name)}</span></h3>
           ${grNovel ? `
             <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;padding:5px 8px;border-radius:8px;background:rgba(155,135,245,0.08);border:1px solid var(--border);font-size:11.5px;">
-              <span title="每进入新幕的首轮一次性载入当前幕原著正文，同幕后续轮次自动走前缀缓存不重复计费" style="color:var(--text-muted);">📖 原著细节</span>
-              <select style="padding:2px 6px;font-size:11px;" onchange="setChapterGrounding(this.value)">
+              <span title="每进入新幕的首轮一次性载入当前幕原著正文，同幕后续轮次自动走前缀缓存不重复计费" style="color:var(--text-muted);white-space:nowrap;flex-shrink:0;">📖 原著细节</span>
+              <select style="padding:2px 6px;font-size:11px;min-width:0;max-width:165px;" onchange="setChapterGrounding(this.value)">
                 <option value="full" ${grLevel === "full" ? "selected" : ""}>整幕原文 (推荐·幕首一次)</option>
                 <option value="rich" ${grLevel === "rich" ? "selected" : ""}>丰富 (~6000字)</option>
                 <option value="compact" ${grLevel === "compact" ? "selected" : ""}>精简 (~3000字)</option>
@@ -1036,6 +1052,7 @@ function renderCodex() {
         <button class="codex-subtab pink ${CODEX_SUBTAB === "companions" ? "active" : ""}" onclick="CODEX_SUBTAB='companions';renderCodex()">💞 伙伴栏 (${companions.length})</button>
         <button class="codex-subtab ${CODEX_SUBTAB === "offspring" ? "active" : ""}" style="${CODEX_SUBTAB === "offspring" ? "border-color:var(--gold);background:rgba(234,185,109,0.16);" : ""}" onclick="CODEX_SUBTAB='offspring';renderCodex()">👶 子嗣栏 (${offspring.length})</button>
         <button class="codex-subtab ${CODEX_SUBTAB === "characters" ? "active" : ""}" onclick="CODEX_SUBTAB='characters';renderCodex()">👥 角色栏 (${characters.length})</button>
+        <button class="codex-subtab ${CODEX_SUBTAB === "graph" ? "active" : ""}" style="${CODEX_SUBTAB === "graph" ? "border-color:var(--accent);background:rgba(155,135,245,0.2);" : ""}" onclick="CODEX_SUBTAB='graph';renderCodex()">🕸️ 关系星图</button>
       </div>
       <div style="display:flex;align-items:center;gap:6px;font-size:12px;">
         <span style="color:var(--text-muted);">世界观自适应模板：</span>
@@ -1044,12 +1061,32 @@ function renderCodex() {
     </div>
   `;
 
+  if (CODEX_SUBTAB === "graph" && typeof renderCodexStarGraph === "function") {
+    renderCodexStarGraph(sess, subtabsHtml);
+    return;
+  }
+
   if (CODEX_SUBTAB === "player") {
     body.innerHTML = `
       ${subtabsHtml}
       <div class="codex-grid">
         <div class="codex-card">
-          <div class="codex-sec-title gold"><span>👤 基本信息</span><button class="btn sm" onclick="openPlayerEditModal()">✏️ 编辑</button></div>
+          <div class="codex-sec-title gold">
+            <span>👤 基本信息</span>
+            <div style="display:flex;gap:5px;">
+              <button class="btn sm" onclick="openAvatarStudio('persona','${escJs(sess.persona_id)}','${escJs(pb.name || sess.persona_name)}','${escJs(sess.persona_avatar || "")}')">🎨 头像</button>
+              <button class="btn sm" onclick="openPlayerEditModal()">✏️ 编辑</button>
+            </div>
+          </div>
+          <div style="display:flex;gap:12px;align-items:center;margin-bottom:4px;">
+            ${sess.persona_avatar
+              ? `<img class="avatar" style="width:52px;height:52px;border-radius:12px;cursor:pointer;" title="点击更换主角头像" onclick="openAvatarStudio('persona','${escJs(sess.persona_id)}','${escJs(pb.name || sess.persona_name)}','${escJs(sess.persona_avatar)}')" src="${esc(sess.persona_avatar)}" />`
+              : `<div class="avatar" style="width:52px;height:52px;border-radius:12px;font-size:20px;cursor:pointer;" title="点击上传或 AI 生成主角头像" onclick="openAvatarStudio('persona','${escJs(sess.persona_id)}','${escJs(pb.name || sess.persona_name)}','')">👤</div>`}
+            <div style="min-width:0;">
+              <div style="font-size:15px;font-weight:700;">${esc(pb.name || sess.persona_name)}</div>
+              <div style="font-size:11.5px;color:var(--text-muted);">${esc(pb.title || pb.faction || "玩家主角")}</div>
+            </div>
+          </div>
           <div class="codex-sec codex-kv">
             <div><span style="color:var(--text-muted)">${esc(PL.name)}：</span><strong>${esc(pb.name || sess.persona_name)}</strong></div>
             <div><span style="color:var(--text-muted)">${esc(PL.title)}：</span>${fmtField(pb.title)}</div>
@@ -1135,10 +1172,15 @@ function renderCodex() {
         const isMarried = Boolean(rel.married);
         return `
           <div class="codex-card ${isCompTab ? "companion" : ""}" style="${isKidTab ? "border-color:rgba(234,185,109,0.5);" : ""}">
-            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
-              <div>
-                <div style="font-size:16px;font-weight:700;">${isKidTab ? "👶" : (isMarried ? "💍" : (isCompTab ? "💞" : "👤"))} ${esc(ent.name)}</div>
-                <div style="font-size:11.5px;color:var(--text-muted);">${esc(isKidTab ? `双亲：主角 × ${ent.parent_name || "伴侣"} · ${ent.age_stage || "幼年期"}` : (ent.role || "身份待探明"))} · ${isKidTab ? "诞生" : "初遇"} F${ent.first_floor ?? "?"}</div>
+            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;">
+              <div style="display:flex;gap:10px;align-items:center;min-width:0;">
+                ${ent.avatar
+                  ? `<img class="avatar" style="width:46px;height:46px;border-radius:11px;cursor:pointer;flex-shrink:0;" title="点击更换或 AI 生成头像" onclick="openAvatarStudio('entity','${escJs(ent.id)}','${escJs(ent.name)}','${escJs(ent.avatar)}')" src="${esc(ent.avatar)}" />`
+                  : `<div class="avatar" style="width:46px;height:46px;border-radius:11px;font-size:18px;cursor:pointer;flex-shrink:0;" title="点击上传或 AI 生成头像" onclick="openAvatarStudio('entity','${escJs(ent.id)}','${escJs(ent.name)}','')">${esc(String(ent.name || "?").trim().slice(0, 1))}</div>`}
+                <div style="min-width:0;">
+                  <div style="font-size:16px;font-weight:700;">${isKidTab ? "👶" : (isMarried ? "💍" : (isCompTab ? "💞" : "👤"))} ${esc(ent.name)}</div>
+                  <div style="font-size:11.5px;color:var(--text-muted);">${esc(isKidTab ? `双亲：主角 × ${ent.parent_name || "伴侣"} · ${ent.age_stage || "幼年期"}` : (ent.role || "身份待探明"))} · ${isKidTab ? "诞生" : "初遇"} F${ent.first_floor ?? "?"}</div>
+                </div>
               </div>
               <div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;">
                 ${isMarried ? `<span class="tag gold">💍 配偶</span>` : `<span class="tag ${isCompTab ? "accent" : (isKidTab ? "gold" : "")}">${esc(isKidTab ? (ent.age_stage || "幼年期") : (isCompTab ? (rel.bond || ent.attitude || "伙伴") : (ent.attitude || "初识")))}</span>`}
@@ -1213,6 +1255,7 @@ function renderCodex() {
                   : `<button class="btn sm primary" onclick="marryPartner('${escJs(ent.id)}','${escJs(ent.name)}')">💍 缔结誓约</button>`}
                 <button class="btn sm" onclick="changeEntityTier('${escJs(ent.id)}','character')">↩ 移回角色栏</button>
               ` : (isKidTab ? "" : `<button class="btn sm primary" onclick="changeEntityTier('${escJs(ent.id)}','companion')">💞 升为伙伴</button>`)}
+              <button class="btn sm" onclick="openAvatarStudio('entity','${escJs(ent.id)}','${escJs(ent.name)}','${escJs(ent.avatar || "")}')">🎨 头像</button>
               <button class="btn sm" onclick="openEntityEditModal('${escJs(ent.id)}')">✏️ 编辑</button>
               ${ent.promoted_card_id
                 ? `<span class="tag accent">✓ 已转正角色卡</span>`
@@ -1406,7 +1449,7 @@ function renderNovels() {
     body.innerHTML = `
       <div class="empty-state">
         <h2>📚 小说蒸馏工坊还是空的喔～</h2>
-        <p style="max-width:520px;line-height:1.7;margin-bottom:16px;">
+        <p>
           直接把任何原创小说或网文的 <strong>.txt 文件</strong>拖到左下角（或点击下方按钮）！<br/>
           本地 Python 会以 <strong>0 Token</strong> 自动解决 GBK/UTF-8 编码乱码、按章切分并估算字数与 Token；你可以按卷分批勾选（如先蒸馏前 20 章，玩到后面再增量追加），一键生成指令发给 Antigravity 自动产出 <strong>世界卡 + 世界书 + 主线剧本 + 玩家人设</strong>！
         </p>
@@ -1594,6 +1637,7 @@ function renderScenarios() {
             <div style="display:flex;gap:8px;margin-top:auto;padding-top:6px;align-items:center;">
               <select id="scStartAct_${esc(sc.id)}" style="flex:1;min-width:0;" title="选择起始章节">${actOpts}</select>
               <button class="btn primary" style="flex-shrink:0;" onclick="startScenario('${escJs(sc.id)}')">▶ 开始主线</button>
+              <button class="btn sm" style="flex-shrink:0;" title="一键打包导出为 .agypack.zip 世界线整合包（含关联角色/世界书/人设/规则）" onclick="exportWorldPack('${escJs(sc.id)}')">📦</button>
               <button class="btn sm danger" style="flex-shrink:0;" title="删除剧本" onclick="deleteScenarioItem('${escJs(sc.id)}','${escJs(sc.name)}')">🗑️</button>
             </div>
           </div>
@@ -1694,8 +1738,8 @@ function renderCharacters() {
       ${chars.map(c => {
         const isWorldCard = (c.tags || []).includes("世界卡");
         const av = c.avatar
-          ? `<img class="avatar" style="width:52px;height:52px;border-radius:12px" src="${esc(c.avatar)}" />`
-          : `<div class="avatar" style="width:52px;height:52px;border-radius:12px;font-size:22px">${isWorldCard ? "🌍" : "✦"}</div>`;
+          ? `<img class="avatar" style="width:52px;height:52px;border-radius:12px;cursor:pointer;" title="点击上传或 AI 生成头像" onclick="openAvatarStudio('character','${escJs(c.id)}','${escJs(c.name)}','${escJs(c.avatar)}')" src="${esc(c.avatar)}" />`
+          : `<div class="avatar" style="width:52px;height:52px;border-radius:12px;font-size:22px;cursor:pointer;" title="点击上传或 AI 生成头像" onclick="openAvatarStudio('character','${escJs(c.id)}','${escJs(c.name)}','')">${isWorldCard ? "🌍" : "✦"}</div>`;
         const gList = [c.first_mes, ...(c.alternate_greetings || [])];
         const gOpts = gList
           .map((txt, i) => {
@@ -1723,6 +1767,8 @@ function renderCharacters() {
             <div style="display:flex;gap:8px;margin-top:auto;padding-top:4px;align-items:center;">
               <select id="greet_${esc(c.id)}" style="flex:1;min-width:0;" onchange="updateGreetPreview('${escJs(c.id)}', this.value)">${gOpts}</select>
               <button class="btn primary" style="flex-shrink:0;" onclick="startWithChar('${escJs(c.id)}')">▶ 开局</button>
+              <button class="btn sm" style="flex-shrink:0;" title="上传本地头像或 AI 一键生成角色头像" onclick="openAvatarStudio('character','${escJs(c.id)}','${escJs(c.name)}','${escJs(c.avatar || "")}')">🎨</button>
+              <button class="btn sm" style="flex-shrink:0;" title="导出 SillyTavern V2 PNG 角色卡图片" onclick="exportCharacterPng('${escJs(c.id)}')">🖼️</button>
               <button class="btn sm danger" style="flex-shrink:0;" title="删除角色卡" onclick="deleteCharacterItem('${escJs(c.id)}','${escJs(c.name)}')">🗑️</button>
             </div>
           </div>
@@ -1735,7 +1781,47 @@ function renderCharacters() {
 function renderLorebooks() {
   const body = document.getElementById("viewBody");
   const books = DATA.lorebooks || [];
+  const cfgPreload = Boolean(DATA.config && DATA.config.preload_all_lore);
+  const sess = DATA.active_session;
+  const sessPreload = sess ? sess.preload_all_lore : null;
+  const effectivePreload = (sessPreload === true || sessPreload === false) ? sessPreload : cfgPreload;
+  const sessSelVal = sessPreload === true ? "true" : (sessPreload === false ? "false" : "inherit");
+
   body.innerHTML = `
+    <div class="panel-box" style="margin-bottom:14px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
+        <h3 style="margin:0;"><span>🧠 世界书加载策略（全局默认）</span></h3>
+        <span class="tag ${effectivePreload ? "gold" : "green"}">
+          当前生效：${effectivePreload ? "⚡ 全量预载 · 极限省流" : "🛡️ 精准触发 · 防剧透"}${sess && (sessPreload === true || sessPreload === false) ? "（本局单独覆写）" : ""}
+        </span>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
+        <div onclick="setLorePreloadMode(false, 'global')" style="cursor:pointer;padding:10px 12px;border-radius:10px;border:1px solid ${!cfgPreload ? "var(--accent)" : "var(--border)"};background:${!cfgPreload ? "rgba(139,124,255,0.12)" : "rgba(12,14,23,0.4)"};transition:border-color 0.15s;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+            <strong style="font-size:13px;">🛡️ 精准触发 · 防剧透（默认推荐）</strong>
+            ${!cfgPreload ? `<span class="tag green">已启用</span>` : `<span class="tag">点击切换</span>`}
+          </div>
+          <div style="font-size:11.5px;color:var(--text-muted);line-height:1.55;">仅常驻（Constant）词条进静态缓存；其余词条严格按关键词、次级限定、延迟楼层与冷却动态触发，防悬疑/后期设定剧透，并减少每轮干扰噪声。</div>
+        </div>
+        <div onclick="setLorePreloadMode(true, 'global')" style="cursor:pointer;padding:10px 12px;border-radius:10px;border:1px solid ${cfgPreload ? "var(--gold, #eab96d)" : "var(--border)"};background:${cfgPreload ? "rgba(234,185,109,0.12)" : "rgba(12,14,23,0.4)"};transition:border-color 0.15s;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+            <strong style="font-size:13px;">⚡ 全量预载 · 极限省流</strong>
+            ${cfgPreload ? `<span class="tag gold">已启用</span>` : `<span class="tag">点击切换</span>`}
+          </div>
+          <div style="font-size:11.5px;color:var(--text-muted);line-height:1.55;">将 24,000 字内已解锁的词条提前装入系统静态缓存，追求 95%+ 前缀缓存命中率且无漏触发风险；适合纯世界观百科、不涉及隐藏剧透的大长篇。</div>
+        </div>
+      </div>
+      ${sess ? `
+        <div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:12px;">
+          <span style="color:var(--text-muted);">当前存档「<strong style="color:var(--text);">${esc(sess.character_name || sess.id)}</strong>」单独覆写（不影响其他存档）：</span>
+          <select onchange="setLorePreloadMode(this.value === 'inherit' ? null : (this.value === 'true'), 'session')" style="max-width:240px;">
+            <option value="inherit" ${sessSelVal === "inherit" ? "selected" : ""}>跟随全局（当前为${cfgPreload ? "全量预载" : "精准防剧透"}）</option>
+            <option value="false" ${sessSelVal === "false" ? "selected" : ""}>🛡️ 仅本局：精准触发 · 防剧透</option>
+            <option value="true" ${sessSelVal === "true" ? "selected" : ""}>⚡ 仅本局：全量预载 · 极限省流</option>
+          </select>
+        </div>
+      ` : ""}
+    </div>
     <div class="panel-box" style="margin-bottom:16px;">
       <h3><span>🧪 世界书触发模拟器（测试关键词 / 次级限定 / 递归联动）</span></h3>
       <div style="display:flex;gap:8px;">
@@ -1797,10 +1883,15 @@ function renderSettings() {
             const boundPreset = p.default_preset ? `<span class="tag gold">✍️ ${esc(presetNameMap[p.default_preset] || p.default_preset)}</span>` : "";
             return `
               <div class="char-tile" style="${isActive ? "border-color:var(--accent);box-shadow:0 0 0 1px var(--accent);" : ""}">
-                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-                  <div>
-                    <div style="font-weight:700;font-size:15px;">👤 ${esc(p.name)} ${isActive ? `<span class="tag green">当前激活</span>` : ""}</div>
-                    <div style="font-size:11.5px;color:var(--text-muted);">${esc(p.world || "通用世界观")} · ${esc(p.id)}</div>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+                  <div style="display:flex;gap:10px;align-items:center;min-width:0;">
+                    ${p.avatar
+                      ? `<img class="avatar" style="width:44px;height:44px;border-radius:11px;cursor:pointer;flex-shrink:0;" title="点击更换或 AI 生成人设头像" onclick="openAvatarStudio('persona','${escJs(p.id)}','${escJs(p.name)}','${escJs(p.avatar)}')" src="${esc(p.avatar)}" />`
+                      : `<div class="avatar" style="width:44px;height:44px;border-radius:11px;font-size:18px;cursor:pointer;flex-shrink:0;" title="点击上传或 AI 生成人设头像" onclick="openAvatarStudio('persona','${escJs(p.id)}','${escJs(p.name)}','')">👤</div>`}
+                    <div style="min-width:0;">
+                      <div style="font-weight:700;font-size:15px;">${esc(p.name)} ${isActive ? `<span class="tag green">当前激活</span>` : ""}</div>
+                      <div style="font-size:11.5px;color:var(--text-muted);">${esc(p.world || "通用世界观")} · ${esc(p.id)}</div>
+                    </div>
                   </div>
                 </div>
                 <div style="font-size:12.5px;color:#cfd2e8;min-height:42px;">${esc(p.description || "暂无简介")}</div>
@@ -1812,6 +1903,7 @@ function renderSettings() {
                   ${isActive
                     ? `<button class="btn sm" style="flex:1" title="将此人设卡及其绑定的世界书与默认文风一键同步到当前剧场" onclick="selectPersona('${escJs(p.id)}', true)">🔄 同步人设到当前局</button>`
                     : `<button class="btn sm primary" style="flex:1" title="切换为此人设卡，并同步其绑定的世界书与默认文风到当前剧场" onclick="selectPersona('${escJs(p.id)}', true)">✓ 切换为此人设</button>`}
+                  <button class="btn sm" onclick="openAvatarStudio('persona','${escJs(p.id)}','${escJs(p.name)}','${escJs(p.avatar || "")}')">🎨</button>
                   <button class="btn sm" onclick="openPersonaModal('${escJs(p.id)}')">✏️ 编辑</button>
                   ${p.id === "default_user" ? "" : `<button class="btn sm danger" onclick="deletePersona('${escJs(p.id)}')">✕</button>`}
                 </div>
@@ -1831,8 +1923,9 @@ function renderSettings() {
           <span class="tag green">✓ 动态实体档案卡</span>
           <span class="tag green">✓ 多角色卡群聊 + 在线改楼</span>
           <span class="tag green">✓ 多玩家人设卡 + 世界书绑定</span>
+          <span class="tag ${(DATA.config && DATA.config.preload_all_lore) ? "gold" : "green"}" style="cursor:pointer;" title="点击前往世界书页切换策略" onclick="switchTab('lorebooks')">${(DATA.config && DATA.config.preload_all_lore) ? "⚡ 世界书：全量预载省流" : "🛡️ 世界书：精准触发防剧透"}</span>
         </div>
-        <div style="font-size:12px;color:var(--text-muted);">上述机制在每轮跑团时由本机引擎自动运转；去「角色卡库」点开一局，就能在剧场大厅与右侧面板看到完整实时控制项。</div>
+        <div style="font-size:12px;color:var(--text-muted);">上述机制在每轮跑团时由本机引擎自动运转；世界书加载策略可在「📖 世界书」顶部一键切换，支持全局默认与单存档独立覆写。</div>
       </div>
 
       <div class="panel-box">
@@ -2184,6 +2277,27 @@ async function submitNewLore() {
   await refresh(true);
 }
 
+async function setLorePreloadMode(preloadAll, scope = "global") {
+  try {
+    await api("/api/config/lore_preload", {
+      scope,
+      preload_all_lore: preloadAll,
+    });
+    if (scope === "session") {
+      if (preloadAll === null) {
+        toast("已恢复本存档跟随全局世界书策略");
+      } else {
+        toast(preloadAll ? "⚡ 本存档已切换为「全量预载 · 极限省流」" : "🛡️ 本存档已切换为「精准触发 · 防剧透」");
+      }
+    } else {
+      toast(preloadAll ? "⚡ 全局已切换为「全量预载 · 极限省流」" : "🛡️ 全局已切换为「精准触发 · 防剧透」");
+    }
+    await refresh(true);
+  } catch (e) {
+    toast("切换世界书策略失败：" + e.message);
+  }
+}
+
 function openPersonaModal(pid) {
   const existing = pid ? (DATA.personas || []).find(p => p.id === pid) : null;
   document.getElementById("pmTitle").textContent = existing ? `👤 编辑人设卡：${existing.name}` : "👤 新建玩家人设卡";
@@ -2266,7 +2380,14 @@ async function handleFileUpload(file) {
 
   try {
     const lower = file.name.toLowerCase();
-    if (lower.endsWith(".txt")) {
+    if (lower.endsWith(".zip")) {
+      if (typeof inspectAndOpenPackModal === "function") {
+        await inspectAndOpenPackModal(file.name, b64);
+      } else {
+        toast("世界线包导入模块未加载");
+      }
+      return;
+    } else if (lower.endsWith(".txt")) {
       const res = await api("/api/import/novel", { filename: file.name, data_base64: b64 });
       const nv = res.novel;
       SELECTED_NOVEL_ID = nv.id;

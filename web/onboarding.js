@@ -8,6 +8,7 @@
   let tourSteps = [];
   let autoChecked = false;
   let resizeBound = false;
+  let tourOpenedAt = 0;
 
   function getLiveData() {
     return typeof DATA !== "undefined" ? DATA : null;
@@ -15,7 +16,12 @@
 
   function hasUserApiKey() {
     const d = getLiveData();
-    const profiles = (d && d.api_config && d.api_config.profiles) || [];
+    const cfg = d && d.api_config;
+    const profiles = (cfg && cfg.profiles) || [];
+    const active = profiles.find(p => p && p.id === cfg.active_profile) || profiles[0];
+    if (active && typeof isLocalNoKeyProfile === "function" && isLocalNoKeyProfile(active) && active.model) {
+      return true;
+    }
     return profiles.some(p => p && p.has_key && p.id !== "ollama_local");
   }
 
@@ -226,7 +232,16 @@
         if (e.key === "Escape") {
           e.preventDefault();
           finishOnboarding(true);
-        } else if (e.key === "ArrowRight" || e.key === "Enter") {
+        } else if (e.key === "ArrowRight") {
+          e.preventDefault();
+          document.getElementById("obNextBtn").click();
+        } else if (e.key === "Enter") {
+          if (Date.now() - tourOpenedAt < 220) return;
+          const activeEl = document.activeElement;
+          const tag = activeEl ? String(activeEl.tagName || "").toUpperCase() : "";
+          if (tag === "BUTTON" || tag === "A" || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
+            return;
+          }
           e.preventDefault();
           document.getElementById("obNextBtn").click();
         } else if (e.key === "ArrowLeft") {
@@ -298,13 +313,10 @@
     const rect = getTargetRect(step, skipScroll);
     const margin = 16;
 
-    // Reset card transform/coords first to measure true height
-    card.style.left = "0px";
-    card.style.top = "0px";
+    // Measure current layout dimensions without jumping left/top back to (0,0)
     card.style.transform = "none";
-    const cardRect = card.getBoundingClientRect();
-    const cw = cardRect.width || 420;
-    const ch = cardRect.height || 260;
+    const cw = card.offsetWidth || card.getBoundingClientRect().width || 420;
+    const ch = card.offsetHeight || card.getBoundingClientRect().height || 260;
 
     if (!rect) {
       backdrop.style.display = "block";
@@ -376,16 +388,20 @@
 
     requestAnimationFrame(() => {
       positionCurrentStep(false);
-      requestAnimationFrame(() => positionCurrentStep(true));
     });
   }
 
   function startOnboardingTour(opts = {}) {
     if (!getLiveData()) return;
-    if (!opts.force && localStorage.getItem(STORAGE_KEY) === "done") return;
+    if (!opts.force) {
+      try {
+        if (localStorage.getItem(STORAGE_KEY) === "done") return;
+      } catch (_) {}
+    }
     tourSteps = buildSteps();
     tourIndex = 0;
     tourActive = true;
+    tourOpenedAt = Date.now();
     const root = ensureOverlayDom();
     root.classList.add("open");
     renderStep();

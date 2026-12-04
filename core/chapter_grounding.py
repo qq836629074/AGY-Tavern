@@ -315,7 +315,7 @@ def retrieve_chapter_excerpts(
         rem = budget_chars - used
         if rem < 140:
             break
-        cap = min(rem, max(per_ch_floor, len(best["text"])))
+        cap = min(rem, per_ch_floor)
         snippet = best["text"] if len(best["text"]) <= cap else (best["text"][:cap].rstrip() + "……")
         picked.append(
             {

@@ -18,7 +18,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent
@@ -41,8 +41,18 @@ def _compute_instance_id() -> str:
 INSTANCE_ID = _compute_instance_id()
 sys.path.insert(0, str(ROOT))
 
+from core.avatar_gen import (
+    avatar_url_if_exists,
+    delete_target_avatar,
+    generate_avatar_image,
+    get_public_image_api_config,
+    persona_avatar_key,
+    save_image_api_config,
+    save_target_avatar,
+)
 from core.chapter_grounding import normalize_grounding_level, resolve_source_novel_id
 from core.codex_schema import list_genre_presets
+from core.exporter import export_session_html, export_session_markdown
 from core.llm_api import (
     LLMApiManager,
     META_OPEN_TAG,
@@ -60,6 +70,12 @@ from core.lorebook import evaluate_lorebooks
 from core.models import normalize_character_card, normalize_lorebook, safe_id_path, slugify
 from core.novel import NovelWorkshop
 from core.novel_distill import run_novel_distill_stream
+from core.pack import (
+    export_character_png,
+    export_world_pack,
+    import_world_pack,
+    inspect_world_pack,
+)
 from core.session import TavernStore
 from core.tavern_agent import run_tavern_agent_stream
 
@@ -122,6 +138,8 @@ def compute_data_etag(store: TavernStore) -> str:
                 mf = p / "manifest.json"
                 if mf.exists():
                     watched_files.append(mf)
+    if store.avatars_dir.exists():
+        watched_files.extend(sorted(store.avatars_dir.glob("*.png"), key=lambda x: x.name))
     for fp in watched_files:
         try:
             st = fp.stat()
@@ -153,7 +171,6 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
     for p in sorted(store.chars_dir.glob("*.json")):
         try:
             c = store._read_json(p)
-            avatar_file = store.avatars_dir / f"{p.stem}.png"
             characters.append(
                 {
                     "id": p.stem,
@@ -165,7 +182,7 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                     "alternate_greetings": c.get("alternate_greetings", []),
                     "tags": c.get("tags", []),
                     "has_character_book": bool(c.get("character_book")),
-                    "avatar": f"/api/avatars/{p.stem}.png" if avatar_file.exists() else None,
+                    "avatar": avatar_url_if_exists(store.avatars_dir, p.stem),
                 }
             )
         except Exception:
@@ -181,7 +198,9 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
     personas = []
     for p in sorted(store.personas_dir.glob("*.json")):
         try:
-            personas.append(store._read_json(p))
+            pobj = dict(store._read_json(p))
+            pobj["avatar"] = avatar_url_if_exists(store.avatars_dir, persona_avatar_key(p.stem))
+            personas.append(pobj)
         except Exception:
             continue
 
@@ -266,6 +285,7 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                         "check_result": n.get("check_result"),
                         "discovered_npcs": n.get("discovered_npcs") or [],
                         "removed_npcs": n.get("removed_npcs") or [],
+                        "act_clear": n.get("act_clear"),
                         "promoted_companions": n.get("promoted_companions") or [],
                         "married_partners": n.get("married_partners") or [],
                         "born_children": n.get("born_children") or [],
@@ -318,17 +338,28 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
             for cid_item in cast_ids:
                 try:
                     co = store.get_character(cid_item)
-                    av_p = store.avatars_dir / f"{cid_item}.png"
                     cast_members.append(
                         {
                             "id": cid_item,
                             "name": co["name"],
                             "primary": cid_item == s["character_id"],
-                            "avatar": f"/api/avatars/{cid_item}.png" if av_p.exists() else None,
+                            "avatar": avatar_url_if_exists(store.avatars_dir, cid_item),
                         }
                     )
                 except Exception:
                     continue
+
+            enriched_entities = []
+            for raw_ent in (s.get("entities") or {}).values():
+                if not isinstance(raw_ent, dict):
+                    continue
+                ent_copy = dict(raw_ent)
+                av_key = str(ent_copy.get("avatar_key") or "").strip()
+                av_url = avatar_url_if_exists(store.avatars_dir, av_key) if av_key else None
+                if not av_url and ent_copy.get("promoted_card_id"):
+                    av_url = avatar_url_if_exists(store.avatars_dir, str(ent_copy["promoted_card_id"]))
+                ent_copy["avatar"] = av_url
+                enriched_entities.append(ent_copy)
 
             active_session_data = {
                 "id": s["id"],
@@ -339,10 +370,11 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                 "cast_members": cast_members,
                 "character_name": char["name"],
                 "is_world_card": "世界卡" in (char.get("tags") or []),
-                "character_avatar": f"/api/avatars/{char['id']}.png" if avatar_file.exists() else None,
+                "character_avatar": avatar_url_if_exists(store.avatars_dir, char["id"]),
                 "character_book": char.get("character_book"),
                 "persona_id": s["persona_id"],
                 "persona_name": persona.get("name", "旅人"),
+                "persona_avatar": avatar_url_if_exists(store.avatars_dir, persona_avatar_key(s["persona_id"])),
                 "preset_id": s["preset_id"],
                 "scenario_id": s.get("scenario_id"),
                 "scenario": s.get("scenario"),
@@ -353,6 +385,7 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                 "scenario_sync_available": store.count_syncable_scenario_acts(s),
                 "codex_schema": store.get_session_codex_schema(s),
                 "dice_enabled": bool(s.get("dice_enabled", False)),
+                "preload_all_lore": s.get("preload_all_lore"),
                 "player_profile": store.ensure_player_profile(s),
                 "lorebook_ids": s.get("lorebook_ids", []),
                 "author_note": s.get("author_note", ""),
@@ -360,7 +393,7 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                 "active_directive_count": len(store.get_active_directives(s)),
                 "memory_summary": s.get("memory_summary", ""),
                 "key_facts": s.get("key_facts", []),
-                "entities": list((s.get("entities") or {}).values()),
+                "entities": enriched_entities,
                 "chapters": s.get("chapters", []),
                 "active_branch": s["active_branch"],
                 "branches": {
@@ -381,6 +414,7 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
     payload = {
         "config": cfg,
         "api_config": LLMApiManager(store).get_public_config(),
+        "image_api": get_public_image_api_config(store),
         "genre_presets": list_genre_presets(),
         "directives": store.list_directives(),
         "scenarios": scenarios,
@@ -391,6 +425,7 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
         "presets": presets,
         "sessions": sessions,
         "active_session": active_session_data,
+        "tavern_cli_path": str((store.root / "tavern.py").resolve()),
     }
     with _LIVE_PAYLOAD_CACHE_LOCK:
         _LIVE_PAYLOAD_CACHE["root"] = root_key
@@ -399,8 +434,26 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
     return payload
 
 
+class _LazyStoreDescriptor:
+    """Lazily instantiate TavernStore(ROOT) on first access so importing web_ui never touches real data/."""
+
+    def __init__(self) -> None:
+        self._override: TavernStore | None = None
+        self._default: TavernStore | None = None
+
+    def __get__(self, instance: Any, owner: type) -> TavernStore:
+        if self._override is not None:
+            return self._override
+        if self._default is None:
+            self._default = TavernStore(ROOT)
+        return self._default
+
+    def __set__(self, instance: Any, value: TavernStore | None) -> None:
+        self._override = value
+
+
 class TavernRequestHandler(BaseHTTPRequestHandler):
-    store: TavernStore = TavernStore(ROOT)
+    store: Any = _LazyStoreDescriptor()
 
     def log_message(self, format: str, *args: Any) -> None:
         # Keep daemon stdout clean
@@ -505,6 +558,50 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(build_state_payload(self.store), etag=etag)
                 return
 
+            if path == "/api/pack/export":
+                qs = parse_qs(parsed.query)
+                sc_id = str((qs.get("scenario_id") or [""])[0]).strip()
+                if not sc_id:
+                    self._send_json({"error": "缺少 scenario_id 参数"}, 400)
+                    return
+                fname, zbytes = export_world_pack(self.store, sc_id)
+                disp = f"attachment; filename=\"worldpack.agypack.zip\"; filename*=UTF-8''{quote(fname)}"
+                self._send_bytes(zbytes, "application/zip", extra_headers={"Content-Disposition": disp})
+                return
+
+            if path == "/api/character/export_png":
+                qs = parse_qs(parsed.query)
+                cid = str((qs.get("id") or [""])[0]).strip()
+                if not cid:
+                    self._send_json({"error": "缺少角色卡 id 参数"}, 400)
+                    return
+                fname, png_bytes = export_character_png(self.store, cid)
+                disp = f"attachment; filename=\"character_card.png\"; filename*=UTF-8''{quote(fname)}"
+                self._send_bytes(png_bytes, "image/png", extra_headers={"Content-Disposition": disp})
+                return
+
+            if path == "/api/session/export":
+                qs = parse_qs(parsed.query)
+                fmt = str((qs.get("format") or ["html"])[0]).strip().lower()
+                sid = str((qs.get("session_id") or [""])[0]).strip() or None
+                if fmt in ("md", "markdown"):
+                    fname, content = export_session_markdown(self.store, session_id=sid)
+                    disp = f"attachment; filename=\"story.md\"; filename*=UTF-8''{quote(fname)}"
+                    self._send_bytes(
+                        content.encode("utf-8"),
+                        "text/markdown; charset=utf-8",
+                        extra_headers={"Content-Disposition": disp},
+                    )
+                else:
+                    fname, content = export_session_html(self.store, session_id=sid)
+                    disp = f"attachment; filename=\"story.html\"; filename*=UTF-8''{quote(fname)}"
+                    self._send_bytes(
+                        content.encode("utf-8"),
+                        "text/html; charset=utf-8",
+                        extra_headers={"Content-Disposition": disp},
+                    )
+                return
+
             if path.startswith("/api/avatars/"):
                 fname = path[len("/api/avatars/"):]
                 if not fname or "/" in fname or "\\" in fname or not fname.lower().endswith(".png"):
@@ -512,7 +609,11 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     return
                 avatar_path = safe_id_path(self.store.avatars_dir, fname[:-4], ".png")
                 if avatar_path.exists() and avatar_path.is_file():
-                    self._send_bytes(avatar_path.read_bytes(), "image/png")
+                    self._send_bytes(
+                        avatar_path.read_bytes(),
+                        "image/png",
+                        extra_headers={"Cache-Control": "no-cache"},
+                    )
                 else:
                     self._send_json({"error": "Avatar not found"}, 404)
                 return
@@ -799,6 +900,13 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     if profile.get("model"):
                         usage_for_save["model"] = str(profile.get("model"))
 
+            clock_delta_val: int | None = None
+            if meta.get("clock_delta") not in (None, ""):
+                try:
+                    clock_delta_val = int(meta["clock_delta"])
+                except (ValueError, TypeError):
+                    clock_delta_val = None
+
             commit_res = store.commit_turn(
                 user_input=user_input,
                 assistant_reply=prose,
@@ -817,6 +925,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 player_info=_as_str_list(meta.get("player_info")),
                 player_abilities=_as_str_list(meta.get("player_abilities")),
                 act_next=bool(meta.get("act_next", False)),
+                clock_delta=clock_delta_val,
                 session_id=sess["id"],
                 as_swipe=as_swipe,
                 summary_only=False,
@@ -862,7 +971,14 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                         if new_sum and (new_sum != ov["existing_summary"] or new_facts):
                             with store._store_lock():
                                 fresh = store.get_session(session_id=ov_sid)
-                                fresh["memory_summary"] = new_sum
+                                cur_sum = str(fresh.get("memory_summary") or "").strip()
+                                old_sum = str(ov["existing_summary"] or "").strip()
+                                if cur_sum == old_sum or not cur_sum:
+                                    fresh["memory_summary"] = new_sum
+                                elif new_sum not in cur_sum:
+                                    # Main turn updated summary while background thread ran -> merge instead of clobbering
+                                    merged = f"{new_sum}\n{cur_sum}"
+                                    fresh["memory_summary"] = merged[-2400:] if len(merged) > 2400 else merged
                                 fresh["last_auto_summary_floor"] = max(
                                     int(fresh.get("last_auto_summary_floor", -1)), ov_floor
                                 )
@@ -883,6 +999,14 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                                                 }
                                             )
                                             existing_texts.add(ft)
+                                    # Enforce 80-fact cap (keep pinned + highest importance / newest)
+                                    if len(kf) > 80:
+                                        pinned_k = [x for x in kf if isinstance(x, dict) and x.get("pinned")]
+                                        normal_k = [x for x in kf if not (isinstance(x, dict) and x.get("pinned"))]
+                                        if len(pinned_k) >= 80:
+                                            kf = pinned_k[-80:]
+                                        else:
+                                            kf = pinned_k + normal_k[-(80 - len(pinned_k)):]
                                     fresh["key_facts"] = kf
                                 store.save_session(fresh)
                     except Exception:
@@ -1251,6 +1375,75 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "novel": manifest})
                 return
 
+            if path == "/api/pack/inspect":
+                raw_bytes = base64.b64decode(str(body["data_base64"]))
+                preview = inspect_world_pack(store, raw_bytes)
+                self._send_json({"ok": True, "preview": preview})
+                return
+
+            if path == "/api/pack/import":
+                raw_bytes = base64.b64decode(str(body["data_base64"]))
+                policy = str(body.get("conflict_policy") or "skip")
+                report = import_world_pack(store, raw_bytes, conflict_policy=policy)
+                self._send_json({"ok": True, "report": report})
+                return
+
+            if path == "/api/character/export_png":
+                cid = str(body.get("id") or "").strip()
+                if not cid:
+                    raise ValueError("缺少角色卡 id")
+                cover_b64 = str(body.get("cover_base64") or "").strip()
+                custom_png = base64.b64decode(cover_b64) if cover_b64 else None
+                fname, png_bytes = export_character_png(store, cid, custom_png_bytes=custom_png)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "filename": fname,
+                        "data_base64": base64.b64encode(png_bytes).decode("ascii"),
+                    }
+                )
+                return
+
+            if path == "/api/avatar/upload":
+                raw_b64 = str(body.get("data_base64") or "").strip()
+                if raw_b64.startswith("data:"):
+                    raw_b64 = raw_b64.split(",", 1)[-1]
+                png_bytes = base64.b64decode(raw_b64)
+                res = save_target_avatar(
+                    store,
+                    target_type=str(body.get("target_type") or ""),
+                    target_id=str(body.get("target_id") or ""),
+                    png_bytes=png_bytes,
+                    session_id=str(body.get("session_id") or "").strip() or None,
+                )
+                self._send_json({"ok": True, **res})
+                return
+
+            if path == "/api/avatar/delete":
+                ok = delete_target_avatar(
+                    store,
+                    target_type=str(body.get("target_type") or ""),
+                    target_id=str(body.get("target_id") or ""),
+                    session_id=str(body.get("session_id") or "").strip() or None,
+                )
+                self._send_json({"ok": ok})
+                return
+
+            if path == "/api/avatar/config":
+                pub = save_image_api_config(store, body)
+                self._send_json({"ok": True, "image_api": pub})
+                return
+
+            if path == "/api/avatar/generate":
+                res = generate_avatar_image(
+                    store,
+                    prompt=str(body.get("prompt") or ""),
+                    style=str(body.get("style") or "anime"),
+                    overrides=body.get("overrides") if isinstance(body.get("overrides"), dict) else None,
+                )
+                self._send_json({"ok": True, **res})
+                return
+
             if path == "/api/novel/prepare_distill":
                 nw = NovelWorkshop(store.root)
                 res = nw.prepare_distill_bundle(
@@ -1313,6 +1506,31 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                             e["enabled"] = enabled
                     store._write_json(safe_id_path(store.lore_dir, book_id, ".json"), book)
                 self._send_json({"ok": True})
+                return
+
+            if path == "/api/config/lore_preload":
+                scope = str(body.get("scope") or "global").strip().lower()
+                raw_val = body.get("preload_all_lore")
+                with store._store_lock():
+                    if scope == "session":
+                        cfg = store.get_config()
+                        if not cfg.get("active_session"):
+                            raise ValueError("当前没有激活的存档，无法设置单存档覆写")
+                        s = store.get_session()
+                        if raw_val is None or raw_val == "" or raw_val == "inherit":
+                            s.pop("preload_all_lore", None)
+                            saved_val = None
+                        else:
+                            saved_val = bool(raw_val)
+                            s["preload_all_lore"] = saved_val
+                        store.save_session(s)
+                        self._send_json({"ok": True, "scope": "session", "preload_all_lore": saved_val})
+                    else:
+                        cfg = store.get_config()
+                        saved_val = bool(raw_val)
+                        cfg["preload_all_lore"] = saved_val
+                        store.save_config(cfg)
+                        self._send_json({"ok": True, "scope": "global", "preload_all_lore": saved_val})
                 return
 
             if path == "/api/lorebook/add_entry":

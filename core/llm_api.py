@@ -19,8 +19,8 @@ from .models import slugify
 from .session import TavernStore
 
 DEFAULT_API_CONFIG: dict[str, Any] = {
-    "engine_mode": "antigravity",  # "antigravity" | "api"
-    "active_profile": "openai_default",
+    "engine_mode": "api",  # "antigravity" | "api"
+    "active_profile": "deepseek_official",
     "profiles": [
         {
             "id": "openai_default",
@@ -43,12 +43,13 @@ DEFAULT_API_CONFIG: dict[str, Any] = {
             "base_url": "https://api.deepseek.com/v1",
             "api_key": "",
             "model": "deepseek-chat",
-            "temperature": 1.2,
+            "temperature": 0.8,
             "max_tokens": 6144,
             "top_p": 0.95,
             "context_turns": 16,
             "timeout": 120,
             "enable_meta_sync": True,
+            "reasoning_effort": "",
         },
         {
             "id": "zhipu_glm",
@@ -172,6 +173,8 @@ class LLMApiManager:
             cfg["active_profile"] = ap
         else:
             cfg["active_profile"] = cfg["profiles"][0]["id"]
+        if isinstance(raw.get("image_api"), dict):
+            cfg["image_api"] = copy.deepcopy(raw["image_api"])
         return cfg
 
     def get_public_config(self) -> dict[str, Any]:
@@ -500,10 +503,23 @@ def build_chat_messages(
             ch_lines.append(f"- [F{ch.get('floor', '?')}] {ch.get('note', '')}")
         dyn_parts.append("\n".join(ch_lines))
     if dyn_lore:
-        lore_lines = ["【本轮命中的世界书词条（若含后期剧透，严格以当前推进幕与前文既定事实为准，严禁提前剧透）】"]
-        for e in dyn_lore:
-            lore_lines.append(f"- [{e['comment']}] {_neutralize_cli_hints(e['content'])}")
-        dyn_parts.append("\n".join(lore_lines))
+        _win_hist = list(prep.get("recent_history") or [])[-16:]
+        already_in_window = "\n".join(
+            str(m.get("api_content") or "")
+            for m in _win_hist
+            if isinstance(m, dict) and m.get("role") == "user"
+        )
+        fresh_lore = [
+            f"- [{e['comment']}] {_neutralize_cli_hints(e['content'])}"
+            for e in dyn_lore
+            if f"- [{e['comment']}] " not in already_in_window
+        ]
+        if fresh_lore:
+            lore_lines = [
+                "【本轮命中的世界书词条（若含后期剧透，严格以当前推进幕与前文既定事实为准，严禁提前剧透）】",
+                *fresh_lore,
+            ]
+            dyn_parts.append("\n".join(lore_lines))
     if prep.get("triggered_entities"):
         ent_lines = ["【相关人物/实体档案】"]
         for ent in prep["triggered_entities"]:
@@ -1104,13 +1120,86 @@ def _format_http_error(code: int, reason: str, raw_body: bytes) -> str:
     return f"HTTP {code}: {reason}"
 
 
+_SENSITIVE_AUTH_HEADERS = frozenset(
+    {"authorization", "x-api-key", "x-goog-api-key", "api-key", "cookie", "proxy-authorization"}
+)
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _should_use_system_proxy(url: str) -> bool:
+    """Return True when system/env proxy applies to `url` (skipping local loopback & bypass hosts)."""
+    parsed = urllib.parse.urlsplit(url)
+    scheme = (parsed.scheme or "https").lower()
+    host = (parsed.hostname or "").lower()
+    if not host or host in _LOOPBACK_HOSTS:
+        return False
+    proxies = urllib.request.getproxies() or {}
+    if not (proxies.get(scheme) or proxies.get("all")):
+        return False
+    try:
+        if urllib.request.proxy_bypass(host):
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def _strip_sensitive_headers(headers: dict[str, str]) -> dict[str, str]:
+    return {k: v for k, v in headers.items() if k.lower() not in _SENSITIVE_AUTH_HEADERS}
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block HTTPS->HTTP downgrade and strip auth headers across origin changes."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        old_p = urllib.parse.urlsplit(req.full_url)
+        new_p = urllib.parse.urlsplit(newurl)
+        old_scheme = (old_p.scheme or "").lower()
+        new_scheme = (new_p.scheme or "").lower()
+        if old_scheme == "https" and new_scheme != "https":
+            raise RuntimeError("安全拦截：拒绝从 HTTPS 重定向降级到非加密 HTTP")
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        old_port = old_p.port or (443 if old_scheme == "https" else 80)
+        new_port = new_p.port or (443 if new_scheme == "https" else 80)
+        if (
+            old_scheme != new_scheme
+            or (old_p.hostname or "").lower() != (new_p.hostname or "").lower()
+            or old_port != new_port
+        ):
+            for hk in list(new_req.headers.keys()):
+                if hk.lower() in _SENSITIVE_AUTH_HEADERS:
+                    del new_req.headers[hk]
+            for hk in list(new_req.unredirected_hdrs.keys()):
+                if hk.lower() in _SENSITIVE_AUTH_HEADERS:
+                    del new_req.unredirected_hdrs[hk]
+        return new_req
+
+
+def _open_via_system_proxy(req: urllib.request.Request, timeout: int) -> Any:
+    """Open request through urllib so Windows system proxy / HTTP(S)_PROXY works seamlessly."""
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler(),
+        urllib.request.HTTPSHandler(context=_SSL_CTX),
+        _SafeRedirectHandler(),
+    )
+    try:
+        return opener.open(req, timeout=timeout)
+    except urllib.error.HTTPError as err:
+        return err
+
+
 def _open_keepalive_stream(
     req: urllib.request.Request,
     timeout: int,
     max_redirects: int = 5,
-) -> tuple[tuple[str, str, int, int], http.client.HTTPConnection, http.client.HTTPResponse]:
-    """Send a Request over the Keep-Alive pool with transparent stale-socket retry & 301/302/307/308 redirects."""
+) -> tuple[tuple[str, str, int, int] | None, http.client.HTTPConnection | None, Any]:
+    """Send a Request over Keep-Alive pool (or system proxy fallback) with safe redirects & no timeout retry."""
     cur_url = req.full_url
+    if _should_use_system_proxy(cur_url):
+        return None, None, _open_via_system_proxy(req, timeout=timeout)
+
     method = req.get_method()
     body = req.data if isinstance(req.data, (bytes, bytearray)) else (req.data.encode("utf-8") if req.data else None)
     base_headers = dict(req.header_items())
@@ -1138,6 +1227,9 @@ def _open_keepalive_stream(
         try:
             conn.request(method, path, body=body, headers=req_headers)
             resp = conn.getresponse()
+        except TimeoutError:
+            _HTTP_POOL.discard(conn)
+            raise
         except (
             http.client.RemoteDisconnected,
             http.client.BadStatusLine,
@@ -1171,7 +1263,16 @@ def _open_keepalive_stream(
                     _HTTP_POOL.release(key, conn)
             if not location:
                 raise RuntimeError(f"HTTP {resp.status}: 缺少重定向 Location")
-            cur_url = urllib.parse.urljoin(cur_url, location)
+            next_url = urllib.parse.urljoin(cur_url, location)
+            next_p = urllib.parse.urlsplit(next_url)
+            next_scheme = (next_p.scheme or "").lower()
+            if scheme == "https" and next_scheme != "https":
+                raise RuntimeError("安全拦截：拒绝从 HTTPS 重定向降级到非加密 HTTP")
+            next_host = (next_p.hostname or "").lower()
+            next_port = next_p.port or (443 if next_scheme == "https" else 80)
+            if (next_scheme, next_host, next_port) != (scheme, host.lower(), port):
+                base_headers = _strip_sensitive_headers(base_headers)
+            cur_url = next_url
             continue
 
         return key, conn, resp
@@ -1237,6 +1338,17 @@ def _update_usage_from_chunk(
             usage_out["completion_tokens"] = int(ot)
 
 
+def _resp_header(resp: Any, name: str) -> str:
+    if hasattr(resp, "getheader"):
+        val = resp.getheader(name)
+        return str(val) if val is not None else ""
+    hdrs = getattr(resp, "headers", None)
+    if hdrs is not None:
+        val = hdrs.get(name)
+        return str(val) if val is not None else ""
+    return ""
+
+
 def stream_llm_events(
     profile: dict[str, Any],
     system_prompt: str,
@@ -1249,39 +1361,76 @@ def stream_llm_events(
     active_prof = profile
     conn_key: tuple[str, str, int, int] | None = None
     conn: http.client.HTTPConnection | None = None
-    resp: http.client.HTTPResponse | None = None
+    resp: Any = None
     stripped_reasoning = False
     clamped_tokens = False
     stripped_stream_options = False
 
     for attempt in range(4):
         req = _build_stream_request(active_prof, system_prompt, messages)
+        req_max_tokens = int(active_prof.get("max_tokens", 8192))
+        if req.data:
+            try:
+                req_body_obj = json.loads(req.data.decode("utf-8"))
+                if isinstance(req_body_obj, dict):
+                    mt_val = req_body_obj.get("max_tokens") or (
+                        (req_body_obj.get("generationConfig") or {}).get("maxOutputTokens")
+                        if isinstance(req_body_obj.get("generationConfig"), dict)
+                        else None
+                    )
+                    if isinstance(mt_val, int) and mt_val > 0:
+                        req_max_tokens = mt_val
+            except Exception:
+                pass
+
         try:
             conn_key, conn, resp = _open_keepalive_stream(req, timeout=timeout)
+        except TimeoutError as exc:
+            raise RuntimeError(f"请求超时（>{timeout}s），已取消自动重发以避免重复计费：{exc}") from exc
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise RuntimeError(f"请求超时（>{timeout}s），已取消自动重发以避免重复计费：{exc.reason}") from exc
+            if attempt == 0:
+                time.sleep(1.0)
+                continue
+            raise RuntimeError(f"无法连接 API 地址：{exc}") from exc
         except (OSError, http.client.HTTPException) as exc:
             if attempt == 0:
                 time.sleep(1.0)
                 continue
             raise RuntimeError(f"无法连接 API 地址：{exc}") from exc
 
-        if resp.status >= 400:
-            code = resp.status
-            reason = resp.reason
+        status_code = int(getattr(resp, "status", getattr(resp, "code", 200)))
+        if status_code >= 400:
+            code = status_code
+            reason = str(getattr(resp, "reason", ""))
             try:
                 raw_err = resp.read()
             except Exception:
                 raw_err = b""
-                _HTTP_POOL.discard(conn)
+                if conn is not None:
+                    _HTTP_POOL.discard(conn)
+                else:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
             else:
-                if (
+                if conn is None or conn_key is None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                elif (
                     not resp.isclosed()
                     or resp.will_close
-                    or (resp.getheader("Connection") or "").lower() == "close"
+                    or _resp_header(resp, "Connection").lower() == "close"
                 ):
                     _HTTP_POOL.discard(conn)
                 else:
                     _HTTP_POOL.release(conn_key, conn)
             conn = None
+            conn_key = None
             resp = None
             detail = _format_http_error(code, reason, raw_err)
             det_low = detail.lower()
@@ -1293,14 +1442,19 @@ def stream_llm_events(
             ):
                 clamped_tokens = True
                 active_prof = copy.deepcopy(active_prof)
-                # Try parsing provider's stated upper bound (e.g. "[1, 8192]" or "<= 8192"), else safe 8192
-                nums = [int(x) for x in re.findall(r"\b(\d{4,5})\b", detail) if 2048 <= int(x) <= 65536]
-                cap = min(nums) if nums else 8192
-                active_prof["max_tokens"] = (
-                    min(int(active_prof.get("max_tokens", 8192)), cap)
-                    if cap < int(active_prof.get("max_tokens", 8192))
-                    else cap
-                )
+                # Exclude echoed request values (>= req_max_tokens) so we always clamp strictly downward
+                nums = [
+                    int(x)
+                    for x in re.findall(r"\b(\d{4,5})\b", detail)
+                    if 1024 <= int(x) <= 65536 and int(x) < req_max_tokens
+                ]
+                if nums:
+                    cap = min(nums)
+                else:
+                    cap = min(8192, max(2048, req_max_tokens // 2))
+                    if cap >= req_max_tokens:
+                        cap = max(1024, req_max_tokens - 1024)
+                active_prof["max_tokens"] = cap
                 active_prof["_max_tokens_clamped"] = True
                 continue
             # Auto-fallback if an older relay rejects stream_options with HTTP 400
@@ -1331,12 +1485,12 @@ def stream_llm_events(
 
         break
 
-    if resp is None or conn is None or conn_key is None:
+    if resp is None:
         raise RuntimeError("API 连接失败")
 
     fully_read = False
     try:
-        ctype = (resp.getheader("Content-Type") or "").lower()
+        ctype = _resp_header(resp, "Content-Type").lower()
         if "application/json" in ctype and "text/event-stream" not in ctype:
             raw = resp.read().decode("utf-8", errors="replace")
             fully_read = True
@@ -1383,11 +1537,16 @@ def stream_llm_events(
             if c_delta:
                 yield ("content", c_delta)
     finally:
-        if (
+        if conn is None or conn_key is None:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        elif (
             fully_read
             and resp.isclosed()
             and not resp.will_close
-            and (resp.getheader("Connection") or "").lower() != "close"
+            and _resp_header(resp, "Connection").lower() != "close"
         ):
             _HTTP_POOL.release(conn_key, conn)
         else:

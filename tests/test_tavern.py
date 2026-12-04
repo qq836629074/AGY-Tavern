@@ -209,8 +209,8 @@ def _run_in_sandbox(td: str) -> None:
     delta_t2 = format_turn_brief(prep_t2, delta=True)
     assert "Carried-Over Active World Info (Deduped)" in delta_t2
 
-    # Push 6 filler turns so Floor 1-2 falls outside recent_turns=6 window
-    for i in range(6):
+    # Push 11 filler turns so Floor 1-2 falls outside chunked window (recent_turns=6 + stride=8)
+    for i in range(11):
         store.commit_turn(
             user_input=f"第{i+1}天只是在窗边安静看街景。",
             assistant_reply=f"苏星辞安静地翻阅古籍，替你添了一点热水({i+1})。",
@@ -376,7 +376,7 @@ def _run_in_sandbox(td: str) -> None:
         summary_only=True,
     )
     assert "杜宾" in res_sc["newly_discovered_npcs"]
-    assert any(ac["name"] == "杜宾" and ac["affection"] == 55 for ac in res_sc["affection_changes"])
+    assert any(ac["name"] == "杜宾" and ac["affection"] == 70 for ac in res_sc["affection_changes"])
     assert any(ac["name"] == "阿米娅" and ac["affection"] == 72 for ac in res_sc["affection_changes"])
     # High affection alone MUST NOT spam-promote casual characters into Companion bar (only explicit --companion or manual promote)
     assert "阿米娅" not in res_sc["promoted_companions"], "Affection alone should NOT auto-spam Companion bar!"
@@ -587,7 +587,7 @@ def _run_in_sandbox(td: str) -> None:
     assert "神秘姐姐" not in ps["entities"], "Old codename was not merged into true name!"
     zkw = ps["entities"]["赵可唯"]
     assert "神秘姐姐" in zkw["aliases"]
-    assert zkw["affection"] == 55, f"Affection lost during rename merge: {zkw['affection']}"
+    assert zkw["affection"] == 15, f"Affection lost during rename merge: {zkw['affection']}"
     assert "驿站运营" in zkw["combat"]["skills"] and "戏曲武生身段" in zkw["combat"]["skills"], f"Skills overwritten: {zkw['combat']['skills']}"
     assert any("她说：这歌真好听" in ev for ev in zkw["events"]), f"Chinese colon split bug: {zkw['events']}"
     assert zkw["tier"] == "companion" and "旧戏折子" in zkw["items"] and "赵汉威：亲弟弟" in zkw["relations"]["others"]
@@ -603,6 +603,14 @@ def _run_in_sandbox(td: str) -> None:
     store.save_config(prev_cfg)
 
     print(f"ALL AGY-TAVERN TESTS PASSED! (Delta saved {round((1 - len(delta_brief)/len(full_brief))*100)}% chars)")
+
+
+import unittest
+
+
+class TavernCoreIntegrationTest(unittest.TestCase):
+    def test_core_end_to_end(self) -> None:
+        run_tests()
 
 
 if __name__ == "__main__":

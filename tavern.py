@@ -11,6 +11,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
+from core.avatar_gen import save_avatar_from_file
 from core.novel import NovelWorkshop
 from core.renderer import build_hud_html, format_turn_brief
 from core.session import TavernStore
@@ -308,6 +309,12 @@ def main() -> None:
     p_nmark.add_argument("--world", dest="world_id", default=None)
     p_nmark.add_argument("--scenario", dest="scenario_id", default=None)
     p_nmark.add_argument("--lore", dest="lore_id", default=None)
+
+    p_av = sub.add_parser("set-avatar", parents=[conv_parent], help="Bind a local PNG/JPG image as avatar for a character, codex entity, or persona")
+    p_av.add_argument("--type", dest="target_type", choices=["character", "entity", "persona"], required=True)
+    p_av.add_argument("--id", dest="target_id", required=True)
+    p_av.add_argument("--file", dest="file_path", required=True)
+    p_av.add_argument("--session", dest="session_id", default=None, help="Session ID (used when --type entity)")
 
     args = parser.parse_args()
     cid = args.conv_id
@@ -748,6 +755,22 @@ def main() -> None:
 
     elif args.cmd == "directive-del":
         _print_json({"ok": store.delete_directive(args.dir_id), "id": args.dir_id})
+
+    elif args.cmd == "set-avatar":
+        sid = args.session_id
+        if args.target_type == "entity" and not sid:
+            try:
+                sid = store.get_session(conv_id=cid)["id"]
+            except Exception:
+                sid = None
+        res = save_avatar_from_file(
+            store,
+            target_type=args.target_type,
+            target_id=args.target_id,
+            file_path=args.file_path,
+            session_id=sid,
+        )
+        _print_json({"ok": True, **res})
 
 
 if __name__ == "__main__":

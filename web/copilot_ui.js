@@ -1,4 +1,4 @@
-// AGY-Tavern: Universal AI Copilot Drawer (like Antigravity / DSH console for API mode)
+// AGY-Tavern: Universal AI Copilot Drawer (like Antigravity console for API mode)
 
 let COPILOT_OPEN = false;
 let COPILOT_STREAMING = false;
@@ -70,6 +70,10 @@ function _formatFileSize(bytes) {
   return `${(n / (1024 * 1024)).toFixed(1)}MB`;
 }
 
+function _isSafeImageDataUrl(url) {
+  return typeof url === "string" && /^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(url.trim());
+}
+
 function _renderCopilotAttachBar() {
   const bar = document.getElementById("copilotAttachBar");
   if (!bar) return;
@@ -80,8 +84,8 @@ function _renderCopilotAttachBar() {
   }
   bar.style.display = "flex";
   bar.innerHTML = COPILOT_ATTACHMENTS.map((a, idx) => {
-    const thumb = a.kind === "image" && a.data_url
-      ? `<img class="copilot-attach-thumb" src="${a.data_url}" alt="${esc(a.name)}" />`
+    const thumb = a.kind === "image" && _isSafeImageDataUrl(a.data_url)
+      ? `<img class="copilot-attach-thumb" src="${esc(a.data_url)}" alt="${esc(a.name)}" />`
       : `<span class="copilot-attach-ico">📄</span>`;
     return `
       <div class="copilot-attach-chip" title="${esc(a.name)} (${_formatFileSize(a.size)})">
@@ -109,8 +113,24 @@ function _readFileAsDataUrl(file) {
   });
 }
 
+function _looksLikeBinaryBytes(buf) {
+  const bytes = new Uint8Array(buf);
+  const sampleLen = Math.min(bytes.length, 4096);
+  if (sampleLen === 0) return false;
+  let ctrlCount = 0;
+  for (let i = 0; i < sampleLen; i++) {
+    const b = bytes[i];
+    if (b === 0) return true;
+    if (b < 32 && b !== 9 && b !== 10 && b !== 13) ctrlCount++;
+  }
+  return (ctrlCount / sampleLen) > 0.12;
+}
+
 async function _readFileAsText(file) {
   const buf = await file.arrayBuffer();
+  if (_looksLikeBinaryBytes(buf)) {
+    throw new Error("检测到二进制文件（如 PDF/压缩包/可执行文件），请上传纯文本（.txt/.md/.json/.csv）或图片");
+  }
   try {
     return new TextDecoder("utf-8", { fatal: true }).decode(buf);
   } catch {
@@ -126,6 +146,10 @@ async function onCopilotFilesSelected(fileList) {
   if (!fileList || !fileList.length) return;
   const maxFiles = 6;
   const maxSize = 6 * 1024 * 1024;
+  const maxTotalBytes = 16 * 1024 * 1024; // Keeps JSON+base64 safely below backend 25 MB limit
+  const blockedBinaryExt = /\.(pdf|zip|rar|7z|gz|tar|exe|dll|msi|dmg|docx?|xlsx?|pptx?|mp3|mp4|wav|avi|mkv|sqlite|db)$/i;
+  let curTotalBytes = COPILOT_ATTACHMENTS.reduce((sum, a) => sum + Number(a.size || 0), 0);
+
   for (const file of Array.from(fileList)) {
     if (COPILOT_ATTACHMENTS.length >= maxFiles) {
       toast(`单次最多附加 ${maxFiles} 个文件/图片`);
@@ -135,10 +159,22 @@ async function onCopilotFilesSelected(fileList) {
       toast(`文件过大（超过 6MB）：${file.name}`);
       continue;
     }
-    const isImg = (file.type || "").startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name || "");
+    if (curTotalBytes + (file.size || 0) > maxTotalBytes) {
+      toast(`附件总大小不能超过 16MB（已跳过：${file.name}）`);
+      continue;
+    }
+    const isImg = /^image\/(png|jpeg|jpg|webp|gif)$/i.test(file.type || "") || /\.(png|jpe?g|webp|gif)$/i.test(file.name || "");
+    if (!isImg && blockedBinaryExt.test(file.name || "")) {
+      toast(`暂不支持直接读取二进制文件：${file.name}（请转换为文本或截图）`);
+      continue;
+    }
     try {
       if (isImg) {
         const dataUrl = await _readFileAsDataUrl(file);
+        if (!_isSafeImageDataUrl(dataUrl)) {
+          toast(`仅支持 PNG / JPG / WebP / GIF 格式图片：${file.name}`);
+          continue;
+        }
         COPILOT_ATTACHMENTS.push({
           kind: "image",
           name: file.name || "pasted_image.png",
@@ -146,6 +182,7 @@ async function onCopilotFilesSelected(fileList) {
           size: file.size || 0,
           data_url: dataUrl,
         });
+        curTotalBytes += file.size || 0;
       } else {
         const txt = await _readFileAsText(file);
         COPILOT_ATTACHMENTS.push({
@@ -155,6 +192,7 @@ async function onCopilotFilesSelected(fileList) {
           size: file.size || txt.length,
           content: txt,
         });
+        curTotalBytes += file.size || txt.length;
       }
     } catch (e) {
       toast(`读取 ${file.name} 失败：${e.message || e}`);
@@ -262,8 +300,8 @@ function renderCopilotMessages() {
     const bodyHtml = _renderCopilotMsgBody(m, isUser);
     const attHtml = isUser && Array.isArray(m.attachments) && m.attachments.length
       ? `<div class="copilot-msg-attachments">${m.attachments.map(a =>
-          a.kind === "image" && a.data_url
-            ? `<img class="copilot-msg-img" src="${a.data_url}" alt="${esc(a.name)}" title="${esc(a.name)}" />`
+          a.kind === "image" && _isSafeImageDataUrl(a.data_url)
+            ? `<img class="copilot-msg-img" src="${esc(a.data_url)}" alt="${esc(a.name)}" title="${esc(a.name)}" />`
             : `<span class="tag accent">📄 ${esc(a.name)}</span>`
         ).join("")}</div>`
       : "";
@@ -402,6 +440,14 @@ async function sendCopilotMessage() {
       assistantMsg.content = errText;
     } else {
       assistantMsg.content += `\n\n${errText}`;
+    }
+    // Restore user's draft & attachments when request failed before receiving output
+    if (!isAbort && !assistantMsg.tools.length) {
+      if (inp && !inp.value && rawText) inp.value = rawText;
+      if (!COPILOT_ATTACHMENTS.length && pendingAttachments.length) {
+        COPILOT_ATTACHMENTS = pendingAttachments.slice();
+        _renderCopilotAttachBar();
+      }
     }
     COPILOT_STREAMING = false;
     COPILOT_ABORT = null;

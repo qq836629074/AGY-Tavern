@@ -204,7 +204,9 @@ def _calibrate_act_chapter_ranges(
                 prefix = f"第{sub_s}章 · " if sub_s == sub_e else f"第{sub_s}-{sub_e}章 · "
                 act["title"] = f"{prefix}{title}" if title else prefix.rstrip(" ·")
         else:
-            aid = str(act.get("id") or "").strip() or f"ch{s_ch:02d}_{e_ch:02d}"
+            p_rng = parsed[idx]
+            fallback_id = f"ch{p_rng[0]:02d}_{p_rng[1]:02d}" if p_rng else f"ch{s_ch:02d}_{e_ch:02d}"
+            aid = str(act.get("id") or "").strip() or fallback_id
             cand_id = aid
             suffix = 2
             while cand_id in used_ids:

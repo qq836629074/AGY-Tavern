@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AGY-Tavern · Antigravity 本机酒馆控制台</title>
   <link rel="icon" type="image/x-icon" href="/favicon.ico?v=3" />
-  <link rel="stylesheet" href="/styles.css?v=19" />
+  <link rel="stylesheet" href="/styles.css?v=22" />
 </head>
 <body>
   <div id="appShell" class="app-shell">
@@ -51,8 +51,8 @@
 
       <div id="dropzone" class="dropzone">
         <div>📥 拖拽或点击导入</div>
-        <small>支持角色卡(PNG/JSON)、世界书与 <strong>.txt 小说</strong></small>
-        <input id="fileInput" type="file" accept=".png,.json,.txt" style="display:none" />
+        <small>支持角色卡、世界书、<strong>.txt 小说</strong>与 <strong>.agypack.zip</strong></small>
+        <input id="fileInput" type="file" accept=".png,.json,.txt,.zip" style="display:none" />
       </div>
     </aside>
 
@@ -60,8 +60,8 @@
     <main class="main-stage">
       <header class="topbar" id="topbar"></header>
       <div id="anBar" class="an-bar" style="display:none">
-        <label>📝 作者注释 (Author's Note)</label>
-        <input id="anInput" type="text" placeholder="输入高优先级剧情引导，如：这一幕节奏放慢，氛围偏悬疑暧昧..." />
+        <label title="Author's Note · API 直连模式下固定挂载于最新轮，确保历史消息前缀缓存 100% 稳定">📝 作者注释</label>
+        <input id="anInput" type="text" placeholder="输入高优先级剧情引导（API 模式固定挂最新轮保缓存），如：这一幕节奏放慢，氛围偏悬疑暧昧..." />
         <button id="anSaveBtn" class="btn sm primary">保存</button>
       </div>
       <section id="viewBody" class="view-body"></section>
@@ -359,7 +359,7 @@
     </div>
   </div>
 
-  <!-- Floating Chibi Gemini-niang AI Copilot Widget (API mode only, dsh-whale-widget style) -->
+  <!-- Floating AI Copilot Widget (API mode only) -->
   <button id="copilotFab" class="copilot-mascot" style="display:none" onclick="toggleCopilotDrawer()" title="点击呼出酒馆 AI 管家">
     <span class="copilot-mascot-bubble" id="copilotMascotBubble">✨ AI 管家</span>
     <img src="/gemini_copilot.png?v=1" alt="酒馆 AI 管家" class="copilot-mascot-img" draggable="false" />
@@ -394,12 +394,213 @@
     </div>
   </aside>
 
+  <!-- Worldline Pack Import Preview Modal -->
+  <div id="packImportModal" class="modal-backdrop">
+    <div class="modal" style="max-width:560px;">
+      <h2 id="packModalTitle" style="font-size:16px">📦 世界线整合包预览</h2>
+      <div id="packModalBody"></div>
+      <div class="form-row" style="margin-top:8px;">
+        <label>同名资产冲突处理策略</label>
+        <select id="packConflictPolicy">
+          <option value="skip">🛡️ 跳过同名资产（保留本地现有文件）</option>
+          <option value="rename">✨ 冲突时自动重命名并修正剧本引用（保留两份）</option>
+          <option value="overwrite">⚠️ 覆盖本地同名资产</option>
+        </select>
+      </div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px;">
+        <button class="btn" onclick="closeModal('packImportModal');PENDING_PACK_IMPORT=null;">取消</button>
+        <button class="btn primary" onclick="confirmPackImport()">📥 确认安装世界线包</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Hardcover Story Export Modal -->
+  <div id="bookExportModal" class="modal-backdrop">
+    <div class="modal" style="max-width:460px;">
+      <h2 style="font-size:16px">📖 导出当前分支故事书稿</h2>
+      <div id="bookExportInfo" style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px;"></div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <button class="btn primary" style="padding:14px 10px;display:flex;flex-direction:column;align-items:center;gap:6px;" onclick="downloadSessionBook('html')">
+          <span style="font-size:20px;">📕</span>
+          <strong>精装 HTML 典藏书</strong>
+          <span style="font-size:11px;opacity:0.85;">离线单文件 · 目录 + 双主题</span>
+        </button>
+        <button class="btn" style="padding:14px 10px;display:flex;flex-direction:column;align-items:center;gap:6px;" onclick="downloadSessionBook('md')">
+          <span style="font-size:20px;">📝</span>
+          <strong>纯净 Markdown 书稿</strong>
+          <span style="font-size:11px;color:var(--text-muted);">适合归档 / 二次编辑</span>
+        </button>
+      </div>
+      <div style="display:flex;justify-content:flex-end;margin-top:12px;">
+        <button class="btn" onclick="closeModal('bookExportModal')">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Ambiance & Web Speech TTS Settings Modal -->
+  <div id="immersionModal" class="modal-backdrop">
+    <div class="modal" style="max-width:460px;">
+      <h2 style="font-size:16px">✨ 环境氛围与语音朗读（零外链本地原生）</h2>
+      <div class="form-row">
+        <label>🌌 剧场环境粒子氛围</label>
+        <select id="immAmbianceSel">
+          <option value="auto">✨ 自动随当前天气/时间切换（雨/雪/樱花/星尘）</option>
+          <option value="rain">🌧️ 细雨微光</option>
+          <option value="snow">❄️ 静夜飘雪</option>
+          <option value="sakura">🌸 落樱纷飞</option>
+          <option value="stardust">⭐ 星尘微浮</option>
+          <option value="off">🚫 关闭氛围粒子</option>
+        </select>
+      </div>
+      <div class="form-row">
+        <label>🔊 语音朗读音色（浏览器原生 Web Speech）</label>
+        <select id="immTtsVoiceSel"></select>
+      </div>
+      <div class="form-row">
+        <label>⏱️ 朗读语速：<strong id="immTtsRateVal">1.05x</strong></label>
+        <input id="immTtsRate" type="range" min="0.7" max="1.6" step="0.05" value="1.05" oninput="document.getElementById('immTtsRateVal').textContent=Number(this.value).toFixed(2)+'x'" />
+      </div>
+      <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;margin:4px 0 10px;">
+        <input id="immTtsAuto" type="checkbox" /> 收到最新剧情回复后自动分句朗读
+      </label>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:6px;">
+        <button class="btn sm danger" onclick="stopTts();toast('已停止当前朗读')">⏹ 停止朗读</button>
+        <div style="display:flex;gap:8px;">
+          <button class="btn" onclick="closeModal('immersionModal')">取消</button>
+          <button class="btn primary" onclick="saveImmersionSettings()">保存设置</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Universal Avatar Upload & AI Generator Studio Modal -->
+  <div id="avatarStudioModal" class="modal-backdrop" onpaste="onAvatarPaste(event)">
+    <div class="modal avatar-studio-modal">
+      <div class="av-modal-header">
+        <h2 id="avModalTitle" style="font-size:16px;margin:0;">🎨 头像工坊</h2>
+        <button class="btn sm" type="button" onclick="closeModal('avatarStudioModal')" title="关闭">✕</button>
+      </div>
+
+      <div class="av-studio-grid">
+        <div class="av-left-col">
+          <div id="avPreviewBox"
+               class="av-preview-box"
+               ondragover="event.preventDefault();this.style.borderColor='var(--accent)';"
+               ondragleave="this.style.borderColor='var(--border)';"
+               ondrop="event.preventDefault();this.style.borderColor='var(--border)';if(event.dataTransfer.files[0])handleAvatarLocalFile(event.dataTransfer.files[0]);"
+               onclick="document.getElementById('avLocalFileInput').click()"
+               title="点击选择本地图片，或直接拖拽/Ctrl+V粘贴图片">
+          </div>
+          <input id="avLocalFileInput" type="file" accept="image/png,image/jpeg,image/webp" style="display:none" onchange="if(this.files[0])handleAvatarLocalFile(this.files[0]);this.value='';" />
+          <button class="btn sm" type="button" style="width:100%;justify-content:center;" onclick="document.getElementById('avLocalFileInput').click()">📤 上传本地图片</button>
+          <button id="avDeleteBtn" class="btn sm danger" type="button" style="width:100%;justify-content:center;display:none;" onclick="clearCurrentTargetAvatar()">🗑️ 清除头像</button>
+          <div style="font-size:11px;color:var(--text-muted);text-align:center;line-height:1.45;">支持拖拽或 Ctrl+V 粘贴<br/>自动居中裁切 512×512</div>
+        </div>
+
+        <div class="av-right-col">
+          <div class="form-row">
+            <label>✨ 头像外貌与画面描述（已按角色档案自动生成，可自由编辑）</label>
+            <textarea id="avPromptInput" rows="3" placeholder="例如：银发异色瞳少女，星空发饰，温柔微笑，半身头像..."></textarea>
+          </div>
+
+          <div class="form-row">
+            <label>🎨 画风预设</label>
+            <select id="avStyleSel">
+              <option value="anime">✨ 二次元动漫精绘</option>
+              <option value="painterly">🎨 半厚涂奇幻立绘</option>
+              <option value="watercolor">🌸 日系水彩彩铅</option>
+              <option value="cyber">⚡ 赛博战术干员风</option>
+              <option value="cinematic">🎬 电影级写实肖像</option>
+              <option value="">📝 纯按上方提示词（无附加画风）</option>
+            </select>
+          </div>
+
+          <div class="av-mode-tabs" role="tablist">
+            <button id="avTabAgy" class="av-mode-tab" type="button" onclick="switchAvatarGenMode('antigravity')">🌌 反重力内置生图（免 Key）</button>
+            <button id="avTabApi" class="av-mode-tab" type="button" onclick="switchAvatarGenMode('api')">⚡ API 直连生图</button>
+          </div>
+
+          <!-- Antigravity Native Image Generation Panel -->
+          <div id="avPaneAgy" class="av-mode-pane">
+            <div style="font-size:12px;color:#d6d9ef;line-height:1.6;">
+              <strong>零配置直出：</strong>无需填写任何生图 API Key！点击下方按钮复制生图指令，发给 <strong>Antigravity</strong> 聊天框，它会自动调用内置画图模型生成 1:1 头像并执行 <code style="font-size:11px;">tavern.py set-avatar</code> 自动绑定，本页 2 秒内实时刷新生效。
+            </div>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+              <button id="avCopyAgyBtn" class="btn primary" type="button" onclick="copyAntigravityAvatarPrompt()">🌌 复制反重力生图指令</button>
+              <span style="font-size:11px;color:var(--text-muted);">也可在 Antigravity 出图后直接拖拽/Ctrl+V 粘贴到左侧预览框</span>
+            </div>
+          </div>
+
+          <!-- External Image API Panel -->
+          <div id="avPaneApi" class="av-mode-pane" style="display:none;">
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;justify-content:space-between;">
+              <button id="avGenBtn" class="btn primary" type="button" onclick="triggerAiGenerateAvatar()">✨ 立即调用 API 生图</button>
+              <span style="font-size:11px;color:var(--text-muted);">独立于对话模型，兼容 SiliconFlow / Gemini / OpenAI</span>
+            </div>
+
+            <div class="av-api-box">
+              <div style="display:flex;gap:5px;flex-wrap:wrap;">
+                <button class="btn sm" type="button" onclick="applyImageApiQuickPreset('siliconflow_kolors')">SiliconFlow Kolors</button>
+                <button class="btn sm" type="button" onclick="applyImageApiQuickPreset('siliconflow_flux')">SiliconFlow FLUX</button>
+                <button class="btn sm" type="button" onclick="applyImageApiQuickPreset('gemini_flash_img')">Gemini 生图</button>
+                <button class="btn sm" type="button" onclick="applyImageApiQuickPreset('openai_gpt_img')">OpenAI gpt-image-1</button>
+              </div>
+              <label style="display:flex;align-items:flex-start;gap:6px;font-size:11.5px;line-height:1.45;cursor:pointer;">
+                <input id="avImgUseActive" type="checkbox" style="margin-top:2px;flex-shrink:0;" />
+                <span>复用当前激活的对话 API 地址与 Key（中转站/Gemini 适用；DeepSeek 暂不支持生图）</span>
+              </label>
+              <div class="av-api-grid-2">
+                <div class="form-row">
+                  <label>接口协议</label>
+                  <select id="avImgProvider">
+                    <option value="openai_compat">OpenAI 兼容 (/images/generations)</option>
+                    <option value="gemini">Gemini 原生生图 (:generateContent)</option>
+                    <option value="gemini_imagen">Google Imagen (:predict)</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>生图模型名</label>
+                  <input id="avImgModel" type="text" placeholder="Kwai-Kolors/Kolors" />
+                </div>
+              </div>
+              <div class="av-api-grid-2">
+                <div class="form-row">
+                  <label>Base URL</label>
+                  <input id="avImgBaseUrl" type="text" placeholder="https://api.siliconflow.cn/v1" />
+                </div>
+                <div class="form-row">
+                  <label>生图 API Key</label>
+                  <input id="avImgApiKey" type="password" placeholder="留空则沿用已保存 Key" />
+                </div>
+              </div>
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                <div id="avImgKeyHint" style="font-size:11px;color:var(--text-muted);flex:1;min-width:0;"></div>
+                <button class="btn sm" type="button" onclick="saveAvatarImageApiConfig()">💾 保存生图配置</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="avStatusText" class="av-status-text"></div>
+        </div>
+      </div>
+
+      <div class="av-modal-footer">
+        <button class="btn" type="button" onclick="closeModal('avatarStudioModal')">关闭</button>
+        <button id="avApplyBtn" class="btn primary" type="button" style="display:none;" onclick="applyPendingAvatar()">✅ 设为当前头像</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast"></div>
   <script src="/manage_actions.js?v=1"></script>
-  <script src="/api_chat.js?v=16"></script>
+  <script src="/pack_export_ui.js?v=1"></script>
+  <script src="/avatar_ui.js?v=3"></script>
+  <script src="/graph_ui.js?v=5"></script>
+  <script src="/ambiance_tts.js?v=1"></script>
+  <script src="/api_chat.js?v=17"></script>
   <script src="/novel_api.js?v=4"></script>
   <script src="/copilot_ui.js?v=10"></script>
   <script src="/onboarding.js?v=2"></script>
-  <script src="/app.js?v=35"></script>
+  <script src="/app.js?v=37"></script>
 </body>
 </html>

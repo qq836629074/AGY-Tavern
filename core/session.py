@@ -83,57 +83,6 @@ class TavernStore:
         ):
             d.mkdir(parents=True, exist_ok=True)
 
-        default_dirs = self.data_dir / "directives.default.json"
-        if not self.directives_path.exists():
-            init_dirs: list[Any] = []
-            if default_dirs.exists():
-                try:
-                    raw_d = self._read_json(default_dirs)
-                    if isinstance(raw_d, list):
-                        init_dirs = raw_d
-                except Exception:
-                    init_dirs = []
-            self._write_json(self.directives_path, init_dirs)
-        elif default_dirs.exists():
-            try:
-                raw_d = self._read_json(default_dirs)
-                local_dirs = self._read_json(self.directives_path)
-                if isinstance(raw_d, list) and isinstance(local_dirs, list):
-                    local_by_id = {
-                        str(item.get("id") or ""): item
-                        for item in local_dirs
-                        if isinstance(item, dict) and item.get("id")
-                    }
-                    changed = False
-                    for def_item in raw_d:
-                        if not isinstance(def_item, dict):
-                            continue
-                        did = str(def_item.get("id") or "").strip()
-                        if not did:
-                            continue
-                        if did not in local_by_id:
-                            new_item = copy.deepcopy(def_item)
-                            local_dirs.append(new_item)
-                            local_by_id[did] = new_item
-                            changed = True
-                        else:
-                            loc_item = local_by_id[did]
-                            def_ts = str(def_item.get("updated_at") or "")
-                            loc_ts = str(loc_item.get("updated_at") or "")
-                            if def_ts > loc_ts:
-                                preserved_enabled = (
-                                    loc_item["enabled"] if "enabled" in loc_item else def_item.get("enabled", True)
-                                )
-                                for field in ("title", "content", "category", "scope", "target", "order", "updated_at"):
-                                    if field in def_item:
-                                        loc_item[field] = copy.deepcopy(def_item[field])
-                                loc_item["enabled"] = preserved_enabled
-                                changed = True
-                    if changed:
-                        self._write_json(self.directives_path, local_dirs)
-            except Exception:
-                pass
-
         if not self.config_path.exists():
             default_cfg = self.data_dir / "config.default.json"
             init_cfg: dict[str, Any] = {
@@ -151,6 +100,64 @@ class TavernStore:
                 except Exception:
                     pass
             self._write_json(self.config_path, init_cfg)
+
+        default_dirs = self.data_dir / "directives.default.json"
+        if not self.directives_path.exists():
+            init_dirs: list[Any] = []
+            if default_dirs.exists():
+                try:
+                    raw_d = self._read_json(default_dirs)
+                    if isinstance(raw_d, list):
+                        init_dirs = raw_d
+                except Exception:
+                    init_dirs = []
+            with self._store_lock():
+                if not self.directives_path.exists():
+                    self._write_json(self.directives_path, init_dirs)
+        elif default_dirs.exists():
+            try:
+                with self._store_lock():
+                    raw_d = self._read_json(default_dirs)
+                    local_dirs = self._read_json(self.directives_path)
+                    cfg_now = self.get_config()
+                    deleted_ids = {str(x) for x in (cfg_now.get("deleted_directives") or []) if x}
+                    if isinstance(raw_d, list) and isinstance(local_dirs, list):
+                        local_by_id = {
+                            str(item.get("id") or ""): item
+                            for item in local_dirs
+                            if isinstance(item, dict) and item.get("id")
+                        }
+                        changed = False
+                        for def_item in raw_d:
+                            if not isinstance(def_item, dict):
+                                continue
+                            did = str(def_item.get("id") or "").strip()
+                            if not did or did in deleted_ids:
+                                continue
+                            if did not in local_by_id:
+                                new_item = copy.deepcopy(def_item)
+                                local_dirs.append(new_item)
+                                local_by_id[did] = new_item
+                                changed = True
+                            else:
+                                loc_item = local_by_id[did]
+                                if loc_item.get("user_edited"):
+                                    continue
+                                def_ts = str(def_item.get("updated_at") or "")
+                                loc_ts = str(loc_item.get("updated_at") or "")
+                                if def_ts > loc_ts:
+                                    preserved_enabled = (
+                                        loc_item["enabled"] if "enabled" in loc_item else def_item.get("enabled", True)
+                                    )
+                                    for field in ("title", "content", "category", "scope", "target", "order", "updated_at"):
+                                        if field in def_item:
+                                            loc_item[field] = copy.deepcopy(def_item[field])
+                                    loc_item["enabled"] = preserved_enabled
+                                    changed = True
+                        if changed:
+                            self._write_json(self.directives_path, local_dirs)
+            except Exception:
+                pass
 
     @contextlib.contextmanager
     def _store_lock(self):
@@ -301,6 +308,7 @@ class TavernStore:
                         "category": category,
                         "enabled": bool(enabled),
                         "order": int(order),
+                        "user_edited": True,
                         "updated_at": now_iso(),
                     }
                 )
@@ -339,6 +347,22 @@ class TavernStore:
             if len(new_items) == len(items):
                 return False
             self._save_directives(new_items)
+            # Track deleted built-in directive IDs so hot-merge will not resurrect them on restart
+            default_dirs = self.data_dir / "directives.default.json"
+            if default_dirs.exists():
+                try:
+                    raw_d = self._read_json(default_dirs)
+                    if isinstance(raw_d, list) and any(
+                        isinstance(d, dict) and str(d.get("id") or "") == str(dir_id) for d in raw_d
+                    ):
+                        cfg = self.get_config()
+                        del_ids = list(cfg.get("deleted_directives") or [])
+                        if str(dir_id) not in del_ids:
+                            del_ids.append(str(dir_id))
+                            cfg["deleted_directives"] = del_ids
+                            self.save_config(cfg)
+                except Exception:
+                    pass
             return True
 
     def get_active_directives(self, session: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1052,8 +1076,18 @@ class TavernStore:
                 entry["content"], char["name"], persona["name"], entry_state
             )
 
-        # Build static preloaded lorebook list (up to 24,000 chars) for API Prefix Caching
+        # Build static preloaded lorebook list (up to 24,000 chars) for API Prefix Caching.
+        # Respect SillyTavern delay/probability gates unconditionally; by default only `constant=True`
+        # entries are preloaded so keyword/selective/delayed entries never spoil future plot beats.
+        # Users can opt into `preload_all_lore=True` (session or config) for aggressive all-lore caching.
         STATIC_LORE_CHAR_BUDGET = 24000
+        cfg_preload = False
+        try:
+            cfg_preload = bool(self.get_config().get("preload_all_lore", False))
+        except Exception:
+            cfg_preload = False
+        preload_all_lore = bool(session.get("preload_all_lore", cfg_preload))
+
         raw_static_candidates: list[tuple[tuple[int, int, str, str], str, dict[str, Any]]] = []
         seen_static_keys: set[str] = set()
         for book in books:
@@ -1068,6 +1102,15 @@ class TavernStore:
                     continue
                 if not entry.get("enabled", True):
                     continue
+                if int(entry.get("probability", 100)) <= 0:
+                    continue
+                if int(entry.get("delay") or 0) > next_floor:
+                    continue
+                is_const = bool(entry.get("constant", False))
+                if not is_const and not preload_all_lore:
+                    continue
+                if is_const and int(entry.get("delay") or 0) > 0:
+                    continue
                 raw_content = str(entry.get("content") or "").strip()
                 if not raw_content:
                     continue
@@ -1077,7 +1120,7 @@ class TavernStore:
                     continue
                 seen_static_keys.add(ekey)
                 sort_key = (
-                    0 if entry.get("constant") else 1,
+                    0 if is_const else 1,
                     -int(entry.get("order", 100)),
                     bid,
                     uid,
@@ -1476,7 +1519,13 @@ class TavernStore:
                 conv_id=conv_id,
                 freeze_probability=True,
             )
-        prev_state = copy.deepcopy(head.get("state") or {})
+        swipe_parent_node = (
+            session["nodes"].get(head.get("parent"))
+            if (as_swipe and head.get("role") == "assistant" and head.get("parent"))
+            else None
+        )
+        base_state_node = swipe_parent_node if isinstance(swipe_parent_node, dict) else head
+        prev_state = copy.deepcopy(base_state_node.get("state") or {})
         new_state = copy.deepcopy(prev_state)
         affection_delta = 0
 
@@ -1658,11 +1707,15 @@ class TavernStore:
         # Advance live Scenario Spine (acts & world clock)
         sc = session.get("scenario")
         scenario_progress = None
+        act_clear_snapshot: dict[str, Any] | None = None
         if isinstance(sc, dict):
             acts = sc.get("acts") or []
+            cleared_act: dict[str, Any] | None = None
             if act_done:
                 for a in acts:
                     if a.get("id") == act_done:
+                        if a.get("status") != "done":
+                            cleared_act = a
                         a["status"] = "done"
                 if not any(a.get("status") == "active" for a in acts):
                     for a in acts:
@@ -1674,6 +1727,7 @@ class TavernStore:
                 for idx, a in enumerate(acts):
                     if a.get("status") == "active":
                         a["status"] = "done"
+                        cleared_act = a
                         if idx + 1 < len(acts):
                             acts[idx + 1]["status"] = "active"
                         advanced = True
@@ -1697,9 +1751,23 @@ class TavernStore:
                 custom_map = dict(new_state.get("custom") or {})
                 custom_map["当前章节"] = cur_act.get("title", "")
                 new_state["custom"] = custom_map
+            if cleared_act is not None:
+                act_clear_snapshot = {
+                    "cleared_id": str(cleared_act.get("id") or ""),
+                    "cleared_title": str(cleared_act.get("title") or "阶段章节"),
+                    "cleared_goal": str(cleared_act.get("goal") or ""),
+                    "next_id": str(cur_act.get("id") or "") if cur_act else "",
+                    "next_title": str(cur_act.get("title") or "") if cur_act else "全章完结",
+                    "done_count": sum(1 for a in acts if a.get("status") == "done"),
+                    "total_acts": len(acts),
+                    "scenario_name": str(sc.get("name") or ""),
+                    "all_done": cur_act is None,
+                    "floor": head["floor"] if as_swipe else (head["floor"] + 2),
+                }
             scenario_progress = {
                 "active_act": cur_act["title"] if cur_act else "全章完结",
                 "clock": sc.get("clock"),
+                "act_clear": act_clear_snapshot,
             }
 
         if chapter_note:
@@ -1790,8 +1858,12 @@ class TavernStore:
                 head["triggered_lore"] = triggered_names
             if check_result is not None:
                 head["check_result"] = check_result
+            if act_clear_snapshot is not None:
+                head["act_clear"] = act_clear_snapshot
             head["timestamp"] = now_iso()
             parent_node = session["nodes"].get(head.get("parent")) if head.get("parent") else None
+            if user_api_content and isinstance(parent_node, dict) and parent_node.get("role") == "user":
+                parent_node["api_content"] = str(user_api_content)
             self._attach_codex_snapshot(session, head, parent_node)
             self.save_session(session)
             turns_in_conv = self.bump_conv_turns(
@@ -1862,6 +1934,7 @@ class TavernStore:
             "check_result": check_result,
             "discovered_npcs": newly_discovered_npcs,
             "removed_npcs": removed_npcs,
+            "act_clear": act_clear_snapshot,
             "promoted_companions": promoted_companions,
             "married_partners": married_partners,
             "born_children": born_children,
@@ -2078,6 +2151,16 @@ class TavernStore:
             )
             self._write_json(safe_id_path(self.chars_dir, card["id"], ".json"), card)
             ent["promoted_card_id"] = card["id"]
+            # Carry over custom entity avatar to the newly promoted character card
+            av_key = str(ent.get("avatar_key") or "").strip()
+            if av_key:
+                try:
+                    src_av = safe_id_path(self.avatars_dir, av_key, ".png")
+                    if src_av.exists() and src_av.is_file():
+                        dst_av = safe_id_path(self.avatars_dir, card["id"], ".png")
+                        dst_av.write_bytes(src_av.read_bytes())
+                except Exception:
+                    pass
             self.save_session(session)
             if add_to_cast:
                 self.add_cast_member(card["id"], session_id=session["id"])
@@ -2151,6 +2234,7 @@ class TavernStore:
                 "items": items,
                 "auto_discovered": bool(entity.get("auto_discovered", prev_e.get("auto_discovered", False))),
                 "promoted_card_id": prev_e.get("promoted_card_id"),
+                "avatar_key": entity.get("avatar_key") or prev_e.get("avatar_key"),
                 "first_floor": prev_e.get("first_floor", head["floor"]),
                 "last_floor": head["floor"],
             }
@@ -2335,33 +2419,44 @@ class TavernStore:
                 session["player_profile"] = copy.deepcopy(snap["player_profile"])
             if snap.get("scenario") is not None:
                 session["scenario"] = copy.deepcopy(snap["scenario"])
-            elif isinstance(snap.get("scenario_progress"), dict) and isinstance(session.get("scenario"), dict):
+            elif isinstance(snap.get("scenario_progress"), dict):
                 sp = snap["scenario_progress"]
-                sc = session["scenario"]
-                status_list = [a for a in (sp.get("act_status") or []) if isinstance(a, dict)]
-                status_by_id = {
-                    str(a.get("id")): a.get("status")
-                    for a in status_list
-                    if a.get("id") is not None
-                }
-                base_acts = [
-                    a for a in (sc.get("acts") or [])
-                    if isinstance(a, dict) and not a.get("_dynamic")
-                ]
-                extra_acts = [
-                    copy.deepcopy(a) for a in (sp.get("extra_acts") or [])
-                    if isinstance(a, dict)
-                ]
-                restored_acts = base_acts + extra_acts
-                for idx, act in enumerate(restored_acts):
-                    aid = act.get("id")
-                    if aid is not None and str(aid) in status_by_id:
-                        act["status"] = status_by_id[str(aid)]
-                    elif idx < len(status_list) and status_list[idx].get("status") is not None:
-                        act["status"] = status_list[idx]["status"]
-                sc["acts"] = restored_acts
-                if sp.get("clock_current") is not None and isinstance(sc.get("clock"), dict):
-                    sc["clock"]["current"] = sp["clock_current"]
+                sp_id = str(sp.get("id") or "").strip()
+                sc = session.get("scenario")
+                if not isinstance(sc, dict) and sp_id:
+                    try:
+                        sc = copy.deepcopy(self.get_scenario(sp_id))
+                        session["scenario"] = sc
+                        session["scenario_id"] = sp_id
+                    except Exception:
+                        sc = None
+                if isinstance(sc, dict):
+                    sc_id = str(sc.get("id") or "").strip()
+                    if not sp_id or not sc_id or sp_id == sc_id:
+                        status_list = [a for a in (sp.get("act_status") or []) if isinstance(a, dict)]
+                        status_by_id = {
+                            str(a.get("id")): a.get("status")
+                            for a in status_list
+                            if a.get("id") is not None
+                        }
+                        base_acts = [
+                            a for a in (sc.get("acts") or [])
+                            if isinstance(a, dict) and not a.get("_dynamic")
+                        ]
+                        extra_acts = [
+                            copy.deepcopy(a) for a in (sp.get("extra_acts") or [])
+                            if isinstance(a, dict)
+                        ]
+                        restored_acts = base_acts + extra_acts
+                        for idx, act in enumerate(restored_acts):
+                            aid = act.get("id")
+                            if aid is not None and str(aid) in status_by_id:
+                                act["status"] = status_by_id[str(aid)]
+                            elif idx < len(status_list) and status_list[idx].get("status") is not None:
+                                act["status"] = status_list[idx]["status"]
+                        sc["acts"] = restored_acts
+                        if sp.get("clock_current") is not None and isinstance(sc.get("clock"), dict):
+                            sc["clock"]["current"] = sp["clock_current"]
             return
         # Legacy fallback for older nodes created before per-node codex snapshots:
         # prune entities & events from floors strictly after target_node['floor']

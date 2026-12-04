@@ -165,13 +165,140 @@ if (!window._DS_PEAK_TIMER) {
   }, 30000);
 }
 
-function renderRichProse(raw) {
-  // XSS-safe lightweight Markdown rendering for full-length API story prose
-  let s = esc(raw || "");
+function _renderInlineMd(rawText) {
+  let s = esc(rawText || "");
   s = s.replace(/^&gt;\s?(.*)$/gm, "<blockquote>$1</blockquote>");
   s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
   s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
   return s;
+}
+
+function _buildSimChatCardHtml(title, rawLines, isTerminal) {
+  const sess = (typeof DATA !== "undefined" && DATA) ? DATA.active_session : null;
+  const playerNames = new Set(
+    [
+      sess && sess.persona_name,
+      sess && sess.player_profile && sess.player_profile.basic && sess.player_profile.basic.name,
+      "我",
+      "你",
+      "博士",
+      "主角",
+    ]
+      .filter(Boolean)
+      .map(x => String(x).trim())
+  );
+
+  const bubbles = [];
+  for (const rawLine of rawLines) {
+    const line = String(rawLine || "").trim();
+    if (!line) continue;
+    // System notice line like [系统] xxx or —— xxx ——
+    const sysMatch = line.match(/^(?:[\[【](?:系统|提示|群公告|PRTS)[\]】]\s*|——\s*)(.+?)(?:\s*——)?$/);
+    if (sysMatch) {
+      bubbles.push(`<div class="sim-chat-sys">${esc(sysMatch[1].trim())}</div>`);
+      continue;
+    }
+    // Optional timestamp + speaker: message
+    const msgMatch = line.match(/^(?:[\[（(](\d{1,2}:\d{2})[\]）)]\s*)?([^:：\n]{1,18})\s*[:：]\s*(.+)$/);
+    if (msgMatch) {
+      const ts = msgMatch[1] || "";
+      const speaker = msgMatch[2].replace(/^\*+|\*+$/g, "").trim();
+      const content = msgMatch[3].trim();
+      const isSelf = playerNames.has(speaker);
+      const initial = speaker.slice(0, 1) || "✦";
+      // Stable hue per speaker
+      let h = 0;
+      for (let i = 0; i < speaker.length; i++) h = (h * 31 + speaker.charCodeAt(i)) % 360;
+      const avBg = isSelf ? "var(--accent)" : `hsl(${h}, 52%, 44%)`;
+      bubbles.push(`
+        <div class="sim-msg ${isSelf ? "self" : "other"}">
+          <div class="sim-av" style="background:${avBg};">${esc(initial)}</div>
+          <div class="sim-bubble-col">
+            <div class="sim-meta"><span>${esc(speaker)}</span>${ts ? `<span>${esc(ts)}</span>` : ""}</div>
+            <div class="sim-bubble">${_renderInlineMd(content)}</div>
+          </div>
+        </div>
+      `);
+    } else {
+      bubbles.push(`<div class="sim-chat-sys">${_renderInlineMd(line)}</div>`);
+    }
+  }
+  if (!bubbles.length) return "";
+  const themeCls = isTerminal ? "terminal" : "phone";
+  const icon = isTerminal ? "📡" : "📱";
+  const statusRight = isTerminal ? "PRTS · ENCRYPTED" : "5G · 98%";
+  return `
+    <div class="sim-chat-card ${themeCls}">
+      <div class="sim-chat-top">
+        <span class="sim-chat-title">${icon} ${esc(title || (isTerminal ? "PRTS 战术通讯" : "群聊消息"))}</span>
+        <span class="sim-chat-signal">${statusRight}</span>
+      </div>
+      <div class="sim-chat-body">${bubbles.join("")}</div>
+    </div>
+  `;
+}
+
+function renderRichProse(raw) {
+  // XSS-safe rich prose renderer (works in BOTH API & Antigravity modes)
+  // Supports simulated Phone / PRTS Terminal group chat cards with zero system_prompt change
+  const src = String(raw || "");
+  if (!src) return "";
+
+  const tokens = [];
+  const placeholder = idx => `\u0000SIMCHAT_${idx}\u0000`;
+
+  // 1. Explicit fenced blocks: [群聊: 群名] ... [/群聊] or [PRTS: 频道] ... [/PRTS] or [终端: 频道] ... [/终端]
+  let text = src.replace(
+    /[\[【]\s*(群聊|手机群聊|微信群|微信|PRTS|PRTS通讯|终端|终端通讯)\s*(?:[:：]\s*([^\]】\n]+))?[\]】]\s*\n([\s\S]*?)\n\s*[\[【]\/\s*(?:群聊|手机群聊|微信群|微信|PRTS|PRTS通讯|终端|终端通讯)\s*[\]】]/gi,
+    (_, kind, title, inner) => {
+      const isTerm = /prts|终端/i.test(kind);
+      const html = _buildSimChatCardHtml((title || kind).trim(), inner.split(/\r?\n/), isTerm);
+      if (!html) return _;
+      const id = tokens.push(html) - 1;
+      return `\n${placeholder(id)}\n`;
+    }
+  );
+
+  // 2. Natural Chinese novel chat header followed by 2+ "Speaker: content" lines
+  const lines = text.split(/\r?\n/);
+  const rebuilt = [];
+  const headRe = /^(?:\*\*|__)?[\[【]\s*(手机群聊|微信群聊|微信群|群聊|PRTS通讯|PRTS|罗德岛通讯|终端通讯|私聊)\s*[:：]\s*([^\]】\n]+?)[\]】](?:\*\*|__)?\s*$/i;
+  const chatLineRe = /^(?:[\[（(]\d{1,2}:\d{2}[\]）)]\s*)?[^:：\n]{1,18}\s*[:：]\s*.+$|^(?:[\[【](?:系统|提示|群公告|PRTS)[\]】]|——)/;
+
+  for (let i = 0; i < lines.length; i++) {
+    const hm = lines[i].trim().match(headRe);
+    if (hm) {
+      const kind = hm[1];
+      const title = hm[2].trim();
+      const collected = [];
+      let j = i + 1;
+      while (j < lines.length) {
+        const cur = lines[j].trim();
+        if (!cur) break;
+        if (chatLineRe.test(cur)) {
+          collected.push(cur);
+          j++;
+        } else {
+          break;
+        }
+      }
+      if (collected.length >= 2) {
+        const isTerm = /prts|罗德岛|终端/i.test(kind);
+        const html = _buildSimChatCardHtml(title, collected, isTerm);
+        if (html) {
+          const id = tokens.push(html) - 1;
+          rebuilt.push(placeholder(id));
+          i = j - 1;
+          continue;
+        }
+      }
+    }
+    rebuilt.push(lines[i]);
+  }
+
+  let rendered = _renderInlineMd(rebuilt.join("\n"));
+  rendered = rendered.replace(/\u0000SIMCHAT_(\d+)\u0000/g, (_, idx) => tokens[Number(idx)] || "");
+  return rendered;
 }
 
 async function setEngineMode(mode) {
@@ -234,7 +361,12 @@ function renderApiActionDock(dock, sess) {
   const keyWarn = prof && !prof.has_key && !isLocalNoKeyProfile(prof)
     ? `<span class="tag" style="color:var(--gold);border-color:rgba(234,185,109,0.45);cursor:pointer;" onclick="switchTab('api')">⚠️ 尚未填写 API Key，点此配置</span>`
     : `<span class="tag green">● API 直连就绪 · ${esc(prof ? prof.model : "未配置")}</span>`;
-  let effCache = API_LAST_CACHE_INFO && API_LAST_CACHE_INFO.session_id === sess.id ? API_LAST_CACHE_INFO : null;
+  let effCache = (
+    API_LAST_CACHE_INFO
+    && API_LAST_CACHE_INFO.session_id === sess.id
+    && API_LAST_CACHE_INFO.branch === sess.active_branch
+    && Number(API_LAST_CACHE_INFO.floor) === Number(sess.current_floor)
+  ) ? API_LAST_CACHE_INFO : null;
   if ((!effCache || !(effCache.prompt_tokens > 0)) && sess && Array.isArray(sess.messages)) {
     for (let i = sess.messages.length - 1; i >= 0; i--) {
       const mu = sess.messages[i]?.usage;
@@ -536,8 +668,11 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
           const ct = Number(u.cached_tokens || 0);
           const mt = Number(u.miss_tokens != null ? u.miss_tokens : Math.max(0, pt - ct));
           if (pt > 0) {
+            const resObj = ev.result || {};
             API_LAST_CACHE_INFO = {
               session_id: sess.id,
+              branch: resObj.branch || sess.active_branch,
+              floor: resObj.floor != null ? Number(resObj.floor) : Number(sess.current_floor),
               prompt_tokens: pt,
               cached_tokens: ct,
               miss_tokens: mt,
