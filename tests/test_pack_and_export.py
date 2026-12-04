@@ -922,6 +922,81 @@ class PackAndExportTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_custom_background_upload_replace_reject_and_clear(self) -> None:
+        import http.client
+        import threading
+        from http.server import ThreadingHTTPServer
+        import web_ui
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = TavernStore(root)
+
+            class _BoundHandler(web_ui.TavernRequestHandler):
+                def log_message(self, format: str, *args: object) -> None:
+                    return
+
+            _BoundHandler.store = store
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _BoundHandler)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                def _req(method: str, path: str, body: bytes | None = None, ctype: str = "application/json"):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                    headers = {"Origin": f"http://127.0.0.1:{port}"}
+                    if body is not None:
+                        headers["Content-Type"] = ctype
+                    conn.request(method, path, body=body, headers=headers)
+                    resp = conn.getresponse()
+                    raw = resp.read()
+                    ct = resp.getheader("Content-Type", "")
+                    conn.close()
+                    return resp.status, ct, raw
+
+                # 1. Initially empty
+                st, _, raw = _req("GET", "/api/bg/info")
+                self.assertEqual(st, 200)
+                self.assertFalse(json.loads(raw.decode("utf-8"))["has_bg"])
+                st404, _, _ = _req("GET", "/api/bg/current")
+                self.assertEqual(st404, 404)
+
+                # 2. Reject invalid non-image bytes
+                st_bad, _, raw_bad = _req("POST", "/api/bg/upload", b"not-an-image-file-1234", "application/octet-stream")
+                self.assertEqual(st_bad, 400)
+                self.assertIn("不支持的图片格式", json.loads(raw_bad.decode("utf-8")).get("error", ""))
+
+                # 3. Upload valid PNG via raw binary stream
+                png_bytes = b"\x89PNG\r\n\x1a\n" + (b"\x00" * 64)
+                st_png, _, raw_png = _req("POST", "/api/bg/upload", png_bytes, "image/png")
+                self.assertEqual(st_png, 200)
+                info_png = json.loads(raw_png.decode("utf-8"))
+                self.assertTrue(info_png["has_bg"])
+                self.assertEqual(info_png["mime"], "image/png")
+
+                st_get, ct_get, got_bytes = _req("GET", "/api/bg/current")
+                self.assertEqual(st_get, 200)
+                self.assertEqual(ct_get, "image/png")
+                self.assertEqual(got_bytes, png_bytes)
+
+                # 4. Replace with JPEG: old PNG cleaned up automatically
+                jpg_bytes = b"\xff\xd8\xff\xe0" + (b"\x11" * 64)
+                st_jpg, _, raw_jpg = _req("POST", "/api/bg/upload", jpg_bytes, "image/jpeg")
+                self.assertEqual(st_jpg, 200)
+                self.assertEqual(json.loads(raw_jpg.decode("utf-8"))["mime"], "image/jpeg")
+                self.assertFalse((store.data_dir / "backgrounds" / "custom_bg.png").exists())
+                self.assertTrue((store.data_dir / "backgrounds" / "custom_bg.jpg").exists())
+
+                # 5. Clear custom background
+                st_clr, _, raw_clr = _req("POST", "/api/bg/clear", b"{}", "application/json")
+                self.assertEqual(st_clr, 200)
+                self.assertFalse(json.loads(raw_clr.decode("utf-8"))["has_bg"])
+                st_after, _, _ = _req("GET", "/api/bg/current")
+                self.assertEqual(st_after, 404)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

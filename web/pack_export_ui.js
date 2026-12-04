@@ -178,7 +178,7 @@ async function inspectAndOpenPackModal(filename, b64) {
     <div style="font-size:12.5px;color:var(--text-muted);margin-bottom:8px;">
       世界观：<strong style="color:var(--text);">${esc(prev.world)}</strong> · 包版本 v${esc(prev.pack_version)}
     </div>
-    ${prev.summary ? `<div style="font-size:12.5px;color:#d6d9ec;background:rgba(12,14,23,0.45);padding:8px 10px;border-radius:8px;border:1px solid var(--border);margin-bottom:10px;">${esc(prev.summary)}</div>` : ""}
+    ${prev.summary ? `<div style="font-size:12.5px;color:var(--text-body);background:var(--bg-sub);padding:8px 10px;border-radius:8px;border:1px solid var(--border);margin-bottom:10px;">${esc(prev.summary)}</div>` : ""}
     ${conflictBanner}
     <div style="max-height:240px;overflow-y:auto;padding-right:4px;">${sections || "<div style='font-size:12px;color:var(--text-muted);'>（未检测到可安装资产）</div>"}</div>
   `;

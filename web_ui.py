@@ -86,6 +86,68 @@ from core.tavern_agent import run_tavern_agent_stream
 
 MAX_BODY_BYTES = 36 * 1024 * 1024  # 36 MB JSON/base64 upload limit
 MAX_NOVEL_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB raw binary TXT novel upload limit
+MAX_BG_UPLOAD_BYTES = 25 * 1024 * 1024  # 25 MB custom wallpaper image upload limit
+_BG_FORMATS: tuple[tuple[str, str], ...] = (
+    (".png", "image/png"),
+    (".jpg", "image/jpeg"),
+    (".webp", "image/webp"),
+    (".gif", "image/gif"),
+)
+
+
+def _detect_bg_image_format(raw: bytes) -> tuple[str, str]:
+    """Validate uploaded wallpaper bytes via magic headers (PNG / JPEG / WebP / GIF)."""
+    if len(raw) < 12:
+        raise ValueError("上传的文件不是有效的图片格式（仅支持 PNG / JPG / WebP / GIF）")
+    if raw[:8] == b"\x89PNG\r\n\x1a\n":
+        return ".png", "image/png"
+    if raw[:3] == b"\xff\xd8\xff":
+        return ".jpg", "image/jpeg"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return ".webp", "image/webp"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif", "image/gif"
+    raise ValueError("不支持的图片格式，请上传 PNG、JPG、WebP 或 GIF 图片")
+
+
+def _find_custom_bg_file(store: TavernStore) -> tuple[Path, str] | None:
+    bg_dir = store.data_dir / "backgrounds"
+    if not bg_dir.exists():
+        return None
+    for ext, mime in _BG_FORMATS:
+        p = bg_dir / f"custom_bg{ext}"
+        if p.exists() and p.is_file():
+            return p, mime
+    return None
+
+
+def _save_custom_bg_bytes(store: TavernStore, raw: bytes) -> dict[str, Any]:
+    ext, mime = _detect_bg_image_format(raw)
+    bg_dir = store.data_dir / "backgrounds"
+    bg_dir.mkdir(parents=True, exist_ok=True)
+    for old_ext, _ in _BG_FORMATS:
+        old_p = bg_dir / f"custom_bg{old_ext}"
+        if old_p.exists() and old_ext != ext:
+            old_p.unlink(missing_ok=True)
+    target = bg_dir / f"custom_bg{ext}"
+    tmp = bg_dir / f"custom_bg{ext}.tmp"
+    tmp.write_bytes(raw)
+    tmp.replace(target)
+    st = target.stat()
+    return {
+        "has_bg": True,
+        "url": f"/api/bg/current?v={st.st_mtime_ns}",
+        "mime": mime,
+        "size": st.st_size,
+    }
+
+
+def _clear_custom_bg(store: TavernStore) -> None:
+    bg_dir = store.data_dir / "backgrounds"
+    if not bg_dir.exists():
+        return
+    for ext, _ in _BG_FORMATS:
+        (bg_dir / f"custom_bg{ext}").unlink(missing_ok=True)
 ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _SESSION_LIST_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
 _SESSION_LIST_CACHE_LOCK = threading.Lock()
@@ -655,6 +717,37 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     )
                 return
 
+            if path == "/api/bg/info":
+                found = _find_custom_bg_file(self.store)
+                if found:
+                    bp, mime = found
+                    st = bp.stat()
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "has_bg": True,
+                            "url": f"/api/bg/current?v={st.st_mtime_ns}",
+                            "mime": mime,
+                            "size": st.st_size,
+                        }
+                    )
+                else:
+                    self._send_json({"ok": True, "has_bg": False, "url": None, "size": 0})
+                return
+
+            if path == "/api/bg/current":
+                found = _find_custom_bg_file(self.store)
+                if found:
+                    bp, mime = found
+                    self._send_bytes(
+                        bp.read_bytes(),
+                        mime,
+                        extra_headers={"Cache-Control": "no-cache"},
+                    )
+                else:
+                    self._send_json({"error": "No custom background set"}, 404)
+                return
+
             if path.startswith("/api/avatars/"):
                 fname = path[len("/api/avatars/"):]
                 if not fname or "/" in fname or "\\" in fname or not fname.lower().endswith(".png"):
@@ -1170,6 +1263,12 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "novel": manifest})
                 return
 
+            if path == "/api/bg/upload" and ctype != "application/json":
+                raw_bytes = self._read_raw_body(MAX_BG_UPLOAD_BYTES, label="背景图片")
+                info = _save_custom_bg_bytes(store, raw_bytes)
+                self._send_json({"ok": True, **info})
+                return
+
             body = self._read_json_body()
 
             if path == "/api/mode":
@@ -1466,6 +1565,22 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                         "data_base64": base64.b64encode(png_bytes).decode("ascii"),
                     }
                 )
+                return
+
+            if path == "/api/bg/upload":
+                raw_b64 = str(body.get("data_base64") or "").strip()
+                if raw_b64.startswith("data:"):
+                    raw_b64 = raw_b64.split(",", 1)[-1]
+                raw_bytes = base64.b64decode(raw_b64)
+                if len(raw_bytes) > MAX_BG_UPLOAD_BYTES:
+                    raise _PayloadTooLargeError("背景图片超过 25MB 大小限制")
+                info = _save_custom_bg_bytes(store, raw_bytes)
+                self._send_json({"ok": True, **info})
+                return
+
+            if path == "/api/bg/clear":
+                _clear_custom_bg(store)
+                self._send_json({"ok": True, "has_bg": False, "url": None})
                 return
 
             if path == "/api/avatar/upload":

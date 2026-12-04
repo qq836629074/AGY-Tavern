@@ -5,9 +5,20 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AGY-Tavern · Antigravity 本机酒馆控制台</title>
   <link rel="icon" type="image/x-icon" href="/favicon.ico?v=3" />
-  <link rel="stylesheet" href="/styles.css?v=22" />
+  <script>
+    try {
+      var _t = localStorage.getItem("agy_tavern_theme_v1");
+      if (_t && _t !== "midnight") document.documentElement.dataset.theme = _t;
+    } catch (_) {}
+  </script>
+  <link rel="stylesheet" href="/styles.css?v=25" />
 </head>
 <body>
+  <div id="customBgLayer" class="custom-bg-layer" aria-hidden="true">
+    <div id="customBgImg" class="custom-bg-img"></div>
+    <div id="customBgScrim" class="custom-bg-scrim"></div>
+  </div>
+  <input id="customBgInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" style="display:none" onchange="if(this.files[0])openCustomBgCropper(this.files[0]);this.value='';" />
   <div id="appShell" class="app-shell">
     <!-- Left Sidebar -->
     <aside class="sidebar">
@@ -17,7 +28,10 @@
           <h1>AGY-Tavern</h1>
           <span>Antigravity 本机酒馆</span>
         </div>
-        <button id="onboardingReplayBtn" class="brand-help-btn" type="button" title="重看新手上手引导" onclick="if(typeof startOnboardingTour==='function') startOnboardingTour({force:true})">?</button>
+        <div class="brand-actions">
+          <button id="themeToggleBtn" class="brand-help-btn" type="button" title="切换界面主题（深色 / 护眼 / 日间）" onclick="if(typeof toggleThemeMenu==='function') toggleThemeMenu(event)">🌌</button>
+          <button id="onboardingReplayBtn" class="brand-help-btn" type="button" title="重看新手上手引导" onclick="if(typeof startOnboardingTour==='function') startOnboardingTour({force:true})">?</button>
+        </div>
       </div>
 
       <div class="engine-switch" title="切换驱动引擎：反重力模式保持原样，API 直连模式解锁满血聊天前端">
@@ -602,9 +616,55 @@
     </div>
   </div>
 
+  <!-- Custom Background Wallpaper Cropper Modal -->
+  <div id="bgCropModal" class="modal-backdrop">
+    <div class="modal bg-crop-modal">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;">
+        <div>
+          <h2 style="font-size:16px;">🖼️ 自由裁剪背景壁纸</h2>
+          <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">按住拖拽自由构图 · 滚轮或下方滑块缩放画面，选出最喜欢的视角</div>
+        </div>
+        <button class="btn sm" type="button" onclick="closeBgCropModal()">✕</button>
+      </div>
+
+      <div class="bg-crop-ratios" id="bgCropRatios">
+        <button type="button" class="btn sm active" data-ratio="screen" onclick="setBgCropRatio('screen')">🖥️ 适配当前窗口</button>
+        <button type="button" class="btn sm" data-ratio="16:9" onclick="setBgCropRatio('16:9')">16:9 宽屏</button>
+        <button type="button" class="btn sm" data-ratio="21:9" onclick="setBgCropRatio('21:9')">21:9 带鱼屏</button>
+        <button type="button" class="btn sm" data-ratio="4:3" onclick="setBgCropRatio('4:3')">4:3 经典</button>
+        <button type="button" class="btn sm" style="margin-left:auto;" onclick="resetBgCropTransform()">🎯 居中复位</button>
+      </div>
+
+      <div id="bgCropGifHint" class="bg-crop-gif-hint" style="display:none;">
+        🎞️ 检测到动态 GIF：点击「裁剪并设为背景」将截取当前构图为高清静态壁纸；若想保留动画效果，请直接点下方「保留原图直接应用」。
+      </div>
+
+      <div class="bg-crop-stage">
+        <canvas id="bgCropCanvas" class="bg-crop-canvas"></canvas>
+      </div>
+
+      <div class="bg-crop-controls">
+        <span style="font-size:12px;color:var(--text-muted);white-space:nowrap;">🔍 缩放</span>
+        <input id="bgCropZoomRange" type="range" min="1" max="3.5" step="0.02" value="1" oninput="setBgCropZoom(this.value)" />
+        <strong id="bgCropZoomVal" style="font-size:12px;min-width:44px;text-align:right;">1.00x</strong>
+        <span id="bgCropDimInfo" style="font-size:11px;color:var(--text-muted);white-space:nowrap;"></span>
+      </div>
+
+      <div class="av-modal-footer" style="justify-content:space-between;flex-wrap:wrap;">
+        <button class="btn" type="button" onclick="useOriginalBgWithoutCrop()">📄 保留原图直接应用</button>
+        <div style="display:flex;gap:8px;">
+          <button class="btn" type="button" onclick="closeBgCropModal()">取消</button>
+          <button id="bgCropConfirmBtn" class="btn primary" type="button" onclick="confirmBgCropAndUpload()">✅ 裁剪并设为背景</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="themePopover" class="theme-popover" role="menu" aria-label="界面主题切换"></div>
   <div id="toast" class="toast"></div>
+  <script src="/theme_ui.js?v=3"></script>
   <script src="/manage_actions.js?v=1"></script>
-  <script src="/pack_export_ui.js?v=3"></script>
+  <script src="/pack_export_ui.js?v=4"></script>
   <script src="/avatar_ui.js?v=3"></script>
   <script src="/graph_ui.js?v=5"></script>
   <script src="/ambiance_tts.js?v=1"></script>
@@ -612,6 +672,6 @@
   <script src="/novel_api.js?v=4"></script>
   <script src="/copilot_ui.js?v=10"></script>
   <script src="/onboarding.js?v=2"></script>
-  <script src="/app.js?v=38"></script>
+  <script src="/app.js?v=39"></script>
 </body>
 </html>

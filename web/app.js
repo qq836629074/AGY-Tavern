@@ -593,6 +593,18 @@ function renderWorldTree() {
   const PAD_X = 30;
   const PAD_Y = 26;
 
+  // Read computed theme colors so World Tree SVG adapts cleanly to dark & light themes
+  const _cs = getComputedStyle(document.documentElement);
+  const _tAccent = (_cs.getPropertyValue("--accent") || "#9b87f5").trim();
+  const _tAccentSoft = (_cs.getPropertyValue("--accent-soft") || "rgba(155,135,245,0.22)").trim();
+  const _tGold = (_cs.getPropertyValue("--gold") || "#eab96d").trim();
+  const _tGreen = (_cs.getPropertyValue("--green") || "#5ad29d").trim();
+  const _tText = (_cs.getPropertyValue("--text") || "#ececf6").trim();
+  const _tMuted = (_cs.getPropertyValue("--text-muted") || "#989cb8").trim();
+  const _tCard = (_cs.getPropertyValue("--bg-elev") || "#181c30").trim();
+  const _tUser = (_cs.getPropertyValue("--bg-hover") || "#2a2e4e").trim();
+  const _tBorder = (_cs.getPropertyValue("--border-strong") || "rgba(154,146,224,0.28)").trim();
+
   // Build SVG edges
   const edgesSvg = nodes.filter(n => n.parent && pos[n.parent] && pos[n.id]).map(n => {
     const p1 = pos[n.parent];
@@ -603,7 +615,7 @@ function renderWorldTree() {
     const y2 = p2.y + PAD_Y;
     const cy = (y1 + y2) / 2;
     const active = n.on_active_path && byId[n.parent]?.on_active_path;
-    return `<path d="M ${x1} ${y1} C ${x1} ${cy}, ${x2} ${cy}, ${x2} ${y2}" fill="none" stroke="${active ? "#9b87f5" : "rgba(152,156,184,0.28)"}" stroke-width="${active ? 2.6 : 1.5}" />`;
+    return `<path d="M ${x1} ${y1} C ${x1} ${cy}, ${x2} ${cy}, ${x2} ${y2}" fill="none" stroke="${active ? _tAccent : _tBorder}" stroke-width="${active ? 2.6 : 1.5}" />`;
   }).join("");
 
   if (!SELECTED_TREE_NODE || !byId[SELECTED_TREE_NODE]) {
@@ -618,8 +630,8 @@ function renderWorldTree() {
     const x = p.x + PAD_X;
     const y = p.y + PAD_Y;
     const isSel = n.id === SELECTED_TREE_NODE;
-    const fill = n.is_head ? "rgba(155,135,245,0.28)" : (n.role === "user" ? "rgba(42,46,78,0.88)" : "rgba(24,28,48,0.92)");
-    const stroke = isSel ? "#eab96d" : (n.on_active_path ? "#9b87f5" : "rgba(154,146,224,0.25)");
+    const fill = n.is_head ? _tAccentSoft : (n.role === "user" ? _tUser : _tCard);
+    const stroke = isSel ? _tGold : (n.on_active_path ? _tAccent : _tBorder);
     const chk = n.check_result ? ` ${n.check_result.emoji}` : "";
     const rawBranch = (n.branch_heads || []).length ? `🌿${n.branch_heads.join(",")}` : "";
     const bLabel = rawBranch ? clipVisual(rawBranch, 11) : "";
@@ -636,9 +648,9 @@ function renderWorldTree() {
         <title>${esc(tooltip)}</title>
         <rect x="${x}" y="${y}" width="${NODE_W}" height="${NODE_H}" rx="11" fill="${fill}" stroke="${stroke}" stroke-width="${isSel ? 2.4 : 1.3}" />
         <g clip-path="url(#${clipId})">
-          <text x="${x + 10}" y="${y + 23}" fill="#ececf6" font-size="11.5" font-weight="700">${esc(headerShort)}</text>
-          <text x="${x + 10}" y="${y + 45}" fill="#989cb8" font-size="11">${esc(titleShort)}</text>
-          ${bLabel ? `<text x="${x + NODE_W - 10}" y="${y + 22}" text-anchor="end" fill="#5ad29d" font-size="10">${esc(bLabel)}</text>` : ""}
+          <text x="${x + 10}" y="${y + 23}" fill="${_tText}" font-size="11.5" font-weight="700">${esc(headerShort)}</text>
+          <text x="${x + 10}" y="${y + 45}" fill="${_tMuted}" font-size="11">${esc(titleShort)}</text>
+          ${bLabel ? `<text x="${x + NODE_W - 10}" y="${y + 22}" text-anchor="end" fill="${_tGreen}" font-size="10">${esc(bLabel)}</text>` : ""}
         </g>
       </g>
     `;
@@ -1561,7 +1573,7 @@ function renderNovels() {
                 ${pageChs.map(c => {
                   const done = _isChapterDistilled(cur, c.index);
                   return `
-                    <div style="padding:6px 8px;border-radius:8px;background:rgba(12,14,23,0.45);border:1px solid ${done ? "rgba(90,210,157,0.35)" : "var(--border)"};cursor:pointer;font-size:11.5px;" onclick="setNovelRange(${c.index}, Math.min(${totalCh}, ${c.index + 19}))">
+                    <div style="padding:6px 8px;border-radius:8px;background:var(--bg-sub);border:1px solid ${done ? "rgba(90,210,157,0.35)" : "var(--border)"};cursor:pointer;font-size:11.5px;" onclick="setNovelRange(${c.index}, Math.min(${totalCh}, ${c.index + 19}))">
                       <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
                         <strong>#${c.index} ${esc(c.title)}</strong>
                         <span class="tag ${done ? "green" : ""}">${done ? "✅ 已蒸馏" : `${c.chars}字`}</span>
@@ -1890,6 +1902,7 @@ function renderSettings() {
 
   body.innerHTML = `
     <div style="display:flex;flex-direction:column;gap:18px;">
+      ${typeof renderThemeSettingsCard === "function" ? renderThemeSettingsCard() : ""}
       <div>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
           <h3 style="font-size:14px;">👤 玩家人设卡库（可拥有多张人设卡，各自绑定不同世界书与预设）</h3>
@@ -2470,10 +2483,10 @@ function renderDirectives() {
   const cardHtml = (d) => {
     const isHit = d.enabled && (d.scope !== "world" || !d.target || activeTargets.has(d.target));
     const targetBadge = d.scope === "world"
-      ? `<span class="pill" style="background:rgba(168,85,247,0.14);color:#c084fc;">${esc(targetLabelMap[d.target] || d.target || "任意世界")}</span>`
-      : `<span class="pill" style="background:rgba(56,189,248,0.14);color:#38bdf8;">🌐 全局生效</span>`;
+      ? `<span class="pill" style="background:var(--accent-soft);color:var(--accent);">${esc(targetLabelMap[d.target] || d.target || "任意世界")}</span>`
+      : `<span class="pill" style="background:var(--accent-soft);color:var(--accent);">🌐 全局生效</span>`;
     const activeBadge = isHit
-      ? `<span class="pill" style="background:rgba(34,197,94,0.16);color:#4ade80;">● 当前剧场生效中</span>`
+      ? `<span class="pill" style="background:rgba(34,197,94,0.14);color:var(--green);">● 当前剧场生效中</span>`
       : (!d.enabled ? `<span class="pill" style="opacity:0.55;">已停用</span>` : `<span class="pill" style="opacity:0.65;">其他世界</span>`);
     return `
       <div class="card" style="opacity:${d.enabled ? "1" : "0.58"};display:flex;flex-direction:column;gap:8px;">
