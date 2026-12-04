@@ -149,6 +149,12 @@ def save_target_avatar(
                     _atomic_write_bytes(c_dest, png_bytes)
                 except Exception:
                     pass
+            try:
+                head = store.current_head(sess)
+                head.pop("codex_ref", None)
+                head["codex_snapshot"] = store._make_codex_snapshot(sess)
+            except Exception:
+                pass
             store.save_session(sess)
 
     url = avatar_url_if_exists(store.avatars_dir, av_key) or f"/api/avatars/{av_key}.png"
@@ -265,11 +271,18 @@ def delete_target_avatar(
             ents = sess.get("entities") or {}
             if tid in ents:
                 av_key = str(ents[tid].pop("avatar_key", "") or "").strip()
-                if av_key:
+                keys_to_unlink = {k for k in (av_key, entity_avatar_key(sess["id"], tid)) if k}
+                for k in keys_to_unlink:
                     try:
-                        safe_id_path(store.avatars_dir, av_key, ".png").unlink(missing_ok=True)
+                        safe_id_path(store.avatars_dir, k, ".png").unlink(missing_ok=True)
                     except Exception:
                         pass
+                try:
+                    head = store.current_head(sess)
+                    head.pop("codex_ref", None)
+                    head["codex_snapshot"] = store._make_codex_snapshot(sess)
+                except Exception:
+                    pass
                 store.save_session(sess)
                 return True
             return False

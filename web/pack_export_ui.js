@@ -209,24 +209,67 @@ async function confirmPackImport() {
   }
 }
 
-function openBookExportModal() {
+async function openBookExportModal() {
   const sess = DATA && DATA.active_session;
   if (!sess) return toast("请先打开一个剧场存档再导出书稿");
+  const apiMode = typeof isApiMode === "function" && isApiMode();
   const infoEl = document.getElementById("bookExportInfo");
+  const agyEl = document.getElementById("bookExportAgyStatus");
+  const agyRow = document.getElementById("bookRecoverAgyRow");
+  const scName = (sess.scenario && sess.scenario.name) || `${sess.character_name} · 剧场物语`;
   if (infoEl) {
-    const scName = (sess.scenario && sess.scenario.name) || `${sess.character_name} · 剧场物语`;
     infoEl.textContent = `当前存档：${scName}（分支 ${sess.active_branch} · 共 ${(sess.messages || []).length} 条记录）`;
   }
+  if (agyRow) {
+    agyRow.style.display = apiMode ? "none" : "flex";
+  }
+  if (agyEl) {
+    agyEl.style.display = "none";
+    agyEl.textContent = "";
+  }
   openModal("bookExportModal");
+
+  try {
+    const res = await fetch(
+      `/api/session/export_info?session_id=${encodeURIComponent(sess.id)}&recover_agy=${apiMode ? "0" : "1"}`
+    );
+    if (!res.ok) return;
+    const st = await res.json();
+    if (!st || st.session_id !== (DATA && DATA.active_session && DATA.active_session.id)) return;
+    const charsTxt = Number(st.total_chars || 0).toLocaleString("zh-CN");
+    if (infoEl) {
+      infoEl.textContent = `当前存档：${st.title || scName}（分支 ${st.branch} · ${st.scene_count} 幕剧情 · 约 ${charsTxt} 字）`;
+    }
+    if (!apiMode && agyEl && Number(st.summary_only_total || 0) > 0) {
+      const rec = Number(st.recovered_count || 0);
+      const tot = Number(st.summary_only_total || 0);
+      const miss = Number(st.missing_count || 0);
+      agyEl.style.display = "block";
+      if (rec === tot) {
+        agyEl.innerHTML = `✨ <strong>反重力极速速记已自动无损还原</strong>：检测到 ${tot} 幕反重力速记楼层，已从本地 Antigravity 对话日志完整恢复 <strong>${rec} / ${tot} 幕</strong>纯享长文（已自动剔除选项与状态栏）！`;
+      } else if (rec > 0) {
+        agyEl.innerHTML = `✨ <strong>反重力正文部分还原</strong>：已从本地 Antigravity 对话日志恢复 <strong>${rec} / ${tot} 幕</strong>完整长文；其余 ${miss} 幕未命中本地日志将保留速记节选。`;
+      } else {
+        agyEl.innerHTML = `⚠️ 检测到 ${tot} 幕反重力极速速记，但未在本机 Antigravity 对话日志中找到对应长文（可能已清理日志或来自其他设备），导出时将保留速记节选。`;
+      }
+    }
+  } catch (_) {}
 }
 
 function downloadSessionBook(format) {
   const sess = DATA && DATA.active_session;
   if (!sess) return toast("当前没有激活存档");
+  const apiMode = typeof isApiMode === "function" && isApiMode();
+  const recoverChk = document.getElementById("bookRecoverAgyChk");
+  const playerChk = document.getElementById("bookIncludePlayerChk");
+  const recoverAgy = apiMode ? "0" : (recoverChk ? (recoverChk.checked ? "1" : "0") : "1");
+  const includePlayer = playerChk ? (playerChk.checked ? "1" : "0") : "1";
   closeModal("bookExportModal");
   const fmt = format === "md" ? "md" : "html";
   toast(fmt === "html" ? "📖 正在生成离线精装 HTML 典藏书..." : "📝 正在生成 Markdown 电子书稿...");
-  _downloadUrl(`/api/session/export?format=${fmt}&session_id=${encodeURIComponent(sess.id)}`);
+  _downloadUrl(
+    `/api/session/export?format=${fmt}&session_id=${encodeURIComponent(sess.id)}&recover_agy=${recoverAgy}&include_player=${includePlayer}`
+  );
 }
 
 function renderActClearBanner(ac) {

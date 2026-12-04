@@ -2235,6 +2235,7 @@ class TavernStore:
                 "auto_discovered": bool(entity.get("auto_discovered", prev_e.get("auto_discovered", False))),
                 "promoted_card_id": prev_e.get("promoted_card_id"),
                 "avatar_key": entity.get("avatar_key") or prev_e.get("avatar_key"),
+                "manual_tier_lock": bool(entity.get("manual_tier_lock", prev_e.get("manual_tier_lock", False))),
                 "first_floor": prev_e.get("first_floor", head["floor"]),
                 "last_floor": head["floor"],
             }
@@ -2414,7 +2415,14 @@ class TavernStore:
         _, snap = self._resolve_node_codex_snapshot(session, target_node)
         if isinstance(snap, dict):
             if isinstance(snap.get("entities"), dict):
-                session["entities"] = copy.deepcopy(snap["entities"])
+                prev_ents = session.get("entities") or {}
+                restored_ents = copy.deepcopy(snap["entities"])
+                for eid, ent in restored_ents.items():
+                    if isinstance(ent, dict) and not ent.get("avatar_key"):
+                        prev_av = (prev_ents.get(eid) or {}).get("avatar_key") if isinstance(prev_ents.get(eid), dict) else None
+                        if prev_av:
+                            ent["avatar_key"] = prev_av
+                session["entities"] = restored_ents
             if isinstance(snap.get("player_profile"), dict):
                 session["player_profile"] = copy.deepcopy(snap["player_profile"])
             if snap.get("scenario") is not None:

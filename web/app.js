@@ -2,6 +2,7 @@ let DATA = null;
 let ACTIVE_TAB = "stage";
 let CODEX_SUBTAB = "player";
 let SELECTED_NOVEL_ID = null;
+let NOVEL_CHAPTER_PAGE = 1;
 let LAST_HASH = "";
 let LAST_ETAG = "";
 let IS_REFRESHING = false;
@@ -1474,7 +1475,7 @@ function renderNovels() {
     <div style="display:flex;flex-direction:column;gap:14px;">
       <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
         ${novels.map(n => `
-          <div class="codex-subtab ${n.id === cur.id ? "active" : ""}" style="display:inline-flex;align-items:center;gap:8px;" onclick="SELECTED_NOVEL_ID='${escJs(n.id)}';renderNovels()">
+          <div class="codex-subtab ${n.id === cur.id ? "active" : ""}" style="display:inline-flex;align-items:center;gap:8px;" onclick="SELECTED_NOVEL_ID='${escJs(n.id)}';NOVEL_CHAPTER_PAGE=1;renderNovels()">
             <span>📖 ${esc(n.title)}</span>
             <span class="tag">${n.chapter_count}章 · ${(n.total_chars / 10000).toFixed(1)}万字</span>
             <button class="btn sm danger" style="padding:1px 5px;" title="删除小说切片" onclick="event.stopPropagation();deleteNovel('${escJs(n.id)}')">✕</button>
@@ -1539,21 +1540,39 @@ function renderNovels() {
         </div>
 
         <div class="codex-card" style="max-height:560px;">
-          <div class="codex-sec-title"><span>📑 章节目录预览（共 ${chs.length} 章）</span><span style="color:var(--text-muted);font-weight:400;">点击章节快速设为起点</span></div>
-          <div style="overflow-y:auto;display:flex;flex-direction:column;gap:5px;padding-right:4px;">
-            ${chs.map(c => {
-              const done = _isChapterDistilled(cur, c.index);
-              return `
-                <div style="padding:6px 8px;border-radius:8px;background:rgba(12,14,23,0.45);border:1px solid ${done ? "rgba(90,210,157,0.35)" : "var(--border)"};cursor:pointer;font-size:11.5px;" onclick="setNovelRange(${c.index}, Math.min(${totalCh}, ${c.index + 19}))">
-                  <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-                    <strong>#${c.index} ${esc(c.title)}</strong>
-                    <span class="tag ${done ? "green" : ""}">${done ? "✅ 已蒸馏" : `${c.chars}字`}</span>
-                  </div>
-                  <div style="color:var(--text-muted);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;">${esc(c.preview)}</div>
-                </div>
-              `;
-            }).join("")}
-          </div>
+          ${(() => {
+            const pageSize = 100;
+            const totalPages = Math.max(1, Math.ceil(chs.length / pageSize));
+            if (NOVEL_CHAPTER_PAGE < 1) NOVEL_CHAPTER_PAGE = 1;
+            if (NOVEL_CHAPTER_PAGE > totalPages) NOVEL_CHAPTER_PAGE = totalPages;
+            const pStart = (NOVEL_CHAPTER_PAGE - 1) * pageSize;
+            const pageChs = chs.slice(pStart, pStart + pageSize);
+            const pagerHtml = totalPages > 1 ? `
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:6px;font-size:11.5px;">
+                <button class="btn sm" ${NOVEL_CHAPTER_PAGE <= 1 ? "disabled" : ""} onclick="NOVEL_CHAPTER_PAGE=Math.max(1,NOVEL_CHAPTER_PAGE-1);renderNovels()">◀ 上一页</button>
+                <span style="color:var(--text-muted);">第 ${NOVEL_CHAPTER_PAGE} / ${totalPages} 页（#${pStart + 1}～#${Math.min(chs.length, pStart + pageSize)} 章）</span>
+                <button class="btn sm" ${NOVEL_CHAPTER_PAGE >= totalPages ? "disabled" : ""} onclick="NOVEL_CHAPTER_PAGE=Math.min(${totalPages},NOVEL_CHAPTER_PAGE+1);renderNovels()">下一页 ▶</button>
+              </div>
+            ` : "";
+            return `
+              <div class="codex-sec-title"><span>📑 章节目录预览（共 ${chs.length} 章）</span><span style="color:var(--text-muted);font-weight:400;">点击章节快速设为起点</span></div>
+              ${pagerHtml}
+              <div style="overflow-y:auto;display:flex;flex-direction:column;gap:5px;padding-right:4px;">
+                ${pageChs.map(c => {
+                  const done = _isChapterDistilled(cur, c.index);
+                  return `
+                    <div style="padding:6px 8px;border-radius:8px;background:rgba(12,14,23,0.45);border:1px solid ${done ? "rgba(90,210,157,0.35)" : "var(--border)"};cursor:pointer;font-size:11.5px;" onclick="setNovelRange(${c.index}, Math.min(${totalCh}, ${c.index + 19}))">
+                      <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                        <strong>#${c.index} ${esc(c.title)}</strong>
+                        <span class="tag ${done ? "green" : ""}">${done ? "✅ 已蒸馏" : `${c.chars}字`}</span>
+                      </div>
+                      <div style="color:var(--text-muted);font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;">${esc(c.preview)}</div>
+                    </div>
+                  `;
+                }).join("")}
+              </div>
+            `;
+          })()}
         </div>
       </div>
     </div>
@@ -2372,14 +2391,39 @@ function fileToBase64(file) {
 
 async function handleFileUpload(file) {
   if (!file) return;
-  if (file.size > 20 * 1024 * 1024) {
-    toast("导入失败：单个文件请不超过 20 MB");
-    return;
-  }
-  const b64 = await fileToBase64(file);
+  const lower = file.name.toLowerCase();
 
   try {
-    const lower = file.name.toLowerCase();
+    if (lower.endsWith(".txt")) {
+      if (file.size > 200 * 1024 * 1024) {
+        toast("导入失败：单个 .txt 小说文件请不超过 200 MB");
+        return;
+      }
+      if (file.size >= 5 * 1024 * 1024) {
+        toast(`⏳ 正在导入并切分《${file.name}》（${(file.size / (1024 * 1024)).toFixed(1)} MB），请稍候…`);
+      }
+      const resp = await fetch(`/api/import/novel?filename=${encodeURIComponent(file.name)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/octet-stream" },
+        body: file,
+      });
+      const res = await resp.json().catch(() => ({}));
+      if (!resp.ok) throw new Error(res.error || `HTTP ${resp.status}`);
+      const nv = res.novel;
+      SELECTED_NOVEL_ID = nv.id;
+      NOVEL_CHAPTER_PAGE = 1;
+      toast(`📚 已解析小说《${nv.title}》：共 ${nv.chapter_count} 章 · ${(nv.total_chars / 10000).toFixed(1)} 万字（0 Token）！`);
+      switchTab("novels");
+      await refresh(true);
+      return;
+    }
+
+    if (file.size > 25 * 1024 * 1024) {
+      toast("导入失败：该类型单个文件请不超过 25 MB");
+      return;
+    }
+    const b64 = await fileToBase64(file);
+
     if (lower.endsWith(".zip")) {
       if (typeof inspectAndOpenPackModal === "function") {
         await inspectAndOpenPackModal(file.name, b64);
@@ -2387,12 +2431,6 @@ async function handleFileUpload(file) {
         toast("世界线包导入模块未加载");
       }
       return;
-    } else if (lower.endsWith(".txt")) {
-      const res = await api("/api/import/novel", { filename: file.name, data_base64: b64 });
-      const nv = res.novel;
-      SELECTED_NOVEL_ID = nv.id;
-      toast(`📚 已解析小说《${nv.title}》：共 ${nv.chapter_count} 章 · ${(nv.total_chars / 10000).toFixed(1)} 万字（0 Token）！`);
-      switchTab("novels");
     } else if (lower.endsWith(".png")) {
       const res = await api("/api/import/card", { filename: file.name, data_base64: b64 });
       toast(`成功导入 PNG 角色卡：${res.card.name}`);

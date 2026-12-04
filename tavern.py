@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
 from core.avatar_gen import save_avatar_from_file
+from core.exporter import export_session_html, export_session_markdown, inspect_session_export
 from core.novel import NovelWorkshop
 from core.renderer import build_hud_html, format_turn_brief
 from core.session import TavernStore
@@ -25,6 +26,7 @@ def _slim_commit_output(res: dict[str, object]) -> dict[str, object]:
     """Compact token-saving stdout summary for CLI turn-commit (full state stays persisted on disk)."""
     slim: dict[str, object] = {
         "ok": True,
+        "session_id": res.get("session_id"),
         "branch": res.get("branch"),
         "floor": res.get("floor"),
         "turns_in_conv": res.get("turns_in_conv"),
@@ -315,6 +317,13 @@ def main() -> None:
     p_av.add_argument("--id", dest="target_id", required=True)
     p_av.add_argument("--file", dest="file_path", required=True)
     p_av.add_argument("--session", dest="session_id", default=None, help="Session ID (used when --type entity)")
+
+    p_exp = sub.add_parser("export-book", parents=[conv_parent], help="Export active branch to offline HTML ebook or Markdown (auto-recovers Antigravity fast-play full prose)")
+    p_exp.add_argument("--format", dest="fmt", choices=["html", "md"], default="html")
+    p_exp.add_argument("--session", dest="session_id", default=None)
+    p_exp.add_argument("--out", dest="out_path", default=None, help="Output file path (defaults to current directory)")
+    p_exp.add_argument("--no-recover", action="store_true", help="Do not recover full prose from Antigravity transcript logs")
+    p_exp.add_argument("--no-player", action="store_true", help="Omit player action cards for pure novel prose")
 
     args = parser.parse_args()
     cid = args.conv_id
@@ -771,6 +780,30 @@ def main() -> None:
             session_id=sid,
         )
         _print_json({"ok": True, **res})
+
+    elif args.cmd == "export-book":
+        sid = args.session_id or store.get_session(conv_id=cid)["id"]
+        recover_agy = not args.no_recover
+        include_player = not args.no_player
+        if args.fmt == "md":
+            fname, content = export_session_markdown(
+                store,
+                session_id=sid,
+                recover_antigravity=recover_agy,
+                include_player_turns=include_player,
+            )
+        else:
+            fname, content = export_session_html(
+                store,
+                session_id=sid,
+                recover_antigravity=recover_agy,
+                include_player_turns=include_player,
+            )
+        out_p = Path(args.out_path) if args.out_path else Path(fname)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(content, encoding="utf-8")
+        info = inspect_session_export(store, session_id=sid)
+        _print_json({"ok": True, "file": str(out_p.resolve()), "bytes": len(content.encode("utf-8")), **info})
 
 
 if __name__ == "__main__":

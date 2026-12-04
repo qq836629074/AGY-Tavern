@@ -481,6 +481,7 @@ def merge_entity_record(
         "items": merged_items,
         "auto_discovered": bool(item.get("auto_discovered", prev_e.get("auto_discovered", False))),
         "promoted_card_id": prev_e.get("promoted_card_id"),
+        "avatar_key": clean_str(item.get("avatar_key")) or prev_e.get("avatar_key"),
         "manual_tier_lock": bool(prev_e.get("manual_tier_lock", False)),
         "first_floor": prev_e.get("first_floor", target_floor),
         "last_floor": target_floor,

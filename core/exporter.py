@@ -10,8 +10,10 @@ import base64
 import html
 import re
 from datetime import datetime
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .agy_transcript import recover_antigravity_prose
 from .avatar_gen import detect_image_mime
 from .models import safe_id_path, slugify
 
@@ -52,7 +54,14 @@ def _load_character_avatar_data_url(store: TavernStore, char_id: str) -> str:
     return ""
 
 
-def _collect_export_context(store: TavernStore, session_id: str | None = None) -> dict[str, Any]:
+def _collect_export_context(
+    store: TavernStore,
+    session_id: str | None = None,
+    *,
+    recover_antigravity: bool = True,
+    include_player_turns: bool = True,
+    brain_dir: Path | str | None = None,
+) -> dict[str, Any]:
     session = store.get_session(session_id=session_id)
     char = store.get_character(session["character_id"])
     persona = store.get_persona(session["persona_id"])
@@ -60,6 +69,27 @@ def _collect_export_context(store: TavernStore, session_id: str | None = None) -
     chain = store.get_branch_chain(session)
     scenario = session.get("scenario") if isinstance(session.get("scenario"), dict) else None
     entities = list((session.get("entities") or {}).values())
+
+    recovery = (
+        recover_antigravity_prose(store, session, chain, brain_dir=brain_dir)
+        if recover_antigravity
+        else {
+            "prose_by_floor": {},
+            "summary_only_total": sum(
+                1
+                for n in chain
+                if str(n.get("role") or "assistant") == "assistant" and bool(n.get("summary_only"))
+            ),
+            "recovered_count": 0,
+            "missing_floors": [
+                int(n.get("floor", 0))
+                for n in chain
+                if str(n.get("role") or "assistant") == "assistant" and bool(n.get("summary_only"))
+            ],
+            "sources": [],
+        }
+    )
+    prose_by_floor: dict[int, str] = recovery.get("prose_by_floor") or {}
 
     title = (
         str(scenario.get("name") or "").strip()
@@ -75,20 +105,34 @@ def _collect_export_context(store: TavernStore, session_id: str | None = None) -
     items: list[dict[str, Any]] = []
     total_chars = 0
     for node in chain:
-        text = _strip_meta_noise(store.node_text(node))
+        role = str(node.get("role") or "assistant")
+        if role == "user" and not include_player_turns:
+            continue
+        floor_num = int(node.get("floor", 0))
+        was_summary_only = role == "assistant" and bool(node.get("summary_only"))
+        recovered_text = prose_by_floor.get(floor_num, "") if was_summary_only else ""
+        if recovered_text:
+            text = _strip_meta_noise(recovered_text)
+            is_summary_only = False
+            recovered_from_agy = True
+        else:
+            text = _strip_meta_noise(store.node_text(node))
+            is_summary_only = was_summary_only
+            recovered_from_agy = False
         if not text:
             continue
         total_chars += len(text)
-        role = str(node.get("role") or "assistant")
         st = node.get("state") or {}
         items.append(
             {
                 "id": str(node.get("id") or ""),
-                "floor": int(node.get("floor", 0)),
+                "floor": floor_num,
                 "role": role,
                 "speaker": char.get("name", "角色") if role == "assistant" else persona.get("name", "主角"),
-                "title": str(node.get("title") or (f"第 {node.get('floor', 0)} 楼" if role == "assistant" else "")),
+                "title": str(node.get("title") or (f"第 {floor_num} 楼" if role == "assistant" else "")),
                 "text": text,
+                "is_summary_only": is_summary_only,
+                "recovered_from_agy": recovered_from_agy,
                 "time": str(st.get("time") or ""),
                 "location": str(st.get("location") or ""),
                 "weather": str(st.get("weather") or ""),
@@ -112,21 +156,78 @@ def _collect_export_context(store: TavernStore, session_id: str | None = None) -
         "entities": entities,
         "items": items,
         "total_chars": total_chars,
+        "summary_only_total": int(recovery.get("summary_only_total") or 0),
+        "recovered_count": int(recovery.get("recovered_count") or 0),
+        "missing_floors": list(recovery.get("missing_floors") or []),
         "exported_at": _now_iso()[:19].replace("T", " "),
     }
 
 
-def export_session_markdown(store: TavernStore, session_id: str | None = None) -> tuple[str, str]:
+def inspect_session_export(
+    store: TavernStore,
+    session_id: str | None = None,
+    *,
+    recover_antigravity: bool = True,
+    brain_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Preview export metrics including Antigravity fast-play transcript recovery."""
+    ctx_recovered = _collect_export_context(
+        store,
+        session_id=session_id,
+        recover_antigravity=recover_antigravity,
+        include_player_turns=True,
+        brain_dir=brain_dir,
+    )
+    asst_items = [it for it in ctx_recovered["items"] if it["role"] == "assistant"]
+    return {
+        "session_id": ctx_recovered["session_id"],
+        "title": ctx_recovered["title"],
+        "branch": ctx_recovered["branch"],
+        "total_items": len(ctx_recovered["items"]),
+        "scene_count": len(asst_items),
+        "total_chars": ctx_recovered["total_chars"],
+        "summary_only_total": ctx_recovered["summary_only_total"],
+        "recovered_count": ctx_recovered["recovered_count"],
+        "missing_count": len(ctx_recovered["missing_floors"]),
+        "missing_floors": ctx_recovered["missing_floors"][:12],
+    }
+
+
+def _export_filename(title: str, branch: str, ext: str) -> str:
+    base = slugify(title)[:64].strip("_") or "story"
+    br = slugify(branch)[:24].strip("_") or "main"
+    return f"{base}_{br}.{ext}"
+
+
+def export_session_markdown(
+    store: TavernStore,
+    session_id: str | None = None,
+    *,
+    recover_antigravity: bool = True,
+    include_player_turns: bool = True,
+    brain_dir: Path | str | None = None,
+) -> tuple[str, str]:
     """Export current branch of a session as clean archival Markdown."""
-    ctx = _collect_export_context(store, session_id=session_id)
+    ctx = _collect_export_context(
+        store,
+        session_id=session_id,
+        recover_antigravity=recover_antigravity,
+        include_player_turns=include_player_turns,
+        brain_dir=brain_dir,
+    )
     lines: list[str] = [
         f"# {ctx['title']}",
         "",
         f"> **世界观**：{ctx['world']}  ",
         f"> **主角**：{ctx['persona_name']} · **领衔角色**：{ctx['character_name']}  ",
-        f"> **时间线分支**：`{ctx['branch']}` · **共 {len(ctx['items'])} 幕 / {ctx['total_chars']} 字** · 导出于 {ctx['exported_at']}",
+        f"> **时间线分支**：`{ctx['branch']}` · **共 {len(ctx['items'])} 条记录 / {ctx['total_chars']:,} 字** · 导出于 {ctx['exported_at']}",
         "",
     ]
+    if ctx["recovered_count"] > 0:
+        lines.insert(
+            5,
+            f"> **反重力正文还原**：已从本地 Antigravity 对话日志无损恢复 {ctx['recovered_count']} / {ctx['summary_only_total']} 幕完整长文  ",
+        )
     if ctx["summary"]:
         lines.extend(["## 故事提要", "", ctx["summary"], ""])
 
@@ -150,6 +251,8 @@ def export_session_markdown(store: TavernStore, session_id: str | None = None) -
         else:
             heading = it["title"] or f"第 {it['floor']} 楼"
             meta_bits = [b for b in (it["time"], it["location"], it["weather"]) if b]
+            if it.get("is_summary_only"):
+                meta_bits.append("⚡ 极速速记节选")
             lines.append(f"### F{it['floor']} · {heading}")
             if meta_bits:
                 lines.append(f"*{' · '.join(meta_bits)}*")
@@ -164,29 +267,60 @@ def export_session_markdown(store: TavernStore, session_id: str | None = None) -
                 lines.append("")
             lines.extend(["---", ""])
 
-    fname = f"{slugify(ctx['title'])}_{slugify(ctx['branch'])}.md"
+    fname = _export_filename(ctx["title"], ctx["branch"], "md")
     return fname, "\n".join(lines).strip() + "\n"
 
 
+def _render_inline_md_html(text: str) -> str:
+    safe = html.escape(text)
+    safe = re.sub(r"`([^`\n]+?)`", r"<code>\1</code>", safe)
+    safe = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", safe)
+    safe = re.sub(r"\*([^*\n]+?)\*", r"<em>\1</em>", safe)
+    return safe
+
+
 def _render_prose_paragraphs_html(raw_text: str) -> str:
-    """Safely render story prose paragraphs (escaped HTML + lightweight bold/italic)."""
-    blocks = re.split(r"\n{2,}", raw_text.strip())
+    """Safely render story prose (escaped HTML + quotes, rules, headings, bold/italic/code)."""
+    blocks = re.split(r"\n{2,}", raw_text.replace("\r\n", "\n").strip())
     out: list[str] = []
     for blk in blocks:
         blk = blk.strip()
         if not blk:
             continue
-        safe = html.escape(blk)
-        safe = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", safe)
-        safe = re.sub(r"\*([^*\n]+?)\*", r"<em>\1</em>", safe)
-        safe = safe.replace("\n", "<br>")
-        out.append(f"<p>{safe}</p>")
+        if re.fullmatch(r"[-*_]{3,}", blk):
+            out.append('<hr class="scene-sep" />')
+            continue
+        hm = re.match(r"^(#{1,4})\s+(.+)$", blk)
+        if hm and "\n" not in blk:
+            out.append(f'<h3 class="prose-h3">{_render_inline_md_html(hm.group(2).strip())}</h3>')
+            continue
+        blk_lines = blk.splitlines()
+        if all(ln.lstrip().startswith(">") for ln in blk_lines):
+            q_lines = [re.sub(r"^\s*>\s?", "", ln) for ln in blk_lines]
+            inner = "<br>".join(_render_inline_md_html(ql) for ql in q_lines)
+            out.append(f"<blockquote>{inner}</blockquote>")
+            continue
+        rendered_lines = [_render_inline_md_html(ln) for ln in blk_lines]
+        out.append(f"<p>{'<br>'.join(rendered_lines)}</p>")
     return "\n".join(out)
 
 
-def export_session_html(store: TavernStore, session_id: str | None = None) -> tuple[str, str]:
+def export_session_html(
+    store: TavernStore,
+    session_id: str | None = None,
+    *,
+    recover_antigravity: bool = True,
+    include_player_turns: bool = True,
+    brain_dir: Path | str | None = None,
+) -> tuple[str, str]:
     """Export current branch of a session as a self-contained offline hardcover HTML ebook."""
-    ctx = _collect_export_context(store, session_id=session_id)
+    ctx = _collect_export_context(
+        store,
+        session_id=session_id,
+        recover_antigravity=recover_antigravity,
+        include_player_turns=include_player_turns,
+        brain_dir=brain_dir,
+    )
     e = html.escape
 
     toc_links: list[str] = []
@@ -226,6 +360,8 @@ def export_session_html(store: TavernStore, session_id: str | None = None) -> tu
 </div>"""
 
         badges: list[str] = []
+        if it.get("is_summary_only"):
+            badges.append('<span class="badge summary">⚡ 极速速记节选（未命中本地原对话日志）</span>')
         for nm in it.get("discovered_npcs") or []:
             badges.append(f'<span class="badge">✨ 新登场：{e(str(nm))}</span>')
         for nm in it.get("promoted_companions") or []:
@@ -355,12 +491,23 @@ def export_session_html(store: TavernStore, session_id: str | None = None) -> tu
   .scene-head h2 {{ margin: 4px 0 4px; font-size: 20px; }}
   .scene-meta {{ font-size: 12.5px; color: var(--muted); font-family: system-ui, sans-serif; }}
   .prose p {{ margin: 0 0 14px; text-indent: 0; font-size: 16px; }}
+  .prose blockquote {{
+    margin: 14px 0; padding: 10px 16px; border-left: 3px solid var(--accent);
+    background: var(--card); border-radius: 0 10px 10px 0; color: var(--text); font-size: 15px;
+  }}
+  .prose hr.scene-sep {{ border: 0; border-top: 1px dashed var(--border); margin: 20px 0; }}
+  .prose h3.prose-h3 {{ margin: 18px 0 10px; font-size: 17px; color: var(--accent); }}
+  .prose code {{
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 0.9em;
+    padding: 1px 6px; border-radius: 5px; background: var(--card); border: 1px solid var(--border);
+  }}
   .scene-badges {{ display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; font-family: system-ui, sans-serif; }}
   .badge {{
     font-size: 12px; padding: 3px 10px; border-radius: 999px;
     background: rgba(155,135,255,0.14); color: var(--accent);
   }}
   .badge.gold {{ background: rgba(234,185,109,0.16); color: var(--gold); }}
+  .badge.summary {{ background: rgba(255,193,102,0.14); color: var(--gold); }}
   .act-clear-card {{
     margin-top: 18px; padding: 16px 20px; border-radius: 12px; text-align: center;
     background: linear-gradient(135deg, rgba(234,185,109,0.16), rgba(155,135,255,0.14));
@@ -408,5 +555,5 @@ def export_session_html(store: TavernStore, session_id: str | None = None) -> tu
 </body>
 </html>
 """
-    fname = f"{slugify(ctx['title'])}_{slugify(ctx['branch'])}.html"
+    fname = _export_filename(ctx["title"], ctx["branch"], "html")
     return fname, doc

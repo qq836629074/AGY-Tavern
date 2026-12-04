@@ -416,9 +416,20 @@
 
   <!-- Hardcover Story Export Modal -->
   <div id="bookExportModal" class="modal-backdrop">
-    <div class="modal" style="max-width:460px;">
+    <div class="modal" style="max-width:480px;">
       <h2 style="font-size:16px">📖 导出当前分支故事书稿</h2>
-      <div id="bookExportInfo" style="font-size:12.5px;color:var(--text-muted);margin-bottom:10px;"></div>
+      <div id="bookExportInfo" style="font-size:12.5px;color:var(--text-muted);margin-bottom:8px;"></div>
+      <div id="bookExportAgyStatus" style="display:none;font-size:12px;line-height:1.55;padding:9px 11px;border-radius:9px;margin-bottom:10px;background:rgba(155,135,255,0.10);border:1px solid rgba(155,135,255,0.28);color:var(--text);"></div>
+      <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;font-size:12.5px;">
+        <label id="bookRecoverAgyRow" style="display:none;align-items:center;gap:7px;cursor:pointer;">
+          <input id="bookRecoverAgyChk" type="checkbox" checked />
+          <span>🌌 自动从 Antigravity 对话日志还原完整长文（兼容反重力极速速记剧本）</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:7px;cursor:pointer;">
+          <input id="bookIncludePlayerChk" type="checkbox" checked />
+          <span>👤 保留玩家行动 / 选项卡片（取消勾选可导出纯小说正文版）</span>
+        </label>
+      </div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
         <button class="btn primary" style="padding:14px 10px;display:flex;flex-direction:column;align-items:center;gap:6px;" onclick="downloadSessionBook('html')">
           <span style="font-size:20px;">📕</span>
@@ -593,7 +604,7 @@
 
   <div id="toast" class="toast"></div>
   <script src="/manage_actions.js?v=1"></script>
-  <script src="/pack_export_ui.js?v=1"></script>
+  <script src="/pack_export_ui.js?v=3"></script>
   <script src="/avatar_ui.js?v=3"></script>
   <script src="/graph_ui.js?v=5"></script>
   <script src="/ambiance_tts.js?v=1"></script>
@@ -601,6 +612,6 @@
   <script src="/novel_api.js?v=4"></script>
   <script src="/copilot_ui.js?v=10"></script>
   <script src="/onboarding.js?v=2"></script>
-  <script src="/app.js?v=37"></script>
+  <script src="/app.js?v=38"></script>
 </body>
 </html>

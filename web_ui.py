@@ -44,6 +44,7 @@ sys.path.insert(0, str(ROOT))
 from core.avatar_gen import (
     avatar_url_if_exists,
     delete_target_avatar,
+    entity_avatar_key,
     generate_avatar_image,
     get_public_image_api_config,
     persona_avatar_key,
@@ -52,7 +53,11 @@ from core.avatar_gen import (
 )
 from core.chapter_grounding import normalize_grounding_level, resolve_source_novel_id
 from core.codex_schema import list_genre_presets
-from core.exporter import export_session_html, export_session_markdown
+from core.exporter import (
+    export_session_html,
+    export_session_markdown,
+    inspect_session_export,
+)
 from core.llm_api import (
     LLMApiManager,
     META_OPEN_TAG,
@@ -79,7 +84,8 @@ from core.pack import (
 from core.session import TavernStore
 from core.tavern_agent import run_tavern_agent_stream
 
-MAX_BODY_BYTES = 25 * 1024 * 1024  # 25 MB upload limit
+MAX_BODY_BYTES = 36 * 1024 * 1024  # 36 MB JSON/base64 upload limit
+MAX_NOVEL_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB raw binary TXT novel upload limit
 ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _SESSION_LIST_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
 _SESSION_LIST_CACHE_LOCK = threading.Lock()
@@ -355,6 +361,11 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                     continue
                 ent_copy = dict(raw_ent)
                 av_key = str(ent_copy.get("avatar_key") or "").strip()
+                if not av_key and ent_copy.get("id"):
+                    fallback_key = entity_avatar_key(s["id"], str(ent_copy["id"]))
+                    if avatar_url_if_exists(store.avatars_dir, fallback_key):
+                        av_key = fallback_key
+                        ent_copy["avatar_key"] = av_key
                 av_url = avatar_url_if_exists(store.avatars_dir, av_key) if av_key else None
                 if not av_url and ent_copy.get("promoted_card_id"):
                     av_url = avatar_url_if_exists(store.avatars_dir, str(ent_copy["promoted_card_id"]))
@@ -518,7 +529,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                         return False, "Blocked cross-origin referer"
         return True, ""
 
-    def _read_json_body(self) -> dict[str, Any]:
+    def _read_raw_body(self, max_bytes: int, label: str = "请求体") -> bytes:
         raw_len = self.headers.get("Content-Length", "0")
         try:
             length = int(raw_len)
@@ -526,11 +537,25 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("Invalid Content-Length header") from exc
         if length < 0:
             raise ValueError("Invalid Content-Length header")
-        if length > MAX_BODY_BYTES:
-            raise _PayloadTooLargeError("请求体超过 25MB 大小限制")
+        if length > max_bytes:
+            limit_mb = max(1, max_bytes // (1024 * 1024))
+            raise _PayloadTooLargeError(f"{label}超过 {limit_mb}MB 大小限制")
         if length == 0:
+            return b""
+        buf = bytearray()
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(min(remaining, 1024 * 1024))
+            if not chunk:
+                break
+            buf.extend(chunk)
+            remaining -= len(chunk)
+        return bytes(buf)
+
+    def _read_json_body(self) -> dict[str, Any]:
+        raw = self._read_raw_body(MAX_BODY_BYTES, label="请求体")
+        if not raw:
             return {}
-        raw = self.rfile.read(length)
         parsed = json.loads(raw.decode("utf-8"))
         if not isinstance(parsed, dict):
             raise ValueError("JSON body must be an object")
@@ -580,12 +605,35 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 self._send_bytes(png_bytes, "image/png", extra_headers={"Content-Disposition": disp})
                 return
 
+            if path == "/api/session/export_info":
+                qs = parse_qs(parsed.query)
+                sid = str((qs.get("session_id") or [""])[0]).strip() or None
+                engine_mode = str(LLMApiManager(self.store).get_public_config().get("engine_mode") or "antigravity")
+                recover_raw = str((qs.get("recover_agy") or ["1"])[0]).strip().lower()
+                # Strictly isolate Antigravity transcript recovery to Antigravity mode only
+                recover_agy = (engine_mode != "api") and (recover_raw not in ("0", "false", "no"))
+                info = inspect_session_export(self.store, session_id=sid, recover_antigravity=recover_agy)
+                info["engine_mode"] = engine_mode
+                self._send_json(info)
+                return
+
             if path == "/api/session/export":
                 qs = parse_qs(parsed.query)
                 fmt = str((qs.get("format") or ["html"])[0]).strip().lower()
                 sid = str((qs.get("session_id") or [""])[0]).strip() or None
+                engine_mode = str(LLMApiManager(self.store).get_public_config().get("engine_mode") or "antigravity")
+                recover_raw = str((qs.get("recover_agy") or ["1"])[0]).strip().lower()
+                include_player_raw = str((qs.get("include_player") or ["1"])[0]).strip().lower()
+                # Strictly isolate Antigravity transcript recovery to Antigravity mode only
+                recover_agy = (engine_mode != "api") and (recover_raw not in ("0", "false", "no"))
+                include_player = include_player_raw not in ("0", "false", "no")
                 if fmt in ("md", "markdown"):
-                    fname, content = export_session_markdown(self.store, session_id=sid)
+                    fname, content = export_session_markdown(
+                        self.store,
+                        session_id=sid,
+                        recover_antigravity=recover_agy,
+                        include_player_turns=include_player,
+                    )
                     disp = f"attachment; filename=\"story.md\"; filename*=UTF-8''{quote(fname)}"
                     self._send_bytes(
                         content.encode("utf-8"),
@@ -593,7 +641,12 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                         extra_headers={"Content-Disposition": disp},
                     )
                 else:
-                    fname, content = export_session_html(self.store, session_id=sid)
+                    fname, content = export_session_html(
+                        self.store,
+                        session_id=sid,
+                        recover_antigravity=recover_agy,
+                        include_player_turns=include_player,
+                    )
                     disp = f"attachment; filename=\"story.html\"; filename*=UTF-8''{quote(fname)}"
                     self._send_bytes(
                         content.encode("utf-8"),
@@ -1105,8 +1158,19 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
         path = unquote(parsed.path)
 
         try:
-            body = self._read_json_body()
             store = self.store
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if path == "/api/import/novel" and ctype != "application/json":
+                qs = parse_qs(parsed.query)
+                raw_name = (qs.get("filename") or [None])[0] or self.headers.get("X-Filename") or "novel.txt"
+                filename = unquote(str(raw_name)).strip() or "novel.txt"
+                raw_bytes = self._read_raw_body(MAX_NOVEL_UPLOAD_BYTES, label="小说 TXT 文件")
+                nw = NovelWorkshop(store.root)
+                manifest = nw.import_novel_bytes(filename, raw_bytes)
+                self._send_json({"ok": True, "novel": manifest})
+                return
+
+            body = self._read_json_body()
 
             if path == "/api/mode":
                 enabled = bool(body.get("tavern_mode"))

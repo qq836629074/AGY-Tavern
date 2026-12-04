@@ -576,6 +576,352 @@ class PackAndExportTests(unittest.TestCase):
             ent_pub2 = next(e for e in state2["active_session"]["entities"] if e["id"] == ent_id)
             self.assertIsNone(ent_pub2["avatar"])
 
+    def test_antigravity_summary_only_export_recovery_and_isolation(self) -> None:
+        from core.exporter import inspect_session_export
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "app"
+            brain = Path(td) / "brain"
+            store = _seed_sandbox(root)
+            conv_id = "conv-agy-test-001"
+            sess = store.start_session(scenario_id="sc_north", conv_id=conv_id)
+
+            # Commit two Antigravity fast-play summary_only turns
+            r1 = store.commit_turn(
+                user_input="1. 检查雪原信标",
+                assistant_reply="雪原信标闪光，霜华低声预警。",
+                state_patch={"location": "北境星塔外廊", "time": "第1日 21:00"},
+                summary_only=True,
+                conv_id=conv_id,
+            )
+            r2 = store.commit_turn(
+                user_input="2. 迎战风暴",
+                assistant_reply="风暴来袭，两人合力稳住阵脚。",
+                state_patch={"location": "星塔核心室", "time": "第1日 21:30"},
+                summary_only=True,
+                conv_id=conv_id,
+            )
+            fl1, fl2 = int(r1["floor"]), int(r2["floor"])
+
+            # 1) Create a distractor transcript from ANOTHER session with same floor numbers (must NOT leak!)
+            other_logs = brain / "conv-other-999" / ".system_generated" / "logs"
+            other_logs.mkdir(parents=True, exist_ok=True)
+            other_lines = [
+                json.dumps(
+                    {
+                        "type": "GENERIC",
+                        "content": 'Command exited with code 0.\n\nCommand output:\n{"ok":true,"session_id":"unrelated_session","branch":"main","floor":'
+                        + str(fl1)
+                        + "}",
+                    },
+                    ensure_ascii=False,
+                ),
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "content": "串台污染正文绝不应该出现在导出书中。" * 10,
+                    },
+                    ensure_ascii=False,
+                ),
+            ]
+            (other_logs / "transcript_full.jsonl").write_text("\n".join(other_lines), encoding="utf-8")
+
+            # 2) Create the matching Antigravity transcript for conv_id (both legacy multi-line JSON & slim JSON)
+            prose1 = (
+                "### 风雪夜归\n\n"
+                "凛冽的霜风拍打着星塔外廊的琉璃窗，每一道冰裂都在月光下折射出冷冽银辉。霜华抬手拂去肩头积雪，银白长发在风中微微扬起。\n\n"
+                "> 「备用信标的共鸣频率不对——有人在三分钟前手动改写过坐标。」\n\n"
+                "---\n\n"
+                "终端屏幕跳出一行 `SIGNAL_LOCK: NORTH_03` 的淡蓝提示，你顺着她的视线望向黑暗深处。\n\n"
+                "**接下来你可以：**\n"
+                "- **A.** 立刻切断备用信标电源\n"
+                "- **B.** 顺着坐标信号反向追踪\n"
+                "*(直接回复 A/B，或自由输入你的行动)*\n\n"
+                "<details>\n<summary>✦ 霜华 · main F2</summary>\n\n- **心情**：警惕\n</details>\n\n"
+                "*(小提示：可输入 /compact 压缩上下文省额度)*"
+            )
+            prose2 = (
+                "星塔核心室的穹顶在狂风中发出低沉的金属鸣响。霜华反手将星晶扣入主控制台，整座哨所的符文回路瞬间亮起温暖的淡金微光，"
+                "像是在极夜中骤然绽放的星海，稳稳顶住了第一波风暴冲击。\n\n"
+                "---\n\n"
+                "> 📍 **星塔核心室** | 🕒 **第1日 21:30**\n\n"
+                "**面对稳住阵脚的核心室，你接下来打算怎么做？**\n\n"
+                "1. 趁风暴间隙审讯俘虏\n"
+                "2. 检查核心室暗门"
+            )
+
+            logs_dir = brain / conv_id / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            entries = [
+                {
+                    "type": "GENERIC",
+                    "content": "Completed At: 2026-12-04T12:00:00+08:00\nCommand output:\n"
+                    + json.dumps(
+                        {
+                            "session_id": sess["id"],
+                            "branch": "main",
+                            "floor": fl1,
+                            "time": "第1日 21:00",
+                            "loc": "北境星塔外廊",
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                },
+                {"type": "PLANNER_RESPONSE", "content": prose1},
+                {"type": "USER_INPUT", "content": "2"},
+                {
+                    "type": "GENERIC",
+                    "content": "Completed At: 2026-12-04T12:05:00+08:00\nCommand output:\n"
+                    + json.dumps(
+                        {
+                            "ok": True,
+                            "branch": "main",
+                            "floor": fl2,
+                            "time": "第1日 21:30",
+                            "loc": "星塔核心室",
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    ),
+                },
+                {"type": "PLANNER_RESPONSE", "content": prose2},
+            ]
+            (logs_dir / "transcript_full.jsonl").write_text(
+                "\n".join(json.dumps(x, ensure_ascii=False) for x in entries),
+                encoding="utf-8",
+            )
+
+            # Inspect metrics
+            info = inspect_session_export(store, session_id=sess["id"], brain_dir=brain)
+            self.assertEqual(info["summary_only_total"], 2)
+            self.assertEqual(info["recovered_count"], 2)
+            self.assertEqual(info["missing_count"], 0)
+
+            # Export HTML with recovery enabled (default)
+            _, html_full = export_session_html(store, session_id=sess["id"], brain_dir=brain)
+            self.assertIn("凛冽的霜风拍打着星塔外廊的琉璃窗", html_full)
+            self.assertIn("整座哨所的符文回路瞬间亮起温暖的淡金微光", html_full)
+            self.assertIn("<blockquote>", html_full)
+            self.assertIn('<hr class="scene-sep" />', html_full)
+            self.assertIn('<h3 class="prose-h3">风雪夜归</h3>', html_full)
+            self.assertIn("<code>SIGNAL_LOCK: NORTH_03</code>", html_full)
+            # Chat-only noise & cross-session distractor must be completely absent
+            self.assertNotIn("串台污染正文", html_full)
+            self.assertNotIn("<details>", html_full)
+            self.assertNotIn("接下来你可以", html_full)
+            self.assertNotIn("/compact", html_full)
+            self.assertNotIn("你接下来打算怎么做", html_full)
+            self.assertNotIn("极速速记节选", html_full)
+
+            # Export pure novel mode (include_player_turns=False)
+            _, html_pure = export_session_html(
+                store, session_id=sess["id"], include_player_turns=False, brain_dir=brain
+            )
+            self.assertNotIn('<div class="player-turn">', html_pure)
+
+            # Export with recovery disabled falls back cleanly to summary_only badge
+            _, html_brief = export_session_html(
+                store, session_id=sess["id"], recover_antigravity=False, brain_dir=brain
+            )
+            self.assertIn("雪原信标闪光，霜华低声预警。", html_brief)
+            self.assertIn("极速速记节选", html_brief)
+
+            # Markdown export also includes recovered prose cleanly
+            _, md_full = export_session_markdown(store, session_id=sess["id"], brain_dir=brain)
+            self.assertIn("反重力正文还原", md_full)
+            self.assertIn("凛冽的霜风拍打着星塔外廊的琉璃窗", md_full)
+            self.assertNotIn("接下来你可以", md_full)
+
+            # HTTP route mode isolation: API mode must NEVER invoke Antigravity transcript recovery
+            import os
+            from core.llm_api import LLMApiManager
+
+            prev_env = os.environ.get("AGY_BRAIN_DIR")
+            os.environ["AGY_BRAIN_DIR"] = str(brain)
+            web_ui.TavernRequestHandler.store = store
+            srv = web_ui.ThreadingHTTPServer(("127.0.0.1", 0), web_ui.TavernRequestHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                mgr = LLMApiManager(store)
+                mgr.set_engine_mode("api")
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/session/export_info?session_id={sess['id']}&recover_agy=1",
+                    timeout=5,
+                ) as r:
+                    info_api = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(info_api["engine_mode"], "api")
+                    self.assertEqual(info_api["recovered_count"], 0)
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/session/export?format=html&session_id={sess['id']}&recover_agy=1",
+                    timeout=5,
+                ) as r:
+                    html_api = r.read().decode("utf-8")
+                    self.assertNotIn("凛冽的霜风拍打着星塔外廊的琉璃窗", html_api)
+
+                mgr.set_engine_mode("antigravity")
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/session/export_info?session_id={sess['id']}",
+                    timeout=5,
+                ) as r:
+                    info_agy = json.loads(r.read().decode("utf-8"))
+                    self.assertEqual(info_agy["engine_mode"], "antigravity")
+                    self.assertEqual(info_agy["recovered_count"], 2)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                if prev_env is None:
+                    os.environ.pop("AGY_BRAIN_DIR", None)
+                else:
+                    os.environ["AGY_BRAIN_DIR"] = prev_env
+
+    def test_entity_avatar_persists_across_turn_commit_and_rewind(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = _seed_sandbox(root)
+            sess = store.start_session(scenario_id="sc_north")
+
+            # 1. Discover an NPC on floor 2, then assign a custom avatar
+            r1 = store.commit_turn(
+                user_input="偶遇赵可唯",
+                assistant_reply="赵可唯微微颔首。",
+                npcs_spec=["赵可唯|企业女高管|干练冷静|友善|在咖啡馆|65"],
+                session_id=sess["id"],
+            )
+            fl1 = int(r1["floor"])
+            sample_png = generate_fallback_png("zhao_kewei_seed", 64, 64)
+            saved = save_target_avatar(store, "entity", "赵可唯", sample_png, session_id=sess["id"])
+            av_key = saved["avatar_key"]
+            self.assertTrue((store.avatars_dir / f"{av_key}.png").exists())
+
+            # 2. Run another turn updating the same NPC via --npc (merge_entity_record)
+            store.commit_turn(
+                user_input="继续和她聊聊画展",
+                assistant_reply="她轻笑着接过咖啡。",
+                npcs_spec=["赵可唯|企业女高管|柔和欣赏|倾心|陪同观展|好感=78"],
+                session_id=sess["id"],
+            )
+            sess_after = store.get_session(session_id=sess["id"])
+            ent_after = sess_after["entities"]["赵可唯"]
+            self.assertEqual(ent_after.get("avatar_key"), av_key)
+            self.assertEqual(ent_after.get("status"), "陪同观展")
+            self.assertEqual(ent_after.get("affection"), 78)
+
+            # 3. Rewind to floor fl1: avatar_key preserved
+            store.rewind(fl1, session_id=sess["id"])
+            sess_rewound = store.get_session(session_id=sess["id"])
+            self.assertEqual(sess_rewound["entities"]["赵可唯"].get("avatar_key"), av_key)
+
+            # 4. Also verify web_ui.build_state_payload auto-recovers avatar even if legacy session lacked avatar_key
+            sess_rewound["entities"]["赵可唯"].pop("avatar_key", None)
+            store.save_session(sess_rewound)
+            state_payload = web_ui.build_state_payload(store)
+            ents_ui = {e["id"]: e for e in state_payload["active_session"]["entities"]}
+            self.assertIsNotNone(ents_ui["赵可唯"]["avatar"])
+            self.assertIn(av_key, ents_ui["赵可唯"]["avatar"])
+
+            # 5. Explicitly deleting the avatar removes disk file and never resurrects via fallback
+            self.assertTrue(delete_target_avatar(store, "entity", "赵可唯", session_id=sess["id"]))
+            self.assertFalse((store.avatars_dir / f"{av_key}.png").exists())
+            state_after_del = web_ui.build_state_payload(store)
+            ents_after_del = {e["id"]: e for e in state_after_del["active_session"]["entities"]}
+            self.assertIsNone(ents_after_del["赵可唯"]["avatar"])
+
+    def test_large_txt_raw_stream_import_over_20mb(self) -> None:
+        import base64
+        import http.client
+        import threading
+        from http.server import ThreadingHTTPServer
+        from urllib.parse import quote
+        import web_ui
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = TavernStore(root)
+
+            class _BoundHandler(web_ui.TavernRequestHandler):
+                def log_message(self, format: str, *args: object) -> None:
+                    return
+
+            _BoundHandler.store = store
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), _BoundHandler)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                # 1. Build a >22 MB UTF-8 Chinese TXT novel and stream as raw octet-stream
+                para = ("夜色深沉，古城钟声回荡在石板街巷之间，少年握紧手中长剑望向远方星海。\n" * 12000)
+                chapters_raw = []
+                for idx in range(1, 21):
+                    chapters_raw.append(f"第{idx}章 风起青萍之末\n\n{para}\n")
+                big_bytes = "".join(chapters_raw).encode("utf-8")
+                self.assertGreater(len(big_bytes), 22 * 1024 * 1024)
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
+                fname_q = quote("超长网文测试22MB.txt")
+                conn.request(
+                    "POST",
+                    f"/api/import/novel?filename={fname_q}",
+                    body=big_bytes,
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "Origin": f"http://127.0.0.1:{port}",
+                    },
+                )
+                resp = conn.getresponse()
+                payload = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(payload.get("ok"))
+                nv = payload["novel"]
+                self.assertEqual(nv["title"], "超长网文测试22MB")
+                self.assertEqual(nv["chapter_count"], 20)
+                self.assertGreater(nv["total_chars"], 7_000_000)
+
+                # 2. Legacy JSON+base64 path remains backward-compatible
+                small_txt = "第一章 初遇\n\n" + ("微风拂过樱花树下，星辰闪烁。" * 10)
+                jbody = json.dumps(
+                    {
+                        "filename": "旧接口兼容.txt",
+                        "data_base64": base64.b64encode(small_txt.encode("utf-8")).decode("ascii"),
+                    }
+                ).encode("utf-8")
+                conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn2.request(
+                    "POST",
+                    "/api/import/novel",
+                    body=jbody,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Origin": f"http://127.0.0.1:{port}",
+                    },
+                )
+                resp2 = conn2.getresponse()
+                payload2 = json.loads(resp2.read().decode("utf-8"))
+                conn2.close()
+                self.assertEqual(resp2.status, 200)
+                self.assertTrue(payload2.get("ok"))
+                self.assertEqual(payload2["novel"]["title"], "旧接口兼容")
+
+                # 3. Over-limit Content-Length (>200MB) rejected cleanly with 413
+                conn3 = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                conn3.putrequest("POST", "/api/import/novel?filename=huge.txt")
+                conn3.putheader("Content-Type", "application/octet-stream")
+                conn3.putheader("Origin", f"http://127.0.0.1:{port}")
+                conn3.putheader("Content-Length", str(web_ui.MAX_NOVEL_UPLOAD_BYTES + 1024))
+                conn3.endheaders()
+                resp3 = conn3.getresponse()
+                payload3 = json.loads(resp3.read().decode("utf-8"))
+                conn3.close()
+                self.assertEqual(resp3.status, 413)
+                self.assertIn("200MB", payload3.get("error", ""))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
