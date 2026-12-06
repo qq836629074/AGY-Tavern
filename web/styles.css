@@ -2642,6 +2642,49 @@ html.has-custom-bg .msg-card.user {
   color: var(--text-body);
 }
 
+.av-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: none;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  background: var(--bg-backdrop, rgba(6, 8, 18, 0.72));
+  backdrop-filter: blur(6px);
+}
+.av-modal.open {
+  display: flex;
+}
+.av-modal-card {
+  width: min(560px, 92vw);
+  max-height: 88vh;
+  overflow-y: auto;
+  background: var(--bg-elev, var(--bg-panel, #161829));
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: 16px;
+  padding: 18px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+}
+.av-modal-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border);
+}
+.av-modal-head h3 {
+  margin: 0;
+  font-size: 16px;
+}
+#updateModal {
+  z-index: 1280;
+}
+
 
 /* ---- v0.4.0 Galgame Visual Novel Stage Mode ---- */
 #viewBody.vn-mode-host {
