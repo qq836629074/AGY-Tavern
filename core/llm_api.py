@@ -578,6 +578,18 @@ def build_chat_messages(
             '若当前幕核心目标已达成，请在 <tavern_meta> 中输出 "act_next": true 切入下一幕。'
         )
 
+    # Tail Ephemeral Context ONLY (strictly outside static system_prompt to preserve 97.7%~98.1% Prefix Cache)
+    ts_tail = str(prep.get("time_sense_tail") or "").strip()
+    if ts_tail:
+        dyn_parts.append(ts_tail)
+
+    avail_sprites = prep.get("available_sprites") or []
+    if isinstance(avail_sprites, list) and len(avail_sprites) > 1:
+        dyn_parts.append(
+            f"[STAGE_SPRITES: 当前角色可用差分={','.join(str(x) for x in avail_sprites[:8])}；"
+            "情绪变化时可在段落开头附极简标签〈立绘:情绪〉触发舞台变脸]"
+        )
+
     # Build multi-turn messages from recent_history (replaying exact historical `api_content` for BOTH
     # user and assistant nodes aligns provider Prefix Caching all the way to the previous assistant end!)
     messages: list[dict[str, str]] = []

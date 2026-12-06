@@ -22,6 +22,8 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 import urllib.request
 
 ROOT = Path(__file__).resolve().parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 WEB_DIR = ROOT / "web"
 
 
@@ -39,8 +41,55 @@ def _compute_instance_id() -> str:
 
 
 INSTANCE_ID = _compute_instance_id()
-sys.path.insert(0, str(ROOT))
 
+from core.agy_transcript import recover_antigravity_prose_cached
+from core.auto_sprite import (
+    ALLOWED_IMAGE_EXTS as SPRITE_IMAGE_EXTS,
+    auto_fetch_character_avatar,
+    auto_fetch_character_sprite,
+    auto_populate_visuals,
+    cycle_character_avatar,
+    cycle_character_sprite,
+    find_or_fetch_scene_bg,
+    import_sprite_files,
+    import_sprite_pack_zip,
+    list_character_sprites,
+    save_custom_scene_bg,
+    scenes_dir_for,
+)
+from core.image_sources import (
+    SUPPORTED_SOURCE_TYPES,
+    apply_media_selection,
+    fetch_remote_image_for_proxy,
+    load_image_sources,
+    save_image_sources,
+    search_media_candidates,
+    test_image_sources,
+)
+from core.online_voices import (
+    cancel_offline_download,
+    download_curated_online_pack,
+    fetch_or_cache_ak_clip,
+    fetch_or_cache_ba_clip,
+    get_offline_download_status,
+    online_cache_dir,
+    start_offline_download_job,
+    sync_ba_schaledb_index,
+)
+from core.voice_pack import (
+    ALLOWED_AUDIO_EXTS as VOICE_AUDIO_EXTS,
+    bind_character_voice,
+    download_and_install_voice_pack,
+    get_voice_pack_manifest,
+    install_voice_pack_from_zip_bytes,
+    mount_local_voice_dir,
+    resolve_mounted_voice_file,
+    save_voice_pack_config,
+    uninstall_voice_pack,
+    unmount_local_voice_dir,
+    upload_custom_voice_clip,
+    voice_cues_dir,
+)
 from core.avatar_gen import (
     avatar_url_if_exists,
     delete_target_avatar,
@@ -83,6 +132,13 @@ from core.pack import (
 )
 from core.session import TavernStore
 from core.tavern_agent import run_tavern_agent_stream
+from core.time_sense import (
+    fetch_real_weather,
+    get_time_sense_snapshot,
+    normalize_birthday,
+    normalize_time_sense_config,
+)
+from core.updater import APP_VERSION, apply_hot_update, check_for_updates
 
 MAX_BODY_BYTES = 36 * 1024 * 1024  # 36 MB JSON/base64 upload limit
 MAX_NOVEL_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB raw binary TXT novel upload limit
@@ -155,7 +211,8 @@ CSP_HEADER = (
     "default-src 'self'; "
     "script-src 'self' 'unsafe-inline'; "
     "style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data: blob:;"
+    "img-src 'self' data: blob:; "
+    "media-src 'self' data: blob:;"
 )
 
 
@@ -207,11 +264,23 @@ def compute_data_etag(store: TavernStore) -> str:
                 if mf.exists():
                     watched_files.append(mf)
     if store.avatars_dir.exists():
-        watched_files.extend(sorted(store.avatars_dir.glob("*.png"), key=lambda x: x.name))
+        for av_item in sorted(store.avatars_dir.iterdir(), key=lambda x: x.name):
+            if av_item.is_file() and av_item.suffix.lower() in SPRITE_IMAGE_EXTS:
+                watched_files.append(av_item)
+            elif av_item.is_dir():
+                sdir = av_item / "sprites"
+                if sdir.is_dir():
+                    for sp in sorted(sdir.iterdir(), key=lambda x: x.name):
+                        if sp.is_file() and sp.suffix.lower() in SPRITE_IMAGE_EXTS:
+                            watched_files.append(sp)
     for fp in watched_files:
         try:
             st = fp.stat()
-            h.update(f"{fp.name}:{st.st_mtime_ns}:{st.st_size};".encode("utf-8", errors="ignore"))
+            try:
+                rel_key = fp.relative_to(store.data_dir).as_posix()
+            except ValueError:
+                rel_key = fp.name
+            h.update(f"{rel_key}:{st.st_mtime_ns}:{st.st_size};".encode("utf-8", errors="ignore"))
         except OSError:
             continue
     return f'W/"{h.hexdigest()[:16]}"'
@@ -219,6 +288,12 @@ def compute_data_etag(store: TavernStore) -> str:
 
 _LIVE_PAYLOAD_CACHE_LOCK = threading.Lock()
 _LIVE_PAYLOAD_CACHE: dict[str, Any] = {"root": None, "etag": None, "payload": None}
+
+
+def _invalidate_live_cache() -> None:
+    with _LIVE_PAYLOAD_CACHE_LOCK:
+        _LIVE_PAYLOAD_CACHE["etag"] = None
+        _LIVE_PAYLOAD_CACHE["payload"] = None
 
 
 def build_state_payload(store: TavernStore) -> dict[str, Any]:
@@ -239,10 +314,11 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
     for p in sorted(store.chars_dir.glob("*.json")):
         try:
             c = store._read_json(p)
+            cid = str(c.get("id") or p.stem)
             characters.append(
                 {
-                    "id": p.stem,
-                    "name": c.get("name", p.stem),
+                    "id": cid,
+                    "name": c.get("name", cid),
                     "personality": c.get("personality", ""),
                     "description": c.get("description", ""),
                     "scenario": c.get("scenario", ""),
@@ -250,7 +326,7 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                     "alternate_greetings": c.get("alternate_greetings", []),
                     "tags": c.get("tags", []),
                     "has_character_book": bool(c.get("character_book")),
-                    "avatar": avatar_url_if_exists(store.avatars_dir, p.stem),
+                    "avatar": avatar_url_if_exists(store.avatars_dir, cid),
                 }
             )
         except Exception:
@@ -259,7 +335,9 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
     lorebooks = []
     for p in sorted(store.lore_dir.glob("*.json")):
         try:
-            lorebooks.append(store._read_json(p))
+            lobj = dict(store._read_json(p))
+            lobj["id"] = str(lobj.get("id") or p.stem)
+            lorebooks.append(lobj)
         except Exception:
             continue
 
@@ -267,7 +345,9 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
     for p in sorted(store.personas_dir.glob("*.json")):
         try:
             pobj = dict(store._read_json(p))
-            pobj["avatar"] = avatar_url_if_exists(store.avatars_dir, persona_avatar_key(p.stem))
+            pid = str(pobj.get("id") or p.stem)
+            pobj["id"] = pid
+            pobj["avatar"] = avatar_url_if_exists(store.avatars_dir, persona_avatar_key(pid))
             personas.append(pobj)
         except Exception:
             continue
@@ -275,14 +355,18 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
     presets = []
     for p in sorted(store.presets_dir.glob("*.json")):
         try:
-            presets.append(store._read_json(p))
+            pre = dict(store._read_json(p))
+            pre["id"] = str(pre.get("id") or p.stem)
+            presets.append(pre)
         except Exception:
             continue
 
     scenarios = []
     for p in sorted(store.scenarios_dir.glob("*.json")):
         try:
-            scenarios.append(store._read_json(p))
+            sc = dict(store._read_json(p))
+            sc["id"] = str(sc.get("id") or p.stem)
+            scenarios.append(sc)
         except Exception:
             continue
     scenarios.sort(key=lambda x: (int(x.get("order", 99)), x.get("id", "")))
@@ -333,13 +417,28 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
             persona = store.get_persona(s["persona_id"])
             chain = store.get_branch_chain(s)
             head = chain[-1]
-            avatar_file = store.avatars_dir / f"{char['id']}.png"
+
+            recovered_prose_map: dict[int, str] = {}
+            if any(n.get("role") == "assistant" and bool(n.get("summary_only", False)) for n in chain):
+                try:
+                    rec = recover_antigravity_prose_cached(store, s, chain)
+                    recovered_prose_map = rec.get("prose_by_floor") or {}
+                except Exception:
+                    recovered_prose_map = {}
 
             messages = []
             active_path_ids = {n["id"] for n in chain}
             for n in chain:
                 swipes = n.get("swipes") or [""]
                 aidx = min(max(0, int(n.get("active_swipe", 0))), len(swipes) - 1)
+                raw_content = swipes[aidx]
+                is_summary = bool(n.get("summary_only", False))
+                fl_num = int(n.get("floor", 0))
+                recovered_text = (
+                    recovered_prose_map.get(fl_num)
+                    if (is_summary and n.get("role") == "assistant")
+                    else None
+                )
                 messages.append(
                     {
                         "id": n["id"],
@@ -347,8 +446,10 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                         "role": n["role"],
                         "speaker": char["name"] if n["role"] == "assistant" else persona["name"],
                         "title": n.get("title") or f"F{n['floor']}",
-                        "content": swipes[aidx],
-                        "summary_only": bool(n.get("summary_only", False)),
+                        "content": recovered_text if recovered_text else raw_content,
+                        "summary_only": is_summary,
+                        "recovered_prose": bool(recovered_text),
+                        "brief_summary": raw_content if recovered_text else "",
                         "choices": n.get("choices") or [],
                         "check_result": n.get("check_result"),
                         "discovered_npcs": n.get("discovered_npcs") or [],
@@ -432,6 +533,9 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                 if not av_url and ent_copy.get("promoted_card_id"):
                     av_url = avatar_url_if_exists(store.avatars_dir, str(ent_copy["promoted_card_id"]))
                 ent_copy["avatar"] = av_url
+                eff_key = av_key or (str(ent_copy.get("promoted_card_id") or "") or (entity_avatar_key(s["id"], str(ent_copy["id"])) if ent_copy.get("id") else ""))
+                ent_copy["effective_avatar_key"] = eff_key
+                ent_copy["sprites"] = list_character_sprites(store.avatars_dir, eff_key) if eff_key else {"slots": {}}
                 enriched_entities.append(ent_copy)
 
             active_session_data = {
@@ -444,6 +548,7 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                 "character_name": char["name"],
                 "is_world_card": "世界卡" in (char.get("tags") or []),
                 "character_avatar": avatar_url_if_exists(store.avatars_dir, char["id"]),
+                "character_sprites": list_character_sprites(store.avatars_dir, char["id"]),
                 "character_book": char.get("character_book"),
                 "persona_id": s["persona_id"],
                 "persona_name": persona.get("name", "旅人"),
@@ -484,8 +589,22 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
         except Exception:
             active_session_data = None
 
+    active_persona_obj = None
+    active_last_ts = None
+    if active_session_data:
+        active_last_ts = active_session_data.get("updated_at")
+        pid_act = active_session_data.get("persona_id")
+        active_persona_obj = next((x for x in personas if x.get("id") == pid_act), None)
+
     payload = {
+        "app_version": APP_VERSION,
         "config": cfg,
+        "time_sense": get_time_sense_snapshot(
+            cfg.get("time_sense"),
+            persona=active_persona_obj,
+            last_node_ts=active_last_ts,
+            fetch_weather=False,
+        ),
         "api_config": LLMApiManager(store).get_public_config(),
         "image_api": get_public_image_api_config(store),
         "genre_presets": list_genre_presets(),
@@ -533,7 +652,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
         pass
 
     def _send_json(self, data: Any, status: int = 200, etag: str | None = None) -> None:
-        raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        raw = json.dumps(data, ensure_ascii=False).encode("utf-8", errors="replace")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
@@ -634,7 +753,29 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
 
         try:
             if path == "/api/ping":
-                self._send_json({"ok": True, "app": "agy-tavern", "instance_id": INSTANCE_ID})
+                self._send_json({"ok": True, "app": "agy-tavern", "version": APP_VERSION, "instance_id": INSTANCE_ID})
+                return
+
+            if path == "/api/update/check":
+                self._send_json(check_for_updates(timeout=8.0))
+                return
+
+            if path == "/api/time_sense/weather":
+                cfg = self.store.get_config()
+                ts_cfg = normalize_time_sense_config(cfg.get("time_sense"))
+                weather = None
+                if ts_cfg["mode"] == "realtime" and ts_cfg["weather_enabled"] and ts_cfg["city"]:
+                    weather = fetch_real_weather(ts_cfg["city"], timeout=5.0)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "mode": ts_cfg["mode"],
+                        "city": ts_cfg["city"],
+                        "weather_enabled": ts_cfg["weather_enabled"],
+                        "weather": weather,
+                        "suggested_ambiance": (weather or {}).get("ambiance") if weather else None,
+                    }
+                )
                 return
 
             if path == "/api/live":
@@ -748,20 +889,143 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     self._send_json({"error": "No custom background set"}, 404)
                 return
 
+            if path == "/api/image_sources":
+                self._send_json({
+                    "ok": True,
+                    "sources": load_image_sources(self.store),
+                    "supported_types": list(SUPPORTED_SOURCE_TYPES),
+                })
+                return
+
+            if path == "/api/voice_pack/status":
+                self._send_json(get_voice_pack_manifest(self.store))
+                return
+
+            if path == "/api/voice_pack/online/download_status":
+                self._send_json(get_offline_download_status(self.store))
+                return
+
+            if path == "/api/media/proxy":
+                qs = parse_qs(parsed.query)
+                img_url = str((qs.get("url") or [""])[0]).strip()
+                if not img_url:
+                    self._send_json({"error": "缺少 url 参数"}, 400)
+                    return
+                raw_bytes, mime = fetch_remote_image_for_proxy(img_url)
+                self._send_bytes(
+                    raw_bytes,
+                    mime,
+                    extra_headers={"Cache-Control": "private, max-age=300"},
+                )
+                return
+
+            if path.startswith("/api/sfx/voice_cues/"):
+                sub = unquote(path[len("/api/sfx/voice_cues/"):]).strip("/")
+                if not sub or "\\" in sub or ".." in sub:
+                    self._send_json({"error": "Invalid audio path"}, 400)
+                    return
+                vroot = voice_cues_dir(self.store).resolve()
+                ap = (vroot / sub).resolve()
+                if not ap.is_relative_to(vroot) or ap.suffix.lower() not in VOICE_AUDIO_EXTS or not ap.is_file():
+                    self._send_json({"error": "Audio clip not found"}, 404)
+                    return
+                amime, _ = mimetypes.guess_type(str(ap))
+                self._send_bytes(
+                    ap.read_bytes(),
+                    amime or "audio/mpeg",
+                    extra_headers={"Cache-Control": "private, max-age=3600"},
+                )
+                return
+
+            if path.startswith("/api/sfx/voice_mount/"):
+                rest = path[len("/api/sfx/voice_mount/"):].strip("/")
+                parts = rest.split("/", 1)
+                if len(parts) != 2 or not parts[0].isdigit():
+                    self._send_json({"error": "Invalid mounted audio path"}, 400)
+                    return
+                ap = resolve_mounted_voice_file(self.store, int(parts[0]), parts[1])
+                if not ap:
+                    self._send_json({"error": "Mounted audio clip not found"}, 404)
+                    return
+                amime, _ = mimetypes.guess_type(str(ap))
+                self._send_bytes(
+                    ap.read_bytes(),
+                    amime or "audio/ogg",
+                    extra_headers={"Cache-Control": "private, max-age=3600"},
+                )
+                return
+
+            if path.startswith("/api/sfx/online/ba/"):
+                clip_rel = path[len("/api/sfx/online/ba/"):].strip("/")
+                raw_audio, amime = fetch_or_cache_ba_clip(self.store, clip_rel)
+                self._send_bytes(
+                    raw_audio,
+                    amime,
+                    extra_headers={"Cache-Control": "public, max-age=86400"},
+                )
+                return
+
+            if path.startswith("/api/sfx/online/ak/"):
+                rest = path[len("/api/sfx/online/ak/"):].strip("/")
+                parts = rest.split("/")
+                if len(parts) != 3:
+                    self._send_json({"error": "Invalid Arknights voice path"}, 400)
+                    return
+                raw_audio, amime = fetch_or_cache_ak_clip(self.store, parts[0], parts[1], parts[2])
+                self._send_bytes(
+                    raw_audio,
+                    amime,
+                    extra_headers={"Cache-Control": "public, max-age=86400"},
+                )
+                return
+
+            if path == "/api/sprites/list":
+                qs = parse_qs(parsed.query)
+                akey = str((qs.get("key") or [""])[0]).strip()
+                if not akey:
+                    self._send_json({"error": "缺少 key 参数"}, 400)
+                    return
+                self._send_json({"ok": True, **list_character_sprites(self.store.avatars_dir, akey)})
+                return
+
+            if path.startswith("/api/scenes/"):
+                fname = path[len("/api/scenes/"):]
+                if not fname or "/" in fname or "\\" in fname or ".." in fname:
+                    self._send_json({"error": "Invalid scene filename"}, 400)
+                    return
+                sdir = scenes_dir_for(self.store).resolve()
+                sp = (sdir / fname).resolve()
+                if not sp.is_relative_to(sdir) or not sp.is_file() or sp.suffix.lower() not in SPRITE_IMAGE_EXTS:
+                    self._send_json({"error": "Scene background not found"}, 404)
+                    return
+                smime, _ = mimetypes.guess_type(str(sp))
+                self._send_bytes(
+                    sp.read_bytes(),
+                    smime or "image/jpeg",
+                    extra_headers={"Cache-Control": "no-cache"},
+                )
+                return
+
             if path.startswith("/api/avatars/"):
-                fname = path[len("/api/avatars/"):]
-                if not fname or "/" in fname or "\\" in fname or not fname.lower().endswith(".png"):
+                sub = path[len("/api/avatars/"):].strip("/")
+                if not sub or "\\" in sub or ".." in sub:
                     self._send_json({"error": "Invalid avatar name"}, 400)
                     return
-                avatar_path = safe_id_path(self.store.avatars_dir, fname[:-4], ".png")
-                if avatar_path.exists() and avatar_path.is_file():
-                    self._send_bytes(
-                        avatar_path.read_bytes(),
-                        "image/png",
-                        extra_headers={"Cache-Control": "no-cache"},
-                    )
-                else:
+                av_root = self.store.avatars_dir.resolve()
+                avatar_path = (av_root / sub).resolve()
+                if (
+                    not avatar_path.is_relative_to(av_root)
+                    or avatar_path.suffix.lower() not in SPRITE_IMAGE_EXTS
+                    or not avatar_path.is_file()
+                ):
                     self._send_json({"error": "Avatar not found"}, 404)
+                    return
+                amime, _ = mimetypes.guess_type(str(avatar_path))
+                self._send_bytes(
+                    avatar_path.read_bytes(),
+                    amime or "image/png",
+                    extra_headers={"Cache-Control": "no-cache"},
+                )
                 return
 
             # Static files from web/
@@ -1270,6 +1534,344 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 return
 
             body = self._read_json_body()
+
+            if path == "/api/update/apply":
+                # Ignore untrusted client-supplied arbitrary URLs unless strictly verified against official repo
+                prefer_git = bool(body.get("prefer_git", False))
+                res = apply_hot_update(ROOT, download_url=None, prefer_git=prefer_git)
+                self._send_json(res, status=200 if res.get("ok") else 500)
+                return
+
+            if path == "/api/time_sense/config":
+                cfg = store.get_config()
+                ts_cfg = normalize_time_sense_config(body)
+                cfg["time_sense"] = ts_cfg
+                store.save_config(cfg)
+                self._send_json({"ok": True, "time_sense": ts_cfg})
+                return
+
+            if path == "/api/avatar/auto_fetch":
+                ttype = str(body.get("target_type") or "character").strip()
+                tid = str(body.get("target_id") or "").strip()
+                if not tid:
+                    self._send_json({"error": "缺少 target_id"}, 400)
+                    return
+                if ttype == "entity":
+                    sess_id = str(body.get("session_id") or "").strip() or store.get_config().get("active_session") or ""
+                    akey = entity_avatar_key(sess_id, tid)
+                elif ttype == "persona":
+                    akey = persona_avatar_key(tid)
+                else:
+                    akey = tid
+                res = auto_fetch_character_avatar(
+                    store,
+                    avatar_key=akey,
+                    name=str(body.get("name") or tid),
+                    description=str(body.get("description") or ""),
+                    personality=str(body.get("personality") or ""),
+                    role=str(body.get("role") or ""),
+                    pick_index=int(body.get("pick_index", 0) or 0),
+                )
+                _invalidate_live_cache()
+                self._send_json(res, status=200 if res.get("ok") else 404)
+                return
+
+            if path == "/api/avatar/cycle":
+                ttype = str(body.get("target_type") or "character").strip()
+                tid = str(body.get("target_id") or "").strip()
+                if not tid:
+                    self._send_json({"error": "缺少 target_id"}, 400)
+                    return
+                if ttype == "entity":
+                    sess_id = str(body.get("session_id") or "").strip() or store.get_config().get("active_session") or ""
+                    akey = entity_avatar_key(sess_id, tid)
+                elif ttype == "persona":
+                    akey = persona_avatar_key(tid)
+                else:
+                    akey = tid
+                res = cycle_character_avatar(
+                    store,
+                    avatar_key=akey,
+                    name=str(body.get("name") or tid),
+                    description=str(body.get("description") or ""),
+                    personality=str(body.get("personality") or ""),
+                    role=str(body.get("role") or ""),
+                )
+                _invalidate_live_cache()
+                self._send_json(res, status=200 if res.get("ok") else 404)
+                return
+
+            if path == "/api/sprites/auto_fetch":
+                akey = str(body.get("avatar_key") or "").strip()
+                if not akey:
+                    self._send_json({"error": "缺少 avatar_key"}, 400)
+                    return
+                res = auto_fetch_character_sprite(
+                    store,
+                    avatar_key=akey,
+                    name=str(body.get("name") or akey),
+                    description=str(body.get("description") or ""),
+                    personality=str(body.get("personality") or ""),
+                    role=str(body.get("role") or ""),
+                    force=bool(body.get("force", False)),
+                    pick_index=int(body.get("pick_index", 0) or 0),
+                )
+                _invalidate_live_cache()
+                self._send_json(res, status=200 if res.get("ok") else 404)
+                return
+
+            if path == "/api/sprites/cycle":
+                akey = str(body.get("avatar_key") or "").strip()
+                if not akey:
+                    self._send_json({"error": "缺少 avatar_key"}, 400)
+                    return
+                res = cycle_character_sprite(
+                    store,
+                    avatar_key=akey,
+                    name=str(body.get("name") or akey),
+                    description=str(body.get("description") or ""),
+                    personality=str(body.get("personality") or ""),
+                    role=str(body.get("role") or ""),
+                )
+                _invalidate_live_cache()
+                self._send_json(res, status=200 if res.get("ok") else 404)
+                return
+
+            if path == "/api/sprites/import_pack":
+                akey = str(body.get("avatar_key") or "").strip()
+                if not akey:
+                    self._send_json({"error": "缺少 avatar_key"}, 400)
+                    return
+                if body.get("zip_base64"):
+                    raw_zip = base64.b64decode(str(body["zip_base64"]))
+                    info = import_sprite_pack_zip(store.avatars_dir, akey, raw_zip)
+                    _invalidate_live_cache()
+                    self._send_json({"ok": True, **info})
+                    return
+                raw_files = body.get("files") or []
+                pairs: list[tuple[str, bytes]] = []
+                for fitem in raw_files:
+                    if isinstance(fitem, dict) and fitem.get("name") and fitem.get("base64"):
+                        pairs.append((str(fitem["name"]), base64.b64decode(str(fitem["base64"]))))
+                if not pairs:
+                    self._send_json({"error": "请上传立绘 .zip 包或图片文件"}, 400)
+                    return
+                info = import_sprite_files(store.avatars_dir, akey, pairs)
+                _invalidate_live_cache()
+                self._send_json({"ok": True, **info})
+                return
+
+            if path == "/api/scenes/resolve":
+                loc = str(body.get("location") or "").strip()
+                tstr = str(body.get("time") or "").strip()
+                allow_online = bool(body.get("allow_online", True))
+                force = bool(body.get("force", False))
+                pick_idx = int(body.get("pick_index", 0) or 0)
+                res = find_or_fetch_scene_bg(
+                    store,
+                    loc,
+                    time_str=tstr,
+                    allow_online=allow_online,
+                    force=force,
+                    pick_index=pick_idx,
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/scenes/upload":
+                loc = str(body.get("location") or "").strip() or "default_scene"
+                b64 = str(body.get("image_base64") or "").strip()
+                if not b64:
+                    self._send_json({"error": "缺少图片数据"}, 400)
+                    return
+                raw_img = base64.b64decode(b64)
+                ext = Path(str(body.get("filename") or "scene.jpg")).suffix or ".jpg"
+                res = save_custom_scene_bg(store, loc, raw_img, fallback_ext=ext)
+                self._send_json(res)
+                return
+
+            if path == "/api/image_sources/save":
+                src_list = body.get("sources")
+                if not isinstance(src_list, list):
+                    self._send_json({"error": "sources 必须是列表"}, 400)
+                    return
+                saved = save_image_sources(store, src_list)
+                self._send_json({"ok": True, "sources": saved})
+                return
+
+            if path == "/api/image_sources/test":
+                sids = body.get("source_ids")
+                results = test_image_sources(
+                    store,
+                    source_ids=list(sids) if isinstance(sids, list) and sids else None,
+                    timeout=min(10.0, max(2.0, float(body.get("timeout", 5.0) or 5.0))),
+                )
+                self._send_json({"ok": True, "results": results})
+                return
+
+            if path == "/api/media/search_candidates":
+                res = search_media_candidates(
+                    store,
+                    kind=str(body.get("kind") or "sprite").strip(),
+                    query=str(body.get("query") or "").strip(),
+                    name=str(body.get("name") or "").strip(),
+                    description=str(body.get("description") or "").strip(),
+                    personality=str(body.get("personality") or "").strip(),
+                    role=str(body.get("role") or "").strip(),
+                    location=str(body.get("location") or "").strip(),
+                    time_str=str(body.get("time") or "").strip(),
+                    limit=max(4, min(36, int(body.get("limit", 28) or 28))),
+                    page=max(0, int(body.get("page", 0) or 0)),
+                    source_ids=list(body["source_ids"]) if isinstance(body.get("source_ids"), list) and body["source_ids"] else None,
+                    use_llm_tags=bool(body.get("use_llm_tags", False)),
+                    search_mode=str(body.get("search_mode") or "auto").strip(),
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/media/apply":
+                kind = str(body.get("kind") or "sprite").strip()
+                tkey = str(body.get("target_key") or "").strip()
+                if not tkey and body.get("target_id"):
+                    ttype = str(body.get("target_type") or "character").strip()
+                    tid = str(body.get("target_id") or "").strip()
+                    if ttype == "entity":
+                        sess_id = str(body.get("session_id") or "").strip() or store.get_config().get("active_session") or ""
+                        tkey = entity_avatar_key(sess_id, tid)
+                    elif ttype == "persona":
+                        tkey = persona_avatar_key(tid)
+                    else:
+                        tkey = tid
+                res = apply_media_selection(
+                    store,
+                    kind=kind,
+                    target_key=tkey,
+                    location=str(body.get("location") or "").strip(),
+                    slot=str(body.get("slot") or "normal").strip(),
+                    image_url=str(body.get("image_url") or "").strip(),
+                    fallback_url=str(body.get("fallback_url") or "").strip(),
+                    image_b64=str(body.get("image_b64") or "").strip(),
+                )
+                _invalidate_live_cache()
+                self._send_json(res)
+                return
+
+            if path == "/api/voice_pack/install":
+                if body.get("zip_base64"):
+                    raw_zip = base64.b64decode(str(body["zip_base64"]))
+                    res = install_voice_pack_from_zip_bytes(store, raw_zip, source_label=str(body.get("filename") or "local_zip"))
+                else:
+                    res = download_and_install_voice_pack(
+                        store,
+                        custom_url=str(body.get("pack_url") or "").strip() or None,
+                    )
+                self._send_json(res)
+                return
+
+            if path == "/api/voice_pack/upload":
+                raw_audio = base64.b64decode(str(body.get("audio_base64") or ""))
+                res = upload_custom_voice_clip(
+                    store,
+                    scope=str(body.get("scope") or "archetypes").strip(),
+                    bucket=str(body.get("bucket") or "gentle_f").strip(),
+                    mood=str(body.get("mood") or "normal").strip(),
+                    filename=str(body.get("filename") or "cue.mp3").strip(),
+                    raw=raw_audio,
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/voice_pack/mount":
+                folder = str(body.get("folder_path") or "").strip()
+                self._send_json(mount_local_voice_dir(store, folder))
+                return
+
+            if path == "/api/voice_pack/unmount":
+                folder = str(body.get("folder_path") or "").strip()
+                self._send_json(unmount_local_voice_dir(store, folder))
+                return
+
+            if path == "/api/voice_pack/uninstall":
+                self._send_json(uninstall_voice_pack(store))
+                return
+
+            if path == "/api/voice_pack/online/sync_ba":
+                sync_res = sync_ba_schaledb_index(store)
+                manifest = get_voice_pack_manifest(store)
+                manifest["sync_result"] = sync_res
+                self._send_json(manifest)
+                return
+
+            if path == "/api/voice_pack/online/download_curated":
+                scope = str(body.get("scope") or "all").strip().lower()
+                ak_lang = str(body.get("ak_lang") or "jp").strip().lower()
+                tier = str(body.get("tier") or "curated").strip().lower()
+                dl_res = download_curated_online_pack(store, scope=scope, ak_lang=ak_lang, tier=tier)
+                manifest = get_voice_pack_manifest(store)
+                manifest["download_result"] = dl_res
+                self._send_json(manifest)
+                return
+
+            if path == "/api/voice_pack/online/download_start":
+                scope = str(body.get("scope") or "all").strip().lower()
+                ak_lang = str(body.get("ak_lang") or "jp").strip().lower()
+                tier = str(body.get("tier") or "standard").strip().lower()
+                self._send_json(start_offline_download_job(store, tier=tier, scope=scope, ak_lang=ak_lang))
+                return
+
+            if path == "/api/voice_pack/online/download_cancel":
+                self._send_json(cancel_offline_download())
+                return
+
+            if path == "/api/voice_pack/online/clear_cache":
+                import shutil as _shutil
+                croot = online_cache_dir(store)
+                if croot.is_dir():
+                    for sub in ("ba/audio", "ak"):
+                        p = croot / sub
+                        if p.is_dir():
+                            _shutil.rmtree(p, ignore_errors=True)
+                self._send_json(get_voice_pack_manifest(store))
+                return
+
+            if path == "/api/voice_pack/bind":
+                cname = str(body.get("character_name") or "").strip()
+                akey = str(body.get("actor_key") or "").strip()
+                self._send_json(bind_character_voice(store, cname, akey))
+                return
+
+            if path == "/api/voice_pack/config":
+                patch: dict[str, Any] = {}
+                if "pack_url" in body:
+                    patch["pack_url"] = str(body.get("pack_url") or "").strip()
+                if "clip_max_sec" in body:
+                    try:
+                        patch["clip_max_sec"] = max(0.0, min(15.0, float(body.get("clip_max_sec") or 0)))
+                    except Exception:
+                        pass
+                if "online_ba_enabled" in body:
+                    patch["online_ba_enabled"] = bool(body.get("online_ba_enabled"))
+                if "online_ak_female_enabled" in body:
+                    patch["online_ak_female_enabled"] = bool(body.get("online_ak_female_enabled"))
+                if "online_ak_male_enabled" in body:
+                    patch["online_ak_male_enabled"] = bool(body.get("online_ak_male_enabled"))
+                if "ak_lang" in body:
+                    patch["ak_lang"] = "cn" if str(body.get("ak_lang") or "").strip().lower() == "cn" else "jp"
+                save_voice_pack_config(store, patch)
+                self._send_json(get_voice_pack_manifest(store))
+                return
+
+            if path == "/api/visuals/auto_populate":
+                res = auto_populate_visuals(
+                    store,
+                    session_id=str(body.get("session_id") or "").strip() or None,
+                    allow_online=bool(body.get("allow_online", True)),
+                    max_entities=max(1, min(20, int(body.get("max_entities", 8) or 8))),
+                    max_scenes=max(1, min(10, int(body.get("max_scenes", 4) or 4))),
+                )
+                _invalidate_live_cache()
+                self._send_json(res)
+                return
 
             if path == "/api/mode":
                 enabled = bool(body.get("tavern_mode"))
@@ -1783,6 +2385,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     "id": pid,
                     "name": str(body.get("name") or "旅人").strip(),
                     "world": str(body.get("world") or "通用世界观").strip(),
+                    "birthday": normalize_birthday(body.get("birthday")),
                     "description": str(body.get("description") or "").strip(),
                     "default_lorebooks": list(body.get("default_lorebooks") or []),
                     "default_preset": str(body.get("default_preset") or "galgame_sweet").strip(),

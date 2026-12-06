@@ -16,9 +16,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+_LIVE_RECOVER_LOCK = threading.Lock()
+_LIVE_RECOVER_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+_LIVE_RECOVER_MAX = 32
 
 if TYPE_CHECKING:
     from .session import TavernStore
@@ -143,7 +148,9 @@ def _parse_iso_ts(raw: str | None) -> float | None:
         if s.endswith("Z"):
             s = s[:-1] + "+00:00"
         dt = datetime.fromisoformat(s)
-        return dt.replace(tzinfo=None).timestamp()
+        if dt.tzinfo is not None:
+            return dt.astimezone().timestamp()
+        return dt.timestamp()
     except ValueError:
         return None
 
@@ -192,72 +199,98 @@ def _scan_transcript_file(
         if obj.get("type") != "GENERIC":
             continue
         content = str(obj.get("content") or "")
-        idx = content.find("Command output:")
-        if idx < 0:
-            continue
-        body = content[idx + len("Command output:") :].lstrip()
-        if not body.startswith("{"):
-            continue
-        try:
-            res, _ = dec.raw_decode(body)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(res, dict) or "floor" not in res:
-            continue
-        if not (res.get("ok") or res.get("session_id") or res.get("branch")):
+        if "Command output:" not in content or '"floor"' not in content:
             continue
 
-        res_sid = str(res.get("session_id") or "").strip()
-        if res_sid and res_sid != session_id:
-            continue
-
-        try:
-            fl = int(res["floor"])
-        except (TypeError, ValueError):
-            continue
-        if fl not in target_floors:
-            continue
-
-        res_branch = str(res.get("branch") or "").strip()
-        if res_branch and res_branch != active_branch:
-            continue
-
-        node = target_floors[fl]
-        st = node.get("state") or {}
-        loc_match = bool(res.get("loc")) and str(res.get("loc")) == str(st.get("location") or "")
-        time_match = bool(res.get("time")) and str(res.get("time")) == str(st.get("time") or "")
-        if not (res_sid == session_id or conv_owns_session or (loc_match and time_match)):
-            continue
-
-        best_prose = ""
-        for j in range(i + 1, min(len(objs), i + 10)):
-            nxt = objs[j]
-            if nxt.get("type") == "USER_INPUT":
+        # Extract all JSON commit payloads after every "Command output:" block,
+        # skipping leading stderr/launcher warnings (e.g. Python 3.14 "Failed to find real location...")
+        parsed_commits: list[dict[str, Any]] = []
+        search_pos = 0
+        while True:
+            idx = content.find("Command output:", search_pos)
+            if idx < 0:
                 break
-            if nxt.get("type") == "PLANNER_RESPONSE":
-                cand = str(nxt.get("content") or "").strip()
-                if len(cand) >= 100 and len(cand) > len(best_prose):
-                    best_prose = cand
-        if not best_prose:
+            search_pos = idx + len("Command output:")
+            next_hdr = content.find("\nCreated At:", search_pos)
+            block = content[search_pos:next_hdr] if next_hdr > search_pos else content[search_pos:]
+            for m_brace in re.finditer(r"(?:^|\n)\s*(\{)", block):
+                try:
+                    cand_obj, _ = dec.raw_decode(block, m_brace.start(1))
+                except json.JSONDecodeError:
+                    continue
+                if (
+                    isinstance(cand_obj, dict)
+                    and "floor" in cand_obj
+                    and (cand_obj.get("ok") or cand_obj.get("session_id") or cand_obj.get("branch"))
+                ):
+                    parsed_commits.append(cand_obj)
+                    break
+
+        if not parsed_commits:
             continue
 
-        cleaned = clean_antigravity_prose(best_prose)
-        if not cleaned:
-            continue
+        for res in parsed_commits:
+            res_sid = str(res.get("session_id") or "").strip()
+            if res_sid and res_sid != session_id:
+                continue
 
-        # Lower score is better: prioritize timestamp proximity & explicit session_id
-        node_ts = _parse_iso_ts(str(node.get("timestamp") or ""))
-        step_ts = _extract_completed_ts(content, obj)
-        if node_ts is not None and step_ts is not None:
-            delta = abs(node_ts - step_ts)
-        else:
-            delta = 86400.0
-        bonus = 0.0 if (res_sid == session_id or is_bound) else 600.0
-        score = delta + bonus
+            try:
+                fl = int(res["floor"])
+            except (TypeError, ValueError):
+                continue
+            if fl not in target_floors:
+                continue
 
-        prev = found.get(fl)
-        if prev is None or score < prev[0] or (score == prev[0] and i > prev[1]):
-            found[fl] = (score, i, cleaned)
+            res_branch = str(res.get("branch") or "").strip()
+            if res_branch and res_branch != active_branch:
+                continue
+
+            node = target_floors[fl]
+            st = node.get("state") or {}
+            loc_match = bool(res.get("loc")) and str(res.get("loc")) == str(st.get("location") or "")
+            time_match = bool(res.get("time")) and str(res.get("time")) == str(st.get("time") or "")
+            if not (res_sid == session_id or conv_owns_session or (loc_match and time_match)):
+                continue
+
+            best_prose = ""
+            for j in range(i + 1, min(len(objs), i + 10)):
+                nxt = objs[j]
+                if nxt.get("type") == "USER_INPUT":
+                    break
+                if nxt.get("type") == "PLANNER_RESPONSE":
+                    cand = str(nxt.get("content") or "").strip()
+                    if len(cand) >= 100 and len(cand) > len(best_prose):
+                        best_prose = cand
+            if not best_prose:
+                # Fallback for models that emit prose before invoking turn-commit
+                for j in range(i - 1, max(-1, i - 6), -1):
+                    prv = objs[j]
+                    if prv.get("type") == "USER_INPUT":
+                        break
+                    if prv.get("type") == "PLANNER_RESPONSE":
+                        cand = str(prv.get("content") or "").strip()
+                        if len(cand) >= 100 and len(cand) > len(best_prose):
+                            best_prose = cand
+            if not best_prose:
+                continue
+
+            cleaned = clean_antigravity_prose(best_prose)
+            if not cleaned:
+                continue
+
+            # Lower score is better: prioritize timestamp proximity & explicit session_id
+            node_ts = _parse_iso_ts(str(node.get("timestamp") or ""))
+            step_ts = _extract_completed_ts(content, obj)
+            if node_ts is not None and step_ts is not None:
+                delta = abs(node_ts - step_ts)
+            else:
+                delta = 86400.0
+            bonus = 0.0 if (res_sid == session_id or is_bound) else 600.0
+            score = delta + bonus
+
+            prev = found.get(fl)
+            if prev is None or score < prev[0] or (score == prev[0] and i > prev[1]):
+                found[fl] = (score, i, cleaned)
 
     return found
 
@@ -298,11 +331,15 @@ def recover_antigravity_prose(
 
     cfg = store.get_config()
     bindings = cfg.get("bindings") if isinstance(cfg.get("bindings"), dict) else {}
-    bound_cids = [
-        str(cid)
-        for cid, info in bindings.items()
-        if isinstance(info, dict) and str(info.get("session_id") or "") == session_id
-    ]
+    bound_cids: list[str] = []
+    sess_bound = str(session.get("bound_conv_id") or "").strip()
+    if sess_bound:
+        bound_cids.append(sess_bound)
+    for cid, info in bindings.items():
+        if isinstance(info, dict) and str(info.get("session_id") or "") == session_id:
+            scid = str(cid).strip()
+            if scid and scid not in bound_cids:
+                bound_cids.append(scid)
 
     def _pick_log(cid_dir: Path) -> Path | None:
         logs = cid_dir / ".system_generated" / "logs"
@@ -366,3 +403,108 @@ def recover_antigravity_prose(
         "missing_floors": missing,
         "sources": sources,
     }
+
+
+def _build_transcript_fingerprint(
+    store: TavernStore,
+    session: dict[str, Any],
+    target_floors: tuple[int, ...],
+    brain_root: Path,
+) -> tuple[Any, ...]:
+    """Compute a fast stat-only fingerprint for live Web UI polling cache."""
+    session_id = str(session.get("id") or "")
+    active_branch = str(session.get("active_branch") or "main")
+    cfg = store.get_config()
+    bindings = cfg.get("bindings") if isinstance(cfg.get("bindings"), dict) else {}
+    bound_cids: list[str] = []
+    sess_bound = str(session.get("bound_conv_id") or "").strip()
+    if sess_bound:
+        bound_cids.append(sess_bound)
+    for cid, info in bindings.items():
+        if isinstance(info, dict) and str(info.get("session_id") or "") == session_id:
+            scid = str(cid).strip()
+            if scid and scid not in bound_cids:
+                bound_cids.append(scid)
+
+    def _stat_log(cid_dir: Path) -> tuple[str, int, int] | None:
+        logs = cid_dir / ".system_generated" / "logs"
+        for fname in ("transcript_full.jsonl", "transcript.jsonl"):
+            p = logs / fname
+            try:
+                st = p.stat()
+                return (f"{cid_dir.name}/{fname}", st.st_mtime_ns, st.st_size)
+            except OSError:
+                continue
+        return None
+
+    sig_entries: list[tuple[str, int, int]] = []
+    seen: set[str] = set()
+    for cid in bound_cids:
+        entry = _stat_log(brain_root / cid)
+        if entry:
+            sig_entries.append(entry)
+            seen.add(cid)
+
+    recent: list[tuple[int, str, int]] = []
+    try:
+        for d in brain_root.iterdir():
+            if not d.is_dir() or d.name in seen:
+                continue
+            entry = _stat_log(d)
+            if entry:
+                recent.append((entry[1], entry[0], entry[2]))
+    except OSError:
+        pass
+    recent.sort(key=lambda x: x[0], reverse=True)
+    for mtime_ns, name, size in recent[:6]:
+        sig_entries.append((name, mtime_ns, size))
+
+    return (str(brain_root), session_id, active_branch, target_floors, tuple(sig_entries))
+
+
+def recover_antigravity_prose_cached(
+    store: TavernStore,
+    session: dict[str, Any],
+    chain: list[dict[str, Any]],
+    brain_dir: Path | str | None = None,
+) -> dict[str, Any]:
+    """Cached live prose recovery safe for frequent Web UI state polling."""
+    target_floors = tuple(
+        sorted(
+            int(n.get("floor", 0))
+            for n in chain
+            if str(n.get("role") or "assistant") == "assistant" and bool(n.get("summary_only"))
+        )
+    )
+    if not target_floors:
+        return {
+            "prose_by_floor": {},
+            "summary_only_total": 0,
+            "recovered_count": 0,
+            "missing_floors": [],
+            "sources": [],
+        }
+
+    brain_root = locate_agy_brain_dir(store, brain_dir=brain_dir)
+    if brain_root is None:
+        return {
+            "prose_by_floor": {},
+            "summary_only_total": len(target_floors),
+            "recovered_count": 0,
+            "missing_floors": list(target_floors),
+            "sources": [],
+        }
+
+    cache_key = f"{session.get('id', '')}::{session.get('active_branch', 'main')}"
+    fp = _build_transcript_fingerprint(store, session, target_floors, brain_root)
+    with _LIVE_RECOVER_LOCK:
+        hit = _LIVE_RECOVER_CACHE.get(cache_key)
+        if hit and hit[0] == fp:
+            return hit[1]
+
+    result = recover_antigravity_prose(store, session, chain, brain_dir=brain_root)
+    with _LIVE_RECOVER_LOCK:
+        if len(_LIVE_RECOVER_CACHE) >= _LIVE_RECOVER_MAX:
+            _LIVE_RECOVER_CACHE.pop(next(iter(_LIVE_RECOVER_CACHE)))
+        _LIVE_RECOVER_CACHE[cache_key] = (fp, result)
+    return result

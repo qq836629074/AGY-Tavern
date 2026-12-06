@@ -1,0 +1,249 @@
+/* AGY-Tavern GitHub Update Checker & Lossless Hot Updater UI */
+(function () {
+  "use strict";
+
+  var _UPDATE_INFO = null;
+  var _UPDATE_CHECKING = false;
+  var _UPDATE_APPLYING = false;
+
+  function _esc(s) {
+    if (typeof escapeHtml === "function") return escapeHtml(String(s == null ? "" : s));
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function getCurrentAppVersion() {
+    if (typeof DATA !== "undefined" && DATA && DATA.app_version) {
+      return String(DATA.app_version);
+    }
+    if (typeof STATE !== "undefined" && STATE && STATE.app_version) {
+      return String(STATE.app_version);
+    }
+    return "0.4.0";
+  }
+
+  function _syncUpdateBadges() {
+    var ver = getCurrentAppVersion();
+    var badge = document.getElementById("brandVerBadge");
+    if (badge) {
+      var dotEl = badge.querySelector("#brandUpdateDot");
+      if (dotEl) {
+        if (badge.firstChild && badge.firstChild.nodeType === 3) {
+          badge.firstChild.nodeValue = "v" + ver;
+        } else {
+          badge.insertBefore(document.createTextNode("v" + ver), dotEl);
+        }
+      } else {
+        badge.textContent = "v" + ver;
+      }
+    }
+    var dot = document.getElementById("brandUpdateDot");
+    if (dot) dot.style.display = _UPDATE_INFO && _UPDATE_INFO.has_update ? "inline-block" : "none";
+    var settingsDot = document.getElementById("settingsUpdateDot");
+    if (settingsDot) settingsDot.style.display = _UPDATE_INFO && _UPDATE_INFO.has_update ? "inline-block" : "none";
+    var settingsVer = document.getElementById("settingsVerLabel");
+    if (settingsVer) settingsVer.textContent = "v" + ver;
+  }
+
+  function renderUpdaterSettingsCard() {
+    var ver = getCurrentAppVersion();
+    var hasUpd = _UPDATE_INFO && _UPDATE_INFO.has_update;
+    var statusText = hasUpd
+      ? "发现新版本 v" + _esc(_UPDATE_INFO.latest_version) + "，支持国内镜像加速无损更新"
+      : "当前已安装 v" + _esc(ver) + " · 自动保护存档、配置、人设与自建卡";
+    return `
+      <div class="card tts-settings-card" style="margin-bottom:14px;">
+        <div class="tts-settings-head">
+          <div>
+            <h3 style="margin:0;font-size:15px;">🔄 版本与无损热更新 <span id="settingsVerLabel" class="tag" style="margin-left:6px;font-size:11px;">v${_esc(ver)}</span></h3>
+            <div class="meta-text" style="font-size:12px;margin-top:2px;">${statusText}</div>
+          </div>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <button class="btn ${hasUpd ? "primary" : ""}" type="button" onclick="openUpdateModal(true)" style="position:relative;">
+              🔄 检查更新
+              <span id="settingsUpdateDot" class="update-dot" style="display:${hasUpd ? "inline-block" : "none"};"></span>
+            </button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  function _formatReleaseNotes(text) {
+    var raw = String(text || "").trim();
+    if (!raw) return '<div class="meta-text">（该版本暂无更新日志说明）</div>';
+    if (typeof renderMarkdown === "function") return renderMarkdown(raw);
+    return '<pre style="white-space:pre-wrap;font-size:12.5px;line-height:1.6;">' + _esc(raw) + "</pre>";
+  }
+
+  function _renderUpdateModalBody() {
+    var bodyEl = document.getElementById("updateModalBody");
+    var applyBtn = document.getElementById("updateApplyBtn");
+    if (!bodyEl) return;
+
+    var curVer = getCurrentAppVersion();
+    if (_UPDATE_CHECKING) {
+      bodyEl.innerHTML = '<div class="meta-text" style="padding:18px 4px;text-align:center;">⏳ 正在连接 GitHub 检测最新正式版…</div>';
+      if (applyBtn) applyBtn.style.display = "none";
+      return;
+    }
+    if (!_UPDATE_INFO) {
+      bodyEl.innerHTML = '<div class="meta-text" style="padding:12px 4px;">点击下方「重新检查」检测 GitHub 最新版本。</div>';
+      if (applyBtn) applyBtn.style.display = "none";
+      return;
+    }
+    if (!_UPDATE_INFO.ok) {
+      bodyEl.innerHTML =
+        '<div style="padding:12px;border-radius:10px;background:var(--bg-sub);border:1px solid var(--border);">' +
+        '<div style="font-weight:700;margin-bottom:6px;">⚠️ 暂时无法连上 GitHub</div>' +
+        '<div class="meta-text" style="font-size:12px;">' + _esc(_UPDATE_INFO.error || "网络异常") + "</div>" +
+        "</div>";
+      if (applyBtn) applyBtn.style.display = "none";
+      return;
+    }
+
+    var hasUpd = !!_UPDATE_INFO.has_update;
+    var latest = _UPDATE_INFO.latest_version || curVer;
+    var sizeMb = _UPDATE_INFO.asset_size ? ((_UPDATE_INFO.asset_size / 1048576).toFixed(2) + " MB") : "";
+    var bannerHtml = hasUpd
+      ? '<div style="padding:10px 12px;border-radius:10px;background:rgba(124,92,255,0.14);border:1px solid var(--accent);margin-bottom:10px;">' +
+        '<strong>🎉 发现新版本 v' + _esc(latest) + "</strong>" +
+        ' <span class="meta-text" style="font-size:12px;">（当前 v' + _esc(curVer) + (sizeMb ? " · " + sizeMb : "") + "）</span>" +
+        '<div class="meta-text" style="font-size:11.5px;margin-top:4px;">更新会自动走国内镜像加速并跳过你的存档、API 密钥、头像、壁纸与自建角色卡。</div>' +
+        "</div>"
+      : '<div style="padding:10px 12px;border-radius:10px;background:var(--bg-sub);border:1px solid var(--border);margin-bottom:10px;">' +
+        '<strong>✅ 已是最新版本 v' + _esc(curVer) + "</strong>" +
+        ' <span class="meta-text" style="font-size:12px;">（GitHub 最新 Release：v' + _esc(latest) + "）</span>" +
+        "</div>";
+
+    var linkHtml = _UPDATE_INFO.release_url
+      ? '<div style="margin-top:8px;font-size:12px;"><a href="' + _esc(_UPDATE_INFO.release_url) + '" target="_blank" rel="noopener" style="color:var(--text-em);">🔗 在 GitHub 查看完整 Release 页面</a></div>'
+      : "";
+
+    bodyEl.innerHTML =
+      bannerHtml +
+      '<div class="update-notes-box">' + _formatReleaseNotes(_UPDATE_INFO.release_notes) + "</div>" +
+      linkHtml +
+      '<div id="updateApplyStatus" class="meta-text" style="margin-top:8px;font-size:12px;"></div>';
+
+    if (applyBtn) {
+      applyBtn.style.display = hasUpd && _UPDATE_INFO.download_url ? "" : "none";
+      applyBtn.disabled = _UPDATE_APPLYING;
+      applyBtn.textContent = _UPDATE_APPLYING ? "⏳ 正在加速下载并热更新…" : "⚡ 一键无损更新";
+    }
+  }
+
+  async function checkUpdatesNow(opts) {
+    opts = opts || {};
+    if (_UPDATE_CHECKING) return _UPDATE_INFO;
+    _UPDATE_CHECKING = true;
+    if (!opts.silent) _renderUpdateModalBody();
+    try {
+      var res = await fetch("/api/update/check", { cache: "no-store" });
+      var data = await res.json();
+      _UPDATE_INFO = data;
+      try {
+        sessionStorage.setItem("agy_tavern_upd_cache", JSON.stringify({ ts: Date.now(), data: data }));
+      } catch (e) {}
+    } catch (err) {
+      _UPDATE_INFO = { ok: false, has_update: false, error: String(err) };
+    } finally {
+      _UPDATE_CHECKING = false;
+      _syncUpdateBadges();
+      if (!opts.silent) _renderUpdateModalBody();
+    }
+    return _UPDATE_INFO;
+  }
+
+  function openUpdateModal(forceRefresh) {
+    var modal = document.getElementById("updateModal");
+    if (!modal) return;
+    modal.classList.add("open");
+    if (forceRefresh || !_UPDATE_INFO) {
+      checkUpdatesNow({ silent: false });
+    } else {
+      _renderUpdateModalBody();
+    }
+  }
+
+  function closeUpdateModal() {
+    var modal = document.getElementById("updateModal");
+    if (modal) modal.classList.remove("open");
+  }
+
+  async function applyHotUpdateNow() {
+    if (_UPDATE_APPLYING) return;
+    if (!confirm("确认执行一键无损热更新？\n\n你的存档、配置、API Key、头像、壁纸与自建角色卡都会被严格保留。更新完成后重启酒馆即可生效。")) {
+      return;
+    }
+    _UPDATE_APPLYING = true;
+    _renderUpdateModalBody();
+    var statusEl = document.getElementById("updateApplyStatus");
+    if (statusEl) statusEl.textContent = "⏳ 正在轮询国内镜像下载更新包并校验完整性…";
+    try {
+      var payload = {
+        download_url: _UPDATE_INFO ? _UPDATE_INFO.download_url || "" : "",
+        prefer_git: false,
+      };
+      var res = await fetch("/api/update/apply", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      var data = await res.json();
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || "更新失败");
+      }
+      if (statusEl) {
+        statusEl.innerHTML = '<strong style="color:var(--green);">✅ ' + _esc(data.message || "更新成功！请重启酒馆生效。") + "</strong>";
+      }
+      if (typeof toast === "function") toast("⚡ 无损热更新完成！重启酒馆即可体验新版");
+      if (_UPDATE_INFO) _UPDATE_INFO.has_update = false;
+      _syncUpdateBadges();
+    } catch (err) {
+      if (statusEl) {
+        statusEl.innerHTML = '<span style="color:var(--red);">❌ 更新失败：' + _esc(err.message || err) + "</span>";
+      }
+      if (typeof toast === "function") toast("❌ 更新失败：" + (err.message || err));
+    } finally {
+      _UPDATE_APPLYING = false;
+      var applyBtn = document.getElementById("updateApplyBtn");
+      if (applyBtn) {
+        applyBtn.disabled = false;
+        applyBtn.textContent = "⚡ 一键无损更新";
+      }
+    }
+  }
+
+  // Passive cached check once per browser session (never blocks initial render)
+  function _initPassiveCheck() {
+    _syncUpdateBadges();
+    try {
+      var cached = JSON.parse(sessionStorage.getItem("agy_tavern_upd_cache") || "null");
+      if (cached && cached.data && Date.now() - Number(cached.ts || 0) < 3600 * 1000) {
+        _UPDATE_INFO = cached.data;
+        _syncUpdateBadges();
+        return;
+      }
+    } catch (e) {}
+    setTimeout(function () {
+      checkUpdatesNow({ silent: true });
+    }, 3500);
+  }
+
+  window.renderUpdaterSettingsCard = renderUpdaterSettingsCard;
+  window.openUpdateModal = openUpdateModal;
+  window.closeUpdateModal = closeUpdateModal;
+  window.checkUpdatesNow = checkUpdatesNow;
+  window.applyHotUpdateNow = applyHotUpdateNow;
+  window.syncUpdaterBadges = _syncUpdateBadges;
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", _initPassiveCheck);
+  } else {
+    _initPassiveCheck();
+  }
+})();

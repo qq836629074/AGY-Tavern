@@ -487,10 +487,11 @@ class TavernStore:
         for p in sorted(folder.glob("*.json")):
             try:
                 obj = self._read_json(p)
+                item_id = str(obj.get("id") or p.stem)
                 items.append(
                     {
-                        "id": p.stem,
-                        "name": obj.get("name", p.stem),
+                        "id": item_id,
+                        "name": obj.get("name", item_id),
                         "path": str(p),
                         "tags": obj.get("tags", []),
                     }
@@ -761,9 +762,16 @@ class TavernStore:
         card = normalize_character_card(raw, card_id=card_id)
         with self._store_lock():
             if is_png:
-                avatar_dest = safe_id_path(self.avatars_dir, card["id"], ".png")
-                shutil.copy2(src_path, avatar_dest)
-                card["avatar"] = f"/api/avatars/{card['id']}.png"
+                from .avatar_gen import avatar_url_if_exists
+
+                existing_avatar = avatar_url_if_exists(self.avatars_dir, card["id"])
+                if not existing_avatar:
+                    self.avatars_dir.mkdir(parents=True, exist_ok=True)
+                    avatar_dest = safe_id_path(self.avatars_dir, card["id"], ".png")
+                    shutil.copy2(src_path, avatar_dest)
+                    card["avatar"] = f"/api/avatars/{card['id']}.png"
+                else:
+                    card["avatar"] = existing_avatar
             out_path = safe_id_path(self.chars_dir, card["id"], ".json")
             self._write_json(out_path, card)
         return card
@@ -1273,6 +1281,18 @@ class TavernStore:
                 else:
                     break
 
+        from .auto_sprite import list_character_sprites
+        from .time_sense import build_tail_time_sense_block
+
+        cfg_now = self.get_config()
+        last_ts = head.get("timestamp") or session.get("updated_at")
+        time_sense_tail = build_tail_time_sense_block(
+            cfg_now.get("time_sense"),
+            persona=persona,
+            last_node_ts=last_ts,
+        )
+        avail_sprites = list_character_sprites(self.avatars_dir, char["id"]).get("available_emotions") or []
+
         return {
             "session_id": session["id"],
             "branch": session["active_branch"],
@@ -1364,6 +1384,8 @@ class TavernStore:
             "chapter_grounding": get_chapter_grounding_for_turn(
                 self.root, session, recent_window, user_input, ignore_last_user=as_swipe
             ),
+            "time_sense_tail": time_sense_tail,
+            "available_sprites": avail_sprites,
             "recent_history": recent_window,
             "user_input": user_input,
         }

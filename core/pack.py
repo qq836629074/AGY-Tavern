@@ -32,6 +32,21 @@ if TYPE_CHECKING:
 def _now_iso() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
+
+def _detect_pack_avatar_ext(raw: bytes) -> str | None:
+    """Validate image magic header and return canonical avatar extension (.png/.webp/.jpg/.gif)."""
+    if not raw or len(raw) < 12:
+        return None
+    if raw.startswith(PNG_SIGNATURE):
+        return ".png"
+    if raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return ".webp"
+    if raw[:3] == b"\xff\xd8\xff":
+        return ".jpg"
+    if raw[:6] in (b"GIF87a", b"GIF89a"):
+        return ".gif"
+    return None
+
 PACK_FORMAT = "agy-tavern-worldpack"
 PACK_VERSION = "1.0"
 MAX_ZIP_FILES = 120
@@ -405,12 +420,14 @@ def export_world_pack(store: TavernStore, scenario_id: str) -> tuple[str, bytes]
             items_manifest["characters"].append({"id": card["id"], "name": str(card.get("name") or card["id"])})
             included_char_ids.add(card["id"])
             try:
-                av_p = safe_id_path(store.avatars_dir, card["id"], ".png")
-                if av_p.exists():
-                    av_bytes = av_p.read_bytes()
-                    if av_bytes.startswith(PNG_SIGNATURE):
-                        zf.writestr(f"avatars/{card['id']}.png", av_bytes)
-                        items_manifest["avatars"].append({"id": card["id"], "name": f"{card['id']}.png"})
+                for av_ext in (".png", ".webp", ".jpg", ".gif"):
+                    av_p = safe_id_path(store.avatars_dir, card["id"], av_ext)
+                    if av_p.exists() and av_p.is_file():
+                        av_bytes = av_p.read_bytes()
+                        if _detect_pack_avatar_ext(av_bytes):
+                            zf.writestr(f"avatars/{card['id']}{av_ext}", av_bytes)
+                            items_manifest["avatars"].append({"id": card["id"], "name": f"{card['id']}{av_ext}"})
+                            break
             except Exception:
                 pass
 
@@ -514,10 +531,12 @@ def inspect_world_pack(store: TavernStore, zip_bytes: bytes) -> dict[str, Any]:
             continue
         folder, filename = arcname.split("/", 1)
         if folder == "avatars":
-            if not filename.lower().endswith(".png") or not raw.startswith(PNG_SIGNATURE):
+            det_ext = _detect_pack_avatar_ext(raw)
+            if Path(filename).suffix.lower() not in (".png", ".webp", ".jpg", ".jpeg", ".gif") or not det_ext:
                 continue
             aid = Path(filename).stem
-            preview_items["avatars"].append({"id": aid, "name": filename, "conflict": (store.avatars_dir / f"{aid}.png").exists()})
+            has_conflict = any((store.avatars_dir / f"{aid}{e}").exists() for e in (".png", ".webp", ".jpg", ".gif"))
+            preview_items["avatars"].append({"id": aid, "name": filename, "conflict": has_conflict})
             continue
 
         if not filename.lower().endswith(".json"):
@@ -589,15 +608,16 @@ def import_world_pack(
         "scenarios": [],
         "directives": [],
     }
-    raw_avatars: dict[str, bytes] = {}
+    raw_avatars: dict[str, tuple[str, bytes]] = {}
 
     for arcname, raw in sorted(entries.items()):
         if arcname == "manifest.json":
             continue
         folder, filename = arcname.split("/", 1)
         if folder == "avatars":
-            if filename.lower().endswith(".png") and raw.startswith(PNG_SIGNATURE):
-                raw_avatars[Path(filename).stem] = raw
+            det_ext = _detect_pack_avatar_ext(raw)
+            if Path(filename).suffix.lower() in (".png", ".webp", ".jpg", ".jpeg", ".gif") and det_ext:
+                raw_avatars[Path(filename).stem] = (det_ext, raw)
             continue
         if not filename.lower().endswith(".json"):
             continue
@@ -657,8 +677,15 @@ def import_world_pack(
             store._write_json(safe_id_path(store.chars_dir, tid, ".json"), card)
             report[action].append(f"characters:{tid}")
             if orig_id in raw_avatars:
-                av_dest = safe_id_path(store.avatars_dir, tid, ".png")
-                av_dest.write_bytes(raw_avatars[orig_id])
+                av_ext, av_raw = raw_avatars[orig_id]
+                for old_e in (".png", ".webp", ".jpg", ".jpeg", ".gif"):
+                    if old_e != av_ext:
+                        try:
+                            safe_id_path(store.avatars_dir, tid, old_e).unlink(missing_ok=True)
+                        except Exception:
+                            pass
+                av_dest = safe_id_path(store.avatars_dir, tid, av_ext)
+                av_dest.write_bytes(av_raw)
 
         # 2. Lorebooks
         for orig_id, obj in raw_assets["lorebooks"]:

@@ -11,7 +11,7 @@
       if (_t && _t !== "midnight") document.documentElement.dataset.theme = _t;
     } catch (_) {}
   </script>
-  <link rel="stylesheet" href="/styles.css?v=27" />
+  <link rel="stylesheet" href="/styles.css?v=36" />
 </head>
 <body>
   <div id="customBgLayer" class="custom-bg-layer" aria-hidden="true">
@@ -24,11 +24,14 @@
     <aside class="sidebar">
       <div class="brand">
         <img class="brand-icon-img" src="/app_icon.png?v=3" alt="AGY-Tavern" />
-        <div>
+        <div class="brand-title-col">
           <h1>AGY-Tavern</h1>
-          <span>Antigravity 本机酒馆</span>
+          <div class="brand-sub-row">
+            <span>本机酒馆</span>
+            <button id="brandVerBadge" class="brand-ver-badge" type="button" title="点击检查 GitHub 新版本 / 一键无损热更新" onclick="if(typeof openUpdateModal==='function') openUpdateModal(false)">v0.4.0<span id="brandUpdateDot" class="update-dot" style="display:none;"></span></button>
+          </div>
         </div>
-        <div class="brand-actions">
+        <div class="brand-actions" style="gap:4px;flex-shrink:0;">
           <button id="themeToggleBtn" class="brand-help-btn" type="button" title="切换界面主题（深色 / 护眼 / 日间）" onclick="if(typeof toggleThemeMenu==='function') toggleThemeMenu(event)">🌌</button>
           <button id="onboardingReplayBtn" class="brand-help-btn" type="button" title="重看新手上手引导" onclick="if(typeof startOnboardingTour==='function') startOnboardingTour({force:true})">?</button>
         </div>
@@ -65,8 +68,8 @@
 
       <div id="dropzone" class="dropzone">
         <div>📥 拖拽或点击导入</div>
-        <small>支持角色卡、世界书、<strong>.txt 小说</strong>与 <strong>.agypack.zip</strong></small>
-        <input id="fileInput" type="file" accept=".png,.json,.txt,.zip" style="display:none" />
+        <small>支持角色卡、世界书、<strong>.epub/.docx/.txt/.md/.html 小说</strong>与 <strong>.agypack.zip</strong></small>
+        <input id="fileInput" type="file" accept=".png,.json,.txt,.epub,.docx,.md,.html,.htm,.zip" style="display:none" />
       </div>
     </aside>
 
@@ -138,9 +141,10 @@
     <div class="modal">
       <h2 id="pmTitle" style="font-size:16px">👤 编辑 / 新建玩家人设卡</h2>
       <input id="pmId" type="hidden" />
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+      <div style="display:grid;grid-template-columns:1fr 1fr 120px;gap:8px;">
         <div class="form-row"><label>人设称呼（{{user}}）</label><input id="pmName" type="text" placeholder="例如：博士 / 企鹅物流新人" /></div>
         <div class="form-row"><label>所属世界观标签</label><input id="pmWorld" type="text" placeholder="例如：明日方舟 · 泰拉" /></div>
+        <div class="form-row"><label>🎂 生日(可选)</label><input id="pmBirthday" type="text" placeholder="MM-DD" /></div>
       </div>
       <div class="form-row"><label>人设简介与身份背景</label><textarea id="pmDesc" rows="3" placeholder="描述你的身份、外貌、性格、与角色的关系..."></textarea></div>
       <div class="form-row"><label>绑定默认文风预设</label><select id="pmPreset"></select></div>
@@ -482,6 +486,11 @@
           </div>
           <input id="avLocalFileInput" type="file" accept="image/png,image/jpeg,image/webp" style="display:none" onchange="if(this.files[0])handleAvatarLocalFile(this.files[0]);this.value='';" />
           <button class="btn sm" type="button" style="width:100%;justify-content:center;" onclick="document.getElementById('avLocalFileInput').click()">📤 上传本地图片</button>
+          <div style="display:flex;gap:5px;width:100%;">
+            <button id="avAutoFetchBtn" class="btn sm primary" type="button" style="flex:1;justify-content:center;" onclick="openAvatarCandidatePicker()" title="多图源（PRTS/B站Wiki/Bangumi/萌娘/Safebooru 等）候选挑选与自由裁剪">🔎 候选寻头像</button>
+            <button id="avCropBtn" class="btn sm" type="button" style="justify-content:center;" onclick="openAvatarCropCurrent()" title="手动拖拽缩放裁剪当前头像对准人脸">✂️ 裁剪</button>
+          </div>
+          <button id="avFromSpriteBtn" class="btn sm" type="button" style="width:100%;justify-content:center;" onclick="openAvatarCropFromSprite()" title="直接读取该角色当前立绘，缩放对准人脸裁剪成头像（透明立绘自动配虚化风景背景）">🖼️ 从当前立绘裁剪头像</button>
           <button id="avDeleteBtn" class="btn sm danger" type="button" style="width:100%;justify-content:center;display:none;" onclick="clearCurrentTargetAvatar()">🗑️ 清除头像</button>
           <div style="font-size:11px;color:var(--text-muted);text-align:center;line-height:1.45;">支持拖拽或 Ctrl+V 粘贴<br/>自动居中裁切 512×512</div>
         </div>
@@ -624,18 +633,42 @@
     </div>
   </div>
 
+  <!-- Update Check & Lossless Hot-Update Modal -->
+  <div id="updateModal" class="av-modal" onclick="if(event.target===this) closeUpdateModal()">
+    <div class="av-modal-card" style="max-width:560px;">
+      <div class="av-modal-head">
+        <div>
+          <h3>🔄 检查更新与无损热更新</h3>
+          <div class="meta-text" style="font-size:12px;">自动轮询国内镜像加速 · 严密保护存档、配置、头像与自建资产</div>
+        </div>
+        <button class="btn" type="button" onclick="closeUpdateModal()">✕</button>
+      </div>
+      <div id="updateModalBody" style="max-height:56vh;overflow:auto;"></div>
+      <div class="av-modal-footer" style="justify-content:space-between;flex-wrap:wrap;">
+        <button class="btn" type="button" onclick="checkUpdatesNow({silent:false})">🔍 重新检查</button>
+        <div style="display:flex;gap:8px;">
+          <button class="btn" type="button" onclick="closeUpdateModal()">关闭</button>
+          <button id="updateApplyBtn" class="btn primary" type="button" style="display:none;" onclick="applyHotUpdateNow()">⚡ 一键无损更新</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="themePopover" class="theme-popover" role="menu" aria-label="界面主题切换"></div>
   <div id="toast" class="toast"></div>
   <script src="/theme_ui.js?v=5"></script>
+  <script src="/updater_ui.js?v=4"></script>
   <script src="/manage_actions.js?v=1"></script>
   <script src="/pack_export_ui.js?v=4"></script>
-  <script src="/avatar_ui.js?v=3"></script>
-  <script src="/graph_ui.js?v=5"></script>
-  <script src="/ambiance_tts.js?v=4"></script>
+  <script src="/media_picker_ui.js?v=10"></script>
+  <script src="/avatar_ui.js?v=5"></script>
+  <script src="/graph_ui.js?v=6"></script>
+  <script src="/ambiance_tts.js?v=6"></script>
+  <script src="/vn_stage_ui.js?v=9"></script>
   <script src="/api_chat.js?v=18"></script>
   <script src="/novel_api.js?v=4"></script>
   <script src="/copilot_ui.js?v=10"></script>
   <script src="/onboarding.js?v=2"></script>
-  <script src="/app.js?v=41"></script>
+  <script src="/app.js?v=45"></script>
 </body>
 </html>

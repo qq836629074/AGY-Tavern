@@ -492,8 +492,13 @@ function syncAmbianceWithSession() {
   if (AMBIANCE_MODE === "off") {
     nextEffect = "off";
   } else if (AMBIANCE_MODE === "auto") {
-    const onStage = (typeof ACTIVE_TAB !== "undefined") && ACTIVE_TAB === "stage" && Boolean(DATA && DATA.active_session);
-    nextEffect = onStage ? _detectWeatherEffectFromSession() : "off";
+    const ts = (typeof DATA !== "undefined" && DATA && DATA.time_sense) ? DATA.time_sense : null;
+    if (ts && ts.mode === "realtime" && ts.weather_enabled && window.__REAL_WEATHER_AMBIANCE) {
+      nextEffect = window.__REAL_WEATHER_AMBIANCE;
+    } else {
+      const onStage = (typeof ACTIVE_TAB !== "undefined") && ACTIVE_TAB === "stage" && Boolean(DATA && DATA.active_session);
+      nextEffect = onStage ? _detectWeatherEffectFromSession() : "off";
+    }
   } else {
     // Explicit user selection (snow / sakura / rain / stardust) stays active across all tabs
     nextEffect = AMBIANCE_MODE;
@@ -565,9 +570,12 @@ function _pickPreferredVoice() {
     if (hit) return hit;
   }
   const zhVoices = voices.filter(v => /zh|cmn|chinese/i.test(v.lang || ""));
-  // Prefer neural/natural Microsoft or Google Chinese voices when available
+  // Prefer neural/natural pleasant Chinese voices and avoid defaulting to robotic desktop male voices
   return (
-    zhVoices.find(v => /Xiaoxiao|Xiaoyi|Yunxi|Natural|Online|Google/i.test(v.name || "")) ||
+    zhVoices.find(v => /Xiaoxiao|Xiaoyi|Xiaoshuang|Xiaohan|Tingting|Meijia|Google\s*普通话/i.test(v.name || "")) ||
+    zhVoices.find(v => /Natural|Online|Google/i.test(v.name || "")) ||
+    zhVoices.find(v => /Huihui|Yaoyao|HsiaoChen|Female|女/i.test(v.name || "")) ||
+    zhVoices.find(v => !/Kangkang/i.test(v.name || "")) ||
     zhVoices[0] ||
     voices[0]
   );
@@ -648,14 +656,23 @@ function speakFloor(floor) {
   speakNext();
 }
 
+let _TTS_LAST_BRANCH_KEY = "";
+
 function maybeAutoReadLatestFloor(sess) {
   if (!TTS_PREFS.autoRead || !sess || !isTtsSupported()) return;
   if (typeof API_STREAMING !== "undefined" && API_STREAMING) return;
   const msgs = sess.messages || [];
   const last = msgs[msgs.length - 1];
-  if (!last || last.role !== "assistant" || Number(last.floor) <= 0) return;
-  const key = `${sess.id}:${sess.active_branch}:${last.floor}:${last.swipe_index}`;
-  if (!_TTS_LAST_AUTO_KEY) {
+  const branchKey = `${sess.id}:${sess.active_branch}`;
+  if (!last || last.role !== "assistant" || Number(last.floor) <= 0) {
+    _TTS_LAST_BRANCH_KEY = branchKey;
+    _TTS_LAST_AUTO_KEY = "";
+    return;
+  }
+  const key = `${branchKey}:${last.floor}:${last.swipe_index}`;
+  // Switching session or branch only resets baseline; never auto-read historical floor!
+  if (!_TTS_LAST_AUTO_KEY || branchKey !== _TTS_LAST_BRANCH_KEY) {
+    _TTS_LAST_BRANCH_KEY = branchKey;
     _TTS_LAST_AUTO_KEY = key;
     return;
   }
@@ -753,7 +770,9 @@ function renderTtsSettingsCard() {
           <h3 style="margin:0;font-size:14px;">🔊 语音朗读设置（浏览器原生 Web Speech）</h3>
           <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">零外链本地原生朗读，修改即刻生效；剧场每条剧情气泡也可随时点「🔊 朗读」播放</div>
         </div>
-        <div style="display:flex;gap:6px;align-items:center;">
+        <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+          <button type="button" class="btn sm" onclick="if(typeof openVoicePackModal==='function') openVoicePackModal()">🎧 Galgame 可选语音包</button>
+          <button type="button" class="btn sm" onclick="if(typeof openImageSourcesModal==='function') openImageSourcesModal()">🌐 图源测速与管理</button>
           <button id="ttsTestBtn" type="button" class="btn sm ${testing ? "danger" : "primary"}" ${supported ? "" : "disabled"} onclick="testTtsVoice()">${testing ? "⏹ 停止试听" : "▶ 试听测试"}</button>
           <button type="button" class="btn sm" ${supported ? "" : "disabled"} onclick="stopTts();toast('已停止当前朗读')">⏹ 停止</button>
         </div>
@@ -782,6 +801,85 @@ function openImmersionModal() {
   if (typeof switchTab === "function") switchTab("settings");
 }
 
+/* ---- v0.4.0 Dual-Track Time Sense & Real Weather Linkage ---- */
+let _REAL_WEATHER_INFO = null;
+let _REAL_WEATHER_LAST_KEY = "";
+
+async function syncRealWeatherAmbiance(force = false) {
+  const ts = (typeof DATA !== "undefined" && DATA && DATA.time_sense) ? DATA.time_sense : null;
+  if (!ts || ts.mode !== "realtime" || !ts.weather_enabled || !ts.city) {
+    window.__REAL_WEATHER_AMBIANCE = null;
+    _REAL_WEATHER_INFO = null;
+    return;
+  }
+  const key = `${ts.mode}:${ts.city}`;
+  if (!force && key === _REAL_WEATHER_LAST_KEY && _REAL_WEATHER_INFO) return;
+  _REAL_WEATHER_LAST_KEY = key;
+  try {
+    const res = await fetch("/api/time_sense/weather", { cache: "no-store" });
+    const data = await res.json();
+    if (data && data.ok && data.weather) {
+      _REAL_WEATHER_INFO = data.weather;
+      window.__REAL_WEATHER_AMBIANCE = data.suggested_ambiance || null;
+      syncAmbianceWithSession();
+      const lbl = document.getElementById("tsWeatherStatus");
+      if (lbl) {
+        lbl.textContent = `当前实时天气：${data.weather.city} · ${data.weather.condition} ${data.weather.temp_c || ""}°C`;
+      }
+    }
+  } catch {}
+}
+
+async function saveTimeSenseConfig() {
+  const mode = document.getElementById("tsModeSel")?.value || "story";
+  const city = (document.getElementById("tsCityInp")?.value || "").trim();
+  const weather_enabled = Boolean(document.getElementById("tsWeatherCb")?.checked);
+  try {
+    await api("/api/time_sense/config", { mode, city, weather_enabled });
+    toast(mode === "realtime" ? "🌍 已开启「现实时空同步」模式（仅尾部注入，不破缓存）" : "⏳ 已切换为「剧情历法（默认，防架空串戏）」");
+    if (typeof refresh === "function") await refresh(true);
+    await syncRealWeatherAmbiance(true);
+  } catch (e) {
+    toast("保存时空设置失败：" + e.message);
+  }
+}
+
+function renderTimeSenseSettingsCard() {
+  const ts = (typeof DATA !== "undefined" && DATA && DATA.time_sense) ? DATA.time_sense : { mode: "story", city: "", weather_enabled: false, holidays: [] };
+  const holText = (ts.holidays && ts.holidays.length) ? ` · 今日：${ts.holidays.join(" / ")}` : "";
+  const wText = _REAL_WEATHER_INFO
+    ? `当前实时天气：${_REAL_WEATHER_INFO.city} · ${_REAL_WEATHER_INFO.condition} ${_REAL_WEATHER_INFO.temp_c || ""}°C`
+    : (ts.mode === "realtime" && ts.weather_enabled && ts.city ? "⏳ 待同步城市实时天气（3 小时缓存，离线静默降级）" : "仅在「现实时空同步」下生效，所有提示严格挂载在尾部以保 Prefix Cache");
+  return `
+    <div class="panel-box tts-settings-card" style="margin-bottom:14px;">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+        <div>
+          <h3 style="margin:0;font-size:14px;">🕰️ 双轨时空 · 节假日 · 真实天气联动</h3>
+          <div id="tsWeatherStatus" style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">${esc(wText)}${esc(holText)}</div>
+        </div>
+        <button type="button" class="btn sm primary" onclick="saveTimeSenseConfig()">💾 保存时空设置</button>
+      </div>
+      <div class="tts-settings-grid">
+        <div class="form-row" style="margin:0;">
+          <label>⏳ 时空轨道模式</label>
+          <select id="tsModeSel">
+            <option value="story" ${ts.mode !== "realtime" ? "selected" : ""}>⏳ 剧情历法（默认 · 按剧本内时间推进，防架空串戏）</option>
+            <option value="realtime" ${ts.mode === "realtime" ? "selected" : ""}>🌍 现实时空同步（适合 1v1 伴侣 · 阔别重逢 / 节日 / 生日）</option>
+          </select>
+        </div>
+        <div class="form-row" style="margin:0;">
+          <label>🌦️ 现实城市（可选，免 Key 天气同步）</label>
+          <input id="tsCityInp" type="text" value="${esc(ts.city || "")}" placeholder="例如：Shanghai / 北京 / Tokyo" />
+        </div>
+      </div>
+      <label style="display:inline-flex;align-items:center;gap:7px;font-size:12.5px;margin-top:10px;color:var(--text-body);cursor:pointer;">
+        <input id="tsWeatherCb" type="checkbox" ${ts.weather_enabled ? "checked" : ""} />
+        开启免 Key 真实天气联动（自动同步雨/雪/星尘氛围粒子，3 小时缓存，离线自动降级）
+      </label>
+    </div>
+  `;
+}
+
 _loadImmersionPrefs();
 if (isTtsSupported() && typeof window.speechSynthesis.onvoiceschanged !== "undefined") {
   window.speechSynthesis.onvoiceschanged = () => {
@@ -790,4 +888,5 @@ if (isTtsSupported() && typeof window.speechSynthesis.onvoiceschanged !== "undef
 }
 document.addEventListener("DOMContentLoaded", () => {
   syncAmbianceWithSession();
+  setTimeout(() => syncRealWeatherAmbiance(false), 1800);
 });

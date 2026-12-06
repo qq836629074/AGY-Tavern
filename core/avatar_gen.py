@@ -89,17 +89,32 @@ def persona_avatar_key(persona_id: str) -> str:
 def avatar_url_if_exists(avatars_dir: Path, avatar_key: str) -> str | None:
     if not avatar_key:
         return None
-    try:
-        p = safe_id_path(avatars_dir, avatar_key, ".png")
-    except ValueError:
-        return None
-    if not p.exists() or not p.is_file():
-        return None
-    try:
-        ver = p.stat().st_mtime_ns // 1_000_000
-    except OSError:
-        ver = 1
-    return f"/api/avatars/{avatar_key}.png?v={ver}"
+    for ext in (".png", ".webp", ".jpg", ".gif"):
+        try:
+            p = safe_id_path(avatars_dir, avatar_key, ext)
+        except ValueError:
+            return None
+        if p.exists() and p.is_file():
+            try:
+                ver = p.stat().st_mtime_ns // 1_000_000
+            except OSError:
+                ver = 1
+            return f"/api/avatars/{p.name}?v={ver}"
+    return None
+
+
+_AVATAR_ALL_EXTS = (".png", ".webp", ".jpg", ".jpeg", ".gif")
+
+
+def _cleanup_avatar_exts(avatars_dir: Path, av_key: str, *, keep_ext: str | None = None) -> None:
+    """Remove all (or non-kept) avatar image extensions for a key to prevent ghost avatars."""
+    for ext in _AVATAR_ALL_EXTS:
+        if keep_ext and ext == keep_ext:
+            continue
+        try:
+            safe_id_path(avatars_dir, av_key, ext).unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def save_target_avatar(
@@ -127,11 +142,13 @@ def save_target_avatar(
             av_key = card["id"]
             dest = safe_id_path(store.avatars_dir, av_key, ".png")
             _atomic_write_bytes(dest, png_bytes)
+            _cleanup_avatar_exts(store.avatars_dir, av_key, keep_ext=".png")
         elif ttype == "persona":
             persona = store.get_persona(tid)
             av_key = persona_avatar_key(persona["id"])
             dest = safe_id_path(store.avatars_dir, av_key, ".png")
             _atomic_write_bytes(dest, png_bytes)
+            _cleanup_avatar_exts(store.avatars_dir, av_key, keep_ext=".png")
         else:
             sess = store.get_session(session_id=session_id)
             ents = sess.get("entities") or {}
@@ -140,6 +157,7 @@ def save_target_avatar(
             av_key = str(ents[tid].get("avatar_key") or "").strip() or entity_avatar_key(sess["id"], tid)
             dest = safe_id_path(store.avatars_dir, av_key, ".png")
             _atomic_write_bytes(dest, png_bytes)
+            _cleanup_avatar_exts(store.avatars_dir, av_key, keep_ext=".png")
             ents[tid]["avatar_key"] = av_key
             # If entity was already promoted to a character card, sync avatar to that card too
             prom_cid = str(ents[tid].get("promoted_card_id") or "").strip()
@@ -147,6 +165,7 @@ def save_target_avatar(
                 try:
                     c_dest = safe_id_path(store.avatars_dir, prom_cid, ".png")
                     _atomic_write_bytes(c_dest, png_bytes)
+                    _cleanup_avatar_exts(store.avatars_dir, prom_cid, keep_ext=".png")
                 except Exception:
                     pass
             try:
@@ -254,17 +273,18 @@ def delete_target_avatar(
     target_id: str,
     session_id: str | None = None,
 ) -> bool:
-    """Remove custom avatar for character, codex entity, or persona."""
+    """Remove custom avatar (all supported image extensions) for character, codex entity, or persona."""
     ttype = str(target_type or "").strip().lower()
     tid = str(target_id or "").strip()
     with store._store_lock():
         if ttype == "character":
-            dest = safe_id_path(store.avatars_dir, tid, ".png")
-            dest.unlink(missing_ok=True)
+            safe_id_path(store.avatars_dir, tid, ".png")
+            _cleanup_avatar_exts(store.avatars_dir, tid)
             return True
         if ttype == "persona":
-            dest = safe_id_path(store.avatars_dir, persona_avatar_key(tid), ".png")
-            dest.unlink(missing_ok=True)
+            pkey = persona_avatar_key(tid)
+            safe_id_path(store.avatars_dir, pkey, ".png")
+            _cleanup_avatar_exts(store.avatars_dir, pkey)
             return True
         if ttype == "entity":
             sess = store.get_session(session_id=session_id)
@@ -273,10 +293,7 @@ def delete_target_avatar(
                 av_key = str(ents[tid].pop("avatar_key", "") or "").strip()
                 keys_to_unlink = {k for k in (av_key, entity_avatar_key(sess["id"], tid)) if k}
                 for k in keys_to_unlink:
-                    try:
-                        safe_id_path(store.avatars_dir, k, ".png").unlink(missing_ok=True)
-                    except Exception:
-                        pass
+                    _cleanup_avatar_exts(store.avatars_dir, k)
                 try:
                     head = store.current_head(sess)
                     head.pop("codex_ref", None)

@@ -49,4 +49,3 @@ exit /b 1
 :launch
 "%PY_CMD%" %PY_ARGS% web_ui.py --host 127.0.0.1 --port 8765 --open
 if errorlevel 1 pause
-if errorlevel 1 pause

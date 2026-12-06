@@ -165,12 +165,18 @@ class NovelWorkshop:
         mp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
     def import_novel_bytes(self, filename: str, raw_bytes: bytes) -> dict[str, Any]:
+        from .novel_parsers import parse_novel_bytes
+
         stem = Path(filename).stem.strip() or "untitled_novel"
         novel_id = slugify(stem)
-        text, encoding = decode_novel_bytes(raw_bytes)
-        chapters = split_chapters(text)
+        parsed = parse_novel_bytes(filename, raw_bytes)
+        text = str(parsed.get("full_text") or "")
+        encoding = str(parsed.get("encoding") or "utf-8")
+        chapters = list(parsed.get("chapters") or [])
+        source_format = str(parsed.get("format") or "txt")
+        book_title = str(parsed.get("book_title") or "").strip() or stem
         if not chapters:
-            raise ValueError("上传的 TXT 文件为空或未能读取有效文本内容。")
+            raise ValueError(f"上传的 {source_format.upper()} 小说文件为空或未能读取有效文本内容。")
 
         novel_dir = self.novels_dir / novel_id
         ch_dir = novel_dir / "chapters"
@@ -178,6 +184,19 @@ class NovelWorkshop:
             shutil.rmtree(ch_dir)
         ch_dir.mkdir(parents=True, exist_ok=True)
         (novel_dir / "bundles").mkdir(parents=True, exist_ok=True)
+
+        # Save embedded cover (e.g. from .epub) if present
+        cover_file = ""
+        cover_bytes = parsed.get("cover_bytes")
+        cover_ext = str(parsed.get("cover_ext") or "").lower()
+        if isinstance(cover_bytes, (bytes, bytearray)) and cover_bytes and cover_ext in (".png", ".jpg", ".webp", ".gif"):
+            for old_cov in novel_dir.glob("cover.*"):
+                try:
+                    old_cov.unlink()
+                except OSError:
+                    pass
+            cover_file = f"cover{cover_ext}"
+            (novel_dir / cover_file).write_bytes(bytes(cover_bytes))
 
         # Preserve prior distillation metadata if re-importing same book
         prev_distilled: list[dict[str, Any]] = []
@@ -209,9 +228,11 @@ class NovelWorkshop:
 
         manifest = {
             "id": novel_id,
-            "title": stem,
+            "title": book_title,
             "filename": filename,
+            "source_format": source_format,
             "encoding": encoding,
+            "cover_file": cover_file,
             "chapter_count": len(ch_meta),
             "total_chars": total_chars,
             "est_tokens": estimate_tokens(total_chars),
@@ -224,6 +245,18 @@ class NovelWorkshop:
         }
         self.save_manifest(manifest)
         return manifest
+
+    def get_cover_path(self, novel_id: str) -> Path | None:
+        """Return extracted cover image Path for a novel (e.g. from .epub), if present."""
+        try:
+            manifest = self.get_novel(novel_id)
+        except Exception:
+            return None
+        cov = str(manifest.get("cover_file") or "").strip()
+        if not cov:
+            return None
+        p = self._novel_dir(novel_id) / cov
+        return p if p.is_file() else None
 
     def delete_novel(self, novel_id: str) -> None:
         target = self._novel_dir(novel_id)

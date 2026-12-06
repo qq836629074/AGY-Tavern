@@ -345,7 +345,6 @@ function renderCodexStarGraph(sess, subtabsHtml) {
           </div>
         </div>
         <div style="display:flex;gap:4px;flex-shrink:0;">
-          <button class="btn sm" title="上传或 AI 生成头像" onclick="openAvatarStudio('entity','${escJs(sel.id)}','${escJs(sel.name)}','${escJs(sel.avatar || "")}')">🎨</button>
           <button class="btn sm" title="编辑人物档案" onclick="openEntityEditModal('${escJs(sel.id)}')">✏️</button>
           <button class="btn sm" title="退出聚光灯回到全景" onclick="clearStarGraphFocus()">✕</button>
         </div>

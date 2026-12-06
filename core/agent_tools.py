@@ -46,6 +46,9 @@ TOOL_CATALOG_PROMPT = """你拥有以下酒馆全功能操作工具（每次只�
 
 【小说蒸馏工坊】
 22. `distill_novel` {"novel_id":"小说ID","start_ch":1,"end_ch":20,"mode":"create|append","player_role":"可选","extra_note":"可选"} — 直接调用当前 API 将指定章节蒸馏为四件套或增量追加
+
+【立绘与场景自动配图（0生图费）】
+23. `auto_populate_visuals` {"session_id":"可选(默认当前局)","allow_online":true,"max_entities":8,"max_scenes":4} — 一键为当前剧本所有缺头像的角色/NPC及关键地点自动搜寻官方/二次元立绘与场景背景（免费公开图库，离线自动降级）
 """.strip()
 
 
@@ -488,6 +491,17 @@ def execute_agent_tool(
             if ev.get("type") == "done":
                 final_res = ev.get("result") or {}
         return {"ok": True, "distill": final_res}
+
+    if t == "auto_populate_visuals":
+        from .auto_sprite import auto_populate_visuals
+
+        return auto_populate_visuals(
+            store,
+            session_id=str(a.get("session_id") or "").strip() or None,
+            allow_online=bool(a.get("allow_online", True)),
+            max_entities=max(1, min(20, int(a.get("max_entities", 8)))),
+            max_scenes=max(1, min(10, int(a.get("max_scenes", 4)))),
+        )
 
     raise ValueError(f"未知工具: {t}")
 

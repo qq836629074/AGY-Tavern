@@ -1,7 +1,8 @@
 /* AGY-Tavern v0.3.0 — Universal Avatar Upload (Crop/Paste/Drop) & AI Avatar Generator UI */
 
-let AVATAR_TARGET = null; // { targetType: 'character'|'entity'|'persona', targetId, name, currentUrl, defaultPrompt }
+let AVATAR_TARGET = null; // { targetType: 'character'|'entity'|'persona', targetId, name, currentUrl, spriteUrl }
 let AVATAR_PENDING_PNG_B64 = "";
+let AVATAR_PENDING_RAW_DATAURL = "";
 let AVATAR_GENERATING = false;
 let AVATAR_GEN_MODE = "antigravity"; // "antigravity" | "api"
 
@@ -117,27 +118,62 @@ function _normalizeImageBlobToSquarePngBase64(imgSrc) {
   });
 }
 
+function _resolveTargetSpriteUrl(targetType, targetId) {
+  try {
+    const sess = (DATA && DATA.active_session) || null;
+    let sp = null;
+    if (targetType === "entity" && sess) {
+      const ent = (sess.entities || []).find(x => x && x.id === targetId);
+      sp = ent && ent.sprites;
+    } else if (targetType === "character") {
+      if (sess && sess.character_id === targetId && sess.character_sprites) {
+        sp = sess.character_sprites;
+      } else {
+        const c = ((DATA && DATA.characters) || []).find(x => x && x.id === targetId);
+        sp = c && c.sprites;
+      }
+    }
+    if (!sp) return "";
+    const slots = sp.slots || {};
+    return slots.normal || sp.sprite_url || sp.main_url || Object.values(slots)[0] || "";
+  } catch (_) {
+    return "";
+  }
+}
+
 function openAvatarStudio(targetType, targetId, displayName, currentUrl) {
+  const spriteUrl = _resolveTargetSpriteUrl(targetType, targetId);
   AVATAR_TARGET = {
     targetType,
     targetId,
     name: displayName || targetId,
     currentUrl: currentUrl || "",
+    spriteUrl: spriteUrl || "",
   };
   AVATAR_PENDING_PNG_B64 = "";
+  AVATAR_PENDING_RAW_DATAURL = "";
 
   const titleEl = document.getElementById("avModalTitle");
   const promptEl = document.getElementById("avPromptInput");
   const statusEl = document.getElementById("avStatusText");
   const applyBtn = document.getElementById("avApplyBtn");
   const delBtn = document.getElementById("avDeleteBtn");
+  const fromSpriteBtn = document.getElementById("avFromSpriteBtn");
 
   const typeLabel = targetType === "character" ? "角色卡" : (targetType === "persona" ? "玩家人设" : "图鉴人物");
   if (titleEl) titleEl.textContent = `🎨 头像工坊 · ${typeLabel}「${AVATAR_TARGET.name}」`;
   if (promptEl) promptEl.value = _buildDefaultAvatarPrompt(targetType, targetId);
-  if (statusEl) statusEl.textContent = "支持本地上传（JPG/PNG/WebP 自动居中裁切 512×512），或使用 AI 一键生成头像。";
+  if (statusEl) statusEl.textContent = "支持本地上传、从当前立绘裁剪（透明立绘自动配虚化风景背景），或使用 AI 一键生成头像。";
   if (applyBtn) applyBtn.style.display = "none";
   if (delBtn) delBtn.style.display = currentUrl ? "inline-flex" : "none";
+  if (fromSpriteBtn) {
+    fromSpriteBtn.style.display = targetType === "persona" ? "none" : "inline-flex";
+    fromSpriteBtn.disabled = !spriteUrl;
+    fromSpriteBtn.title = spriteUrl
+      ? "直接读取该角色当前立绘，自由缩放对准人脸裁剪成头像（透明立绘自动配风景背景）"
+      : "该角色尚未配置立绘，请先在舞台或图鉴中配一张立绘";
+    fromSpriteBtn.textContent = spriteUrl ? "🖼️ 从当前立绘裁剪头像" : "🖼️ 暂无立绘可裁剪";
+  }
 
   _renderAvatarPreviewBox(currentUrl || "");
   _populateImageApiFields();
@@ -274,11 +310,12 @@ async function handleAvatarLocalFile(file) {
       fr.readAsDataURL(file);
     });
     const pngB64 = await _normalizeImageBlobToSquarePngBase64(dataUrl);
+    AVATAR_PENDING_RAW_DATAURL = String(dataUrl || "");
     AVATAR_PENDING_PNG_B64 = pngB64;
     _renderAvatarPreviewBox(`data:image/png;base64,${pngB64}`);
     const applyBtn = document.getElementById("avApplyBtn");
     if (applyBtn) applyBtn.style.display = "inline-flex";
-    if (statusEl) statusEl.textContent = "✅ 已裁切为 512×512 高清头像，点击「✅ 设为当前头像」立即生效！";
+    if (statusEl) statusEl.textContent = "✅ 已预裁为 512×512，点「✂️ 裁剪」可按原图精调人脸构图，或直接点「✅ 设为当前头像」生效！";
   } catch (e) {
     if (statusEl) statusEl.textContent = `❌ 处理失败：${e.message}`;
     toast("处理图片失败：" + e.message);
@@ -415,5 +452,145 @@ function syncOpenAvatarStudioPreview() {
     if (delBtn) delBtn.style.display = "inline-flex";
     const statusEl = document.getElementById("avStatusText");
     if (statusEl) statusEl.textContent = "🎉 检测到新头像已自动同步生效！";
+  }
+}
+
+
+function openAvatarCandidatePicker() {
+  if (!AVATAR_TARGET || typeof openMediaPickerModal !== "function") {
+    autoFetchTargetAvatar(false);
+    return;
+  }
+  const sessId = (DATA && DATA.active_session && DATA.active_session.id) || "";
+  const desc = document.getElementById("avPromptInput")?.value.trim() || "";
+  openMediaPickerModal({
+    kind: "avatar",
+    target_type: AVATAR_TARGET.targetType,
+    target_id: AVATAR_TARGET.targetId,
+    session_id: sessId,
+    name: AVATAR_TARGET.name,
+    description: desc,
+    current_url: AVATAR_TARGET.currentUrl || "",
+    onApplied: async (res) => {
+      if (res && res.avatar_url) {
+        AVATAR_TARGET.currentUrl = res.avatar_url;
+        AVATAR_PENDING_PNG_B64 = "";
+        _renderAvatarPreviewBox(res.avatar_url);
+        const delBtn = document.getElementById("avDeleteBtn");
+        if (delBtn) delBtn.style.display = "inline-flex";
+        const statusEl = document.getElementById("avStatusText");
+        if (statusEl) statusEl.textContent = "✨ 已更新所选头像！";
+      }
+      if (typeof refresh === "function") await refresh(true);
+    },
+  });
+}
+
+function openAvatarCropFromSprite() {
+  if (!AVATAR_TARGET) return;
+  const spriteUrl = AVATAR_TARGET.spriteUrl || _resolveTargetSpriteUrl(AVATAR_TARGET.targetType, AVATAR_TARGET.targetId);
+  if (!spriteUrl) {
+    toast("该角色尚未配置立绘，请先在舞台为其挑选一张立绘，或上传本地图片后裁剪～");
+    return;
+  }
+  if (typeof openImageCropperModal !== "function") return;
+  const sessId = (DATA && DATA.active_session && DATA.active_session.id) || "";
+  openImageCropperModal({
+    kind: "avatar",
+    target_type: AVATAR_TARGET.targetType,
+    target_id: AVATAR_TARGET.targetId,
+    session_id: sessId,
+    image_url: spriteUrl,
+    onApplied: async (res) => {
+      if (res && res.avatar_url) {
+        AVATAR_TARGET.currentUrl = res.avatar_url;
+        AVATAR_PENDING_PNG_B64 = "";
+        AVATAR_PENDING_RAW_DATAURL = "";
+        _renderAvatarPreviewBox(res.avatar_url);
+        const delBtn = document.getElementById("avDeleteBtn");
+        if (delBtn) delBtn.style.display = "inline-flex";
+        const applyBtn = document.getElementById("avApplyBtn");
+        if (applyBtn) applyBtn.style.display = "none";
+        const statusEl = document.getElementById("avStatusText");
+        if (statusEl) statusEl.textContent = "🖼️ 已从立绘裁剪并保存为角色头像！";
+      }
+      if (typeof refresh === "function") await refresh(true);
+    },
+  });
+}
+
+function openAvatarCropCurrent() {
+  if (!AVATAR_TARGET) return;
+  const src = AVATAR_PENDING_RAW_DATAURL
+    || (AVATAR_PENDING_PNG_B64 ? `data:image/png;base64,${AVATAR_PENDING_PNG_B64}` : "")
+    || AVATAR_TARGET.currentUrl
+    || AVATAR_TARGET.spriteUrl;
+  if (!src) {
+    toast("当前还没有可裁剪的图片，先上传或点「🔎 候选寻头像」选一张吧～");
+    return;
+  }
+  if (typeof openImageCropperModal !== "function") return;
+  const sessId = (DATA && DATA.active_session && DATA.active_session.id) || "";
+  openImageCropperModal({
+    kind: "avatar",
+    target_type: AVATAR_TARGET.targetType,
+    target_id: AVATAR_TARGET.targetId,
+    session_id: sessId,
+    image_url: src,
+    onApplied: async (res) => {
+      if (res && res.avatar_url) {
+        AVATAR_TARGET.currentUrl = res.avatar_url;
+        AVATAR_PENDING_PNG_B64 = "";
+        AVATAR_PENDING_RAW_DATAURL = "";
+        _renderAvatarPreviewBox(res.avatar_url);
+        const delBtn = document.getElementById("avDeleteBtn");
+        if (delBtn) delBtn.style.display = "inline-flex";
+        const applyBtn = document.getElementById("avApplyBtn");
+        if (applyBtn) applyBtn.style.display = "none";
+        const statusEl = document.getElementById("avStatusText");
+        if (statusEl) statusEl.textContent = "✂️ 头像裁剪已保存并生效！";
+      }
+      if (typeof refresh === "function") await refresh(true);
+    },
+  });
+}
+
+async function autoFetchTargetAvatar(isCycle = false) {
+  if (!AVATAR_TARGET) return;
+  const statusEl = document.getElementById("avStatusText");
+  const btn = document.getElementById(isCycle ? "avCycleBtn" : "avAutoFetchBtn");
+  const origTxt = btn ? btn.textContent : "";
+  if (btn) btn.disabled = true;
+  if (statusEl) statusEl.textContent = isCycle ? `🎲 正在为「${AVATAR_TARGET.name}」切换下一张候选头像…` : `🔍 正在免 Key 搜寻「${AVATAR_TARGET.name}」的专属头像…`;
+  try {
+    const sessId = (DATA && DATA.active_session && DATA.active_session.id) || "";
+    const desc = document.getElementById("avPromptInput")?.value.trim() || "";
+    const endpoint = isCycle ? "/api/avatar/cycle" : "/api/avatar/auto_fetch";
+    const res = await api(endpoint, {
+      target_type: AVATAR_TARGET.targetType,
+      target_id: AVATAR_TARGET.targetId,
+      session_id: sessId,
+      name: AVATAR_TARGET.name,
+      description: desc,
+    });
+    if (!res || !res.ok || !res.avatar_url) throw new Error((res && res.error) || "未找到匹配头像");
+    AVATAR_TARGET.currentUrl = res.avatar_url;
+    AVATAR_PENDING_PNG_B64 = "";
+    _renderAvatarPreviewBox(res.avatar_url);
+    const delBtn = document.getElementById("avDeleteBtn");
+    if (delBtn) delBtn.style.display = "inline-flex";
+    const applyBtn = document.getElementById("avApplyBtn");
+    if (applyBtn) applyBtn.style.display = "none";
+    if (statusEl) statusEl.textContent = `✨ 已自动配好头像（来源：${res.source || "公开图库"}，与舞台立绘完全独立）`;
+    toast(`✨ 已为「${AVATAR_TARGET.name}」配好新头像！`);
+    await refresh(true);
+  } catch (e) {
+    if (statusEl) statusEl.textContent = `⚠️ 自动寻头像未命中：${e.message}`;
+    toast("⚠️ 寻头像失败：" + e.message);
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = origTxt;
+    }
   }
 }

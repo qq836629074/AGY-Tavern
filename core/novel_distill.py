@@ -417,6 +417,20 @@ def _apply_distilled_result(
         store._write_json(safe_id_path(store.scenarios_dir, scen_id, ".json"), scenario_obj)
         store._write_json(safe_id_path(store.personas_dir, persona_id, ".json"), persona_obj)
 
+    # Auto-bind embedded EPUB cover image to the generated world card if no avatar exists yet
+    try:
+        from .avatar_gen import avatar_url_if_exists
+        import shutil as _shutil
+
+        cover_path = nw.get_cover_path(novel_id)
+        if cover_path and not avatar_url_if_exists(store.avatars_dir, world_id):
+            store.avatars_dir.mkdir(parents=True, exist_ok=True)
+            ext = cover_path.suffix.lower() or ".png"
+            dest = safe_id_path(store.avatars_dir, world_id, ext)
+            _shutil.copy2(cover_path, dest)
+    except Exception:
+        pass
+
     nw.mark_distilled(novel_id, f"{start_ch}-{end_ch}", world_id=world_id, scenario_id=scen_id, lorebook_id=lore_id)
     return {
         "mode": "create",

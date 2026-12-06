@@ -213,6 +213,8 @@ function renderAll(opts = {}) {
     renderActionDock();
   } else {
     dock.style.display = "none";
+    const vb = document.getElementById("viewBody");
+    if (vb) vb.classList.remove("vn-mode-host");
     if (ACTIVE_TAB === "codex") renderCodex();
     else if (ACTIVE_TAB === "scenarios") renderScenarios();
     else if (ACTIVE_TAB === "novels") renderNovels();
@@ -268,6 +270,7 @@ function renderTopbar() {
           <select class="topbar-sel preset-sel" title="切换文风预设" onchange="changePreset(this.value)">${presetOpts}</select>
         </div>
         <div class="topbar-tools-group">
+          <button class="btn sm ${typeof isVnStageMode === "function" && isVnStageMode() ? "primary" : ""}" title="在「📜 小说卷轴模式」与「🎮 Galgame 视觉舞台模式」间无损一键切换（共用同一份存档）" onclick="if(typeof toggleStageDisplayMode==='function') toggleStageDisplayMode()">${typeof isVnStageMode === "function" && isVnStageMode() ? "📜 卷轴" : "🎮 Galgame"}</button>
           <button class="btn sm ${sess.dice_enabled ? "primary" : ""}" title="控制后台引擎是否开启自动 d100 掷骰检定（默认关闭；开启后由 AI 在后台自动投骰并公示结果）" onclick="toggleDiceMode(${!sess.dice_enabled})">🎲 掷骰:${sess.dice_enabled ? "开" : "关"}</button>
           <button class="btn sm" title="管理全局与本世界长期导演准则" onclick="switchTab('directives')">📌 规则(${sess.active_directive_count ?? 0})</button>
           <button class="btn sm" title="将当前分支导出为离线精装 HTML 电子书或 Markdown 书稿" onclick="openBookExportModal()">📖 导出书</button>
@@ -284,7 +287,7 @@ function renderTopbar() {
       stage: "🎭 剧场大厅",
       codex: "🧭 角色图鉴（玩家栏 · 伙伴栏 · 子嗣栏 · 角色栏）",
       scenarios: "📜 剧本库（Omnimundia 导演主线 + 倒计时危机 + 自动收录新角色）",
-      novels: "📚 小说工坊（拖入 .txt 零成本切片选卷 · 一键发反重力蒸馏四件套）",
+      novels: "📚 小说工坊（拖入 .epub/.docx/.txt/.md/.html 零成本切片选卷 · 一键蒸馏四件套）",
       worldtree: "🌳 世界树（可视化全部分支与世界线节点，点击任意节点跳跃或分叉）",
       characters: "🪪 角色卡库（支持 SillyTavern V2/V3 PNG & JSON）",
       lorebooks: "📖 世界书引擎（Constant / Sticky / Cooldown / 递归）",
@@ -321,7 +324,7 @@ function renderStage(opts = {}) {
     body.innerHTML = `
       <div class="empty-state">
         <h2>还没有正在进行的剧场喔～</h2>
-        <p style="margin-bottom:16px;">去「剧本库」选一部主线剧本，或去「角色卡库」挑一张角色卡（也可直接把 SillyTavern PNG/JSON 角色卡或 .txt 小说拖进左下角），一键开局！</p>
+        <p style="margin-bottom:16px;">去「剧本库」选一部主线剧本，或去「角色卡库」挑一张角色卡（也可直接把 SillyTavern PNG/JSON 角色卡或 .epub/.docx/.txt 小说拖进左下角），一键开局！</p>
         <div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center;">
           <button class="btn primary" onclick="switchTab('scenarios')">📜 前往剧本库</button>
           <button class="btn" onclick="switchTab('characters')">🪪 前往角色卡库</button>
@@ -331,6 +334,13 @@ function renderStage(opts = {}) {
     `;
     return;
   }
+
+  if (typeof isVnStageMode === "function" && isVnStageMode() && typeof renderVnStage === "function") {
+    body.classList.add("vn-mode-host");
+    renderVnStage(body, sess);
+    return;
+  }
+  body.classList.remove("vn-mode-host");
 
   const allMsgs = sess.messages || [];
   const winKey = `${sess.id}:${sess.active_branch}`;
@@ -401,7 +411,9 @@ function renderStage(opts = {}) {
           ? `<span class="tag ${esc(chk.color || "gold")}" title="${esc(chk.guidance || "")}">🎲 ${esc(chk.emoji || "")}${esc(chk.label)} (${chk.total}/${chk.difficulty} · ${esc(chk.stat_name)})</span>`
           : "";
         const summaryBadge = m.summary_only
-          ? `<span class="tag" title="极速爽玩模式速记（完整长文在 Antigravity 对话框内）">⚡ 极速速记</span>`
+          ? (m.recovered_prose
+              ? `<span class="tag green" title="已自动从本地 Antigravity 对话记录同步完整正文（0 额外 Token）">✨ 已同步正文</span>`
+              : `<span class="tag" title="极速爽玩模式速记（完整长文在 Antigravity 对话框内）">⚡ 极速速记</span>`)
           : "";
         const npcBadges = (m.discovered_npcs && m.discovered_npcs.length)
           ? m.discovered_npcs.map(n => `<span class="tag green">✨ 新收录角色：${esc(n)}</span>`).join("")
@@ -478,7 +490,7 @@ function renderStage(opts = {}) {
 function renderActionDock() {
   const dock = document.getElementById("actionDock");
   const sess = DATA.active_session;
-  if (!sess) {
+  if (!sess || (ACTIVE_TAB === "stage" && typeof isVnStageMode === "function" && isVnStageMode())) {
     dock.style.display = "none";
     return;
   }
@@ -1086,7 +1098,6 @@ function renderCodex() {
           <div class="codex-sec-title gold">
             <span>👤 基本信息</span>
             <div style="display:flex;gap:5px;">
-              <button class="btn sm" onclick="openAvatarStudio('persona','${escJs(sess.persona_id)}','${escJs(pb.name || sess.persona_name)}','${escJs(sess.persona_avatar || "")}')">🎨 头像</button>
               <button class="btn sm" onclick="openPlayerEditModal()">✏️ 编辑</button>
             </div>
           </div>
@@ -1279,7 +1290,6 @@ function renderCodex() {
                   : `<button class="btn sm primary" onclick="marryPartner('${escJs(ent.id)}','${escJs(ent.name)}')">💍 缔结誓约</button>`}
                 <button class="btn sm" onclick="changeEntityTier('${escJs(ent.id)}','character')">↩ 移回角色栏</button>
               ` : (isKidTab ? "" : `<button class="btn sm primary" onclick="changeEntityTier('${escJs(ent.id)}','companion')">💞 升为伙伴</button>`)}
-              <button class="btn sm" onclick="openAvatarStudio('entity','${escJs(ent.id)}','${escJs(ent.name)}','${escJs(ent.avatar || "")}')">🎨 头像</button>
               <button class="btn sm" onclick="openEntityEditModal('${escJs(ent.id)}')">✏️ 编辑</button>
               ${ent.promoted_card_id
                 ? `<span class="tag accent">✓ 已转正角色卡</span>`
@@ -1474,7 +1484,7 @@ function renderNovels() {
       <div class="empty-state">
         <h2>📚 小说蒸馏工坊还是空的喔～</h2>
         <p>
-          直接把任何原创小说或网文的 <strong>.txt 文件</strong>拖到左下角（或点击下方按钮）！<br/>
+          直接把任何原创小说或网文的 <strong>.epub / .docx / .txt / .md / .html 文件</strong>拖到左下角（或点击下方按钮）！<br/>
           本地 Python 会以 <strong>0 Token</strong> 自动解决 GBK/UTF-8 编码乱码、按章切分并估算字数与 Token；你可以按卷分批勾选（如先蒸馏前 20 章，玩到后面再增量追加），一键生成指令发给 Antigravity 自动产出 <strong>世界卡 + 世界书 + 主线剧本 + 玩家人设</strong>！
         </p>
         <button class="btn primary" onclick="document.getElementById('fileInput').click()">📥 选择或拖入 .txt 小说</button>
@@ -1809,7 +1819,6 @@ function renderCharacters() {
             <div style="display:flex;gap:6px;margin-top:auto;padding-top:4px;align-items:center;">
               <select id="greet_${esc(c.id)}" style="flex:1;min-width:84px;" onchange="updateGreetPreview('${escJs(c.id)}', this.value)">${gOpts}</select>
               <button class="btn primary" style="flex-shrink:0;" onclick="startWithChar('${escJs(c.id)}')">▶ 开局</button>
-              <button class="btn sm" style="flex-shrink:0;" title="上传本地头像或 AI 一键生成角色头像" onclick="openAvatarStudio('character','${escJs(c.id)}','${escJs(c.name)}','${escJs(c.avatar || "")}')">🎨</button>
               <button class="btn sm" style="flex-shrink:0;" title="导出 SillyTavern V2 PNG 角色卡图片" onclick="exportCharacterPng('${escJs(c.id)}')">🖼️</button>
               <button class="btn sm danger" style="flex-shrink:0;" title="删除角色卡" onclick="deleteCharacterItem('${escJs(c.id)}','${escJs(c.name)}')">🗑️</button>
             </div>
@@ -1915,6 +1924,8 @@ function renderSettings() {
     <div style="display:flex;flex-direction:column;gap:18px;">
       ${typeof renderThemeSettingsCard === "function" ? renderThemeSettingsCard() : ""}
       ${typeof renderTtsSettingsCard === "function" ? renderTtsSettingsCard() : ""}
+      ${typeof renderTimeSenseSettingsCard === "function" ? renderTimeSenseSettingsCard() : ""}
+      ${typeof renderUpdaterSettingsCard === "function" ? renderUpdaterSettingsCard() : ""}
       <div>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
           <h3 style="font-size:14px;">👤 玩家人设卡库（可拥有多张人设卡，各自绑定不同世界书与预设）</h3>
@@ -1947,7 +1958,6 @@ function renderSettings() {
                   ${isActive
                     ? `<button class="btn sm" style="flex:1" title="将此人设卡及其绑定的世界书与默认文风一键同步到当前剧场" onclick="selectPersona('${escJs(p.id)}', true)">🔄 同步人设到当前局</button>`
                     : `<button class="btn sm primary" style="flex:1" title="切换为此人设卡，并同步其绑定的世界书与默认文风到当前剧场" onclick="selectPersona('${escJs(p.id)}', true)">✓ 切换为此人设</button>`}
-                  <button class="btn sm" onclick="openAvatarStudio('persona','${escJs(p.id)}','${escJs(p.name)}','${escJs(p.avatar || "")}')">🎨</button>
                   <button class="btn sm" onclick="openPersonaModal('${escJs(p.id)}')">✏️ 编辑</button>
                   ${p.id === "default_user" ? "" : `<button class="btn sm danger" onclick="deletePersona('${escJs(p.id)}')">✕</button>`}
                 </div>
@@ -2348,6 +2358,8 @@ function openPersonaModal(pid) {
   document.getElementById("pmId").value = existing ? existing.id : "";
   document.getElementById("pmName").value = existing ? existing.name : "";
   document.getElementById("pmWorld").value = existing ? (existing.world || "") : "";
+  const bdayEl = document.getElementById("pmBirthday");
+  if (bdayEl) bdayEl.value = existing ? (existing.birthday || "") : "";
   document.getElementById("pmDesc").value = existing ? (existing.description || "") : "";
 
   const presetSel = document.getElementById("pmPreset");
@@ -2375,6 +2387,7 @@ async function submitPersonaModal() {
     id,
     name,
     world: document.getElementById("pmWorld").value.trim() || "通用世界观",
+    birthday: (document.getElementById("pmBirthday")?.value || "").trim(),
     description: document.getElementById("pmDesc").value.trim(),
     default_preset: document.getElementById("pmPreset").value,
     default_lorebooks,
@@ -2419,9 +2432,10 @@ async function handleFileUpload(file) {
   const lower = file.name.toLowerCase();
 
   try {
-    if (lower.endsWith(".txt")) {
+    const novelExts = [".txt", ".epub", ".docx", ".md", ".html", ".htm"];
+    if (novelExts.some(ext => lower.endsWith(ext))) {
       if (file.size > 200 * 1024 * 1024) {
-        toast("导入失败：单个 .txt 小说文件请不超过 200 MB");
+        toast("导入失败：单个小说文件请不超过 200 MB");
         return;
       }
       if (file.size >= 5 * 1024 * 1024) {
@@ -2437,7 +2451,8 @@ async function handleFileUpload(file) {
       const nv = res.novel;
       SELECTED_NOVEL_ID = nv.id;
       NOVEL_CHAPTER_PAGE = 1;
-      toast(`📚 已解析小说《${nv.title}》：共 ${nv.chapter_count} 章 · ${(nv.total_chars / 10000).toFixed(1)} 万字（0 Token）！`);
+      const coverTip = nv.cover_file ? " · 已自动提取电子书封面" : "";
+      toast(`📚 已解析小说《${nv.title}》(${(nv.source_format || "txt").toUpperCase()})：共 ${nv.chapter_count} 章 · ${(nv.total_chars / 10000).toFixed(1)} 万字${coverTip}！`);
       switchTab("novels");
       await refresh(true);
       return;
