@@ -11,7 +11,7 @@
       if (_t && _t !== "midnight") document.documentElement.dataset.theme = _t;
     } catch (_) {}
   </script>
-  <link rel="stylesheet" href="/styles.css?v=25" />
+  <link rel="stylesheet" href="/styles.css?v=27" />
 </head>
 <body>
   <div id="customBgLayer" class="custom-bg-layer" aria-hidden="true">
@@ -462,42 +462,6 @@
     </div>
   </div>
 
-  <!-- Ambiance & Web Speech TTS Settings Modal -->
-  <div id="immersionModal" class="modal-backdrop">
-    <div class="modal" style="max-width:460px;">
-      <h2 style="font-size:16px">✨ 环境氛围与语音朗读（零外链本地原生）</h2>
-      <div class="form-row">
-        <label>🌌 剧场环境粒子氛围</label>
-        <select id="immAmbianceSel">
-          <option value="auto">✨ 自动随当前天气/时间切换（雨/雪/樱花/星尘）</option>
-          <option value="rain">🌧️ 细雨微光</option>
-          <option value="snow">❄️ 静夜飘雪</option>
-          <option value="sakura">🌸 落樱纷飞</option>
-          <option value="stardust">⭐ 星尘微浮</option>
-          <option value="off">🚫 关闭氛围粒子</option>
-        </select>
-      </div>
-      <div class="form-row">
-        <label>🔊 语音朗读音色（浏览器原生 Web Speech）</label>
-        <select id="immTtsVoiceSel"></select>
-      </div>
-      <div class="form-row">
-        <label>⏱️ 朗读语速：<strong id="immTtsRateVal">1.05x</strong></label>
-        <input id="immTtsRate" type="range" min="0.7" max="1.6" step="0.05" value="1.05" oninput="document.getElementById('immTtsRateVal').textContent=Number(this.value).toFixed(2)+'x'" />
-      </div>
-      <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;margin:4px 0 10px;">
-        <input id="immTtsAuto" type="checkbox" /> 收到最新剧情回复后自动分句朗读
-      </label>
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-top:6px;">
-        <button class="btn sm danger" onclick="stopTts();toast('已停止当前朗读')">⏹ 停止朗读</button>
-        <div style="display:flex;gap:8px;">
-          <button class="btn" onclick="closeModal('immersionModal')">取消</button>
-          <button class="btn primary" onclick="saveImmersionSettings()">保存设置</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
   <!-- Universal Avatar Upload & AI Generator Studio Modal -->
   <div id="avatarStudioModal" class="modal-backdrop" onpaste="onAvatarPaste(event)">
     <div class="modal avatar-studio-modal">
@@ -547,7 +511,7 @@
 
           <!-- Antigravity Native Image Generation Panel -->
           <div id="avPaneAgy" class="av-mode-pane">
-            <div style="font-size:12px;color:#d6d9ef;line-height:1.6;">
+            <div style="font-size:12px;color:var(--text-body);line-height:1.6;">
               <strong>零配置直出：</strong>无需填写任何生图 API Key！点击下方按钮复制生图指令，发给 <strong>Antigravity</strong> 聊天框，它会自动调用内置画图模型生成 1:1 头像并执行 <code style="font-size:11px;">tavern.py set-avatar</code> 自动绑定，本页 2 秒内实时刷新生效。
             </div>
             <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
@@ -662,16 +626,16 @@
 
   <div id="themePopover" class="theme-popover" role="menu" aria-label="界面主题切换"></div>
   <div id="toast" class="toast"></div>
-  <script src="/theme_ui.js?v=3"></script>
+  <script src="/theme_ui.js?v=5"></script>
   <script src="/manage_actions.js?v=1"></script>
   <script src="/pack_export_ui.js?v=4"></script>
   <script src="/avatar_ui.js?v=3"></script>
   <script src="/graph_ui.js?v=5"></script>
-  <script src="/ambiance_tts.js?v=1"></script>
-  <script src="/api_chat.js?v=17"></script>
+  <script src="/ambiance_tts.js?v=4"></script>
+  <script src="/api_chat.js?v=18"></script>
   <script src="/novel_api.js?v=4"></script>
   <script src="/copilot_ui.js?v=10"></script>
   <script src="/onboarding.js?v=2"></script>
-  <script src="/app.js?v=39"></script>
+  <script src="/app.js?v=41"></script>
 </body>
 </html>

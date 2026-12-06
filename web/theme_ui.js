@@ -522,6 +522,23 @@ function applyTheme(themeId, { silent = false } = {}) {
   }
 }
 
+function _renderAmbianceQuickPills(wide = false) {
+  const cur = (typeof getAmbianceMode === "function") ? getAmbianceMode() : "auto";
+  const opts = [
+    { id: "snow", label: "❄️ 飘雪" },
+    { id: "sakura", label: "🌸 落樱" },
+    { id: "rain", label: "🌧️ 细雨" },
+    { id: "stardust", label: "⭐ 星尘" },
+    { id: "auto", label: "✨ 自动" },
+    { id: "off", label: "🚫 关闭" },
+  ];
+  return `
+    <div class="amb-pill-grid ${wide ? "wide" : ""}">
+      ${opts.map(o => `<button type="button" class="amb-pill ${cur === o.id ? "active" : ""}" onclick="if(typeof setAmbianceMode==='function')setAmbianceMode('${o.id}')">${o.label}</button>`).join("")}
+    </div>
+  `;
+}
+
 function _renderThemePopover(pop) {
   const activeId = getActiveThemeId();
   const hasBg = Boolean(CUSTOM_BG_STATE.has_bg && CUSTOM_BG_STATE.url);
@@ -548,6 +565,13 @@ function _renderThemePopover(pop) {
           </button>
         `;
       }).join("")}
+    </div>
+    <div class="theme-pop-amb">
+      <div class="theme-pop-bg-head">
+        <span>❄️ 屏幕氛围粒子</span>
+        <span style="font-size:10.5px;color:var(--text-muted);font-weight:400;">深浅主题自适应</span>
+      </div>
+      ${_renderAmbianceQuickPills(false)}
     </div>
     <div class="theme-pop-bg">
       <div class="theme-pop-bg-head">
@@ -594,12 +618,14 @@ function toggleThemeMenu(ev) {
   }
   _renderThemePopover(pop);
   const rect = btn.getBoundingClientRect();
-  const popW = 248;
-  const estH = CUSTOM_BG_STATE.has_bg ? 460 : 370;
+  const popW = 256;
+  const estH = CUSTOM_BG_STATE.has_bg ? 560 : 470;
   const left = Math.max(12, Math.min(window.innerWidth - popW - 12, rect.left));
   const top = Math.min(window.innerHeight - estH - 12, rect.bottom + 8);
   pop.style.left = `${left}px`;
   pop.style.top = `${Math.max(12, top)}px`;
+  pop.style.maxHeight = "calc(100vh - 24px)";
+  pop.style.overflowY = "auto";
   pop.classList.add("open");
 }
 
@@ -655,6 +681,13 @@ function renderThemeSettingsCard() {
               <div class="bg-slider-top"><span>背景模糊度（Blur）</span><strong data-bg-val="blur">${CUSTOM_BG_PREFS.blur}px</strong></div>
               <input type="range" min="0" max="18" step="1" value="${CUSTOM_BG_PREFS.blur}" data-bg-range="blur" oninput="updateBgPref('blur', this.value)" />
             </div>
+          </div>
+          <div style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--border);display:flex;flex-direction:column;gap:6px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong style="font-size:12.5px;">❄️ 屏幕氛围粒子特效</strong>
+              <span style="font-size:11px;color:var(--text-muted);">深色 / 明亮主题自动切换高对比配色，手动选择后全界面飘落</span>
+            </div>
+            ${_renderAmbianceQuickPills(true)}
           </div>
         </div>
       </div>

@@ -754,9 +754,9 @@ function renderApiSettings() {
                     <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">${esc(provLabels[p.provider] || p.provider)}</div>
                   </div>
                 </div>
-                <div style="font-size:12px;color:#cfd2e8;display:flex;flex-direction:column;gap:3px;">
-                  <div><span style="color:var(--text-muted);">接口地址：</span><code style="font-size:11.5px;word-break:break-all;">${esc(p.base_url)}</code></div>
-                  <div><span style="color:var(--text-muted);">模型名称：</span><strong>${esc(p.model)}</strong></div>
+                <div style="font-size:12px;color:var(--text-body);display:flex;flex-direction:column;gap:4px;">
+                  <div><span style="color:var(--text-muted);">接口地址：</span><code style="font-size:11.5px;color:var(--text-code);word-break:break-all;">${esc(p.base_url)}</code></div>
+                  <div><span style="color:var(--text-muted);">模型名称：</span><strong style="color:var(--text-strong);">${esc(p.model)}</strong></div>
                   <div><span style="color:var(--text-muted);">API Key：</span>${p.has_key ? `<span class="tag green">✓ ${esc(p.api_key_masked)}</span>` : `<span class="tag gold">未填写</span>`}</div>
                   <div style="color:var(--text-muted);font-size:11.5px;">Temp ${p.temperature} · MaxTokens ${p.max_tokens} · 上下文 ${p.context_turns} 轮${p.reasoning_effort ? ` · 思考:${esc(p.reasoning_effort)}` : ""} · ${p.enable_meta_sync ? "自动状态同步✓" : "纯文本模式"}</div>
                 </div>

@@ -270,7 +270,6 @@ function renderTopbar() {
         <div class="topbar-tools-group">
           <button class="btn sm ${sess.dice_enabled ? "primary" : ""}" title="控制后台引擎是否开启自动 d100 掷骰检定（默认关闭；开启后由 AI 在后台自动投骰并公示结果）" onclick="toggleDiceMode(${!sess.dice_enabled})">🎲 掷骰:${sess.dice_enabled ? "开" : "关"}</button>
           <button class="btn sm" title="管理全局与本世界长期导演准则" onclick="switchTab('directives')">📌 规则(${sess.active_directive_count ?? 0})</button>
-          <button class="btn sm" title="环境天气粒子氛围与 Web Speech 语音朗读设置" onclick="openImmersionModal()">✨ 氛围</button>
           <button class="btn sm" title="将当前分支导出为离线精装 HTML 电子书或 Markdown 书稿" onclick="openBookExportModal()">📖 导出书</button>
         </div>
       </div>
@@ -840,7 +839,7 @@ function renderInspector(opts = {}) {
               return `
                 <div style="padding:5px 7px;border-radius:7px;font-size:11.5px;${stStyle}">
                   <div><strong>${stIcon} ${esc(a.title)}</strong></div>
-                  ${a.status === "active" && a.goal ? `<div style="font-size:11px;color:#cfd2e8;margin-top:2px;">目标：${esc(a.goal)}</div>` : ""}
+                  ${a.status === "active" && a.goal ? `<div style="font-size:11px;color:var(--text-body);margin-top:2px;">目标：${esc(a.goal)}</div>` : ""}
                 </div>
               `;
             }).join("")}
@@ -905,7 +904,7 @@ function renderInspector(opts = {}) {
 
     <div class="panel-box">
       <h3><span>🧠 长期记忆与别名回捞</span></h3>
-      ${sess.memory_summary ? `<div style="font-size:12px;color:#d6d8ec;margin-bottom:6px;">${esc(sess.memory_summary)}</div>` : `<div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">每 10 楼自动沉淀剧情摘要</div>`}
+      ${sess.memory_summary ? `<div style="font-size:12px;color:var(--text-body);margin-bottom:6px;">${esc(sess.memory_summary)}</div>` : `<div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">每 10 楼自动沉淀剧情摘要</div>`}
       ${(sess.key_facts || []).length ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px;">${sess.key_facts.map(f => {
         const txt = typeof f === "string" ? f : f.text;
         const badge = typeof f === "string" ? "✦" : (f.pinned ? "📌" : `★${f.importance ?? 4}`);
@@ -951,7 +950,7 @@ function renderInspector(opts = {}) {
             ? (ent.parent_name ? `与${ent.parent_name}之子` : "家族子嗣")
             : [ent.role, ent.status].filter(Boolean).join(" · ");
           return `
-            <div style="padding:7px 9px;margin-top:6px;border-radius:9px;background:rgba(12,14,23,0.45);border:1px solid ${isMarried ? "rgba(234,185,109,0.38)" : (isComp ? "rgba(242,109,157,0.3)" : "var(--border)")};font-size:11.5px;">
+            <div style="padding:7px 9px;margin-top:6px;border-radius:9px;background:var(--bg-sub);border:1px solid ${isMarried ? "rgba(234,185,109,0.38)" : (isComp ? "rgba(242,109,157,0.3)" : "var(--border)")};font-size:11.5px;">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
                 <div style="display:flex;align-items:center;gap:5px;min-width:0;overflow:hidden;">
                   <strong style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${isKid ? "👶" : (isMarried ? "💍" : (isComp ? "💞" : "👤"))} ${esc(ent.name)}</strong>
@@ -1183,23 +1182,35 @@ function renderCodex() {
         const rel = ent.relations || {};
         const items = ent.items || [];
         const isMarried = Boolean(rel.married);
+        const rawBadge = isKidTab
+          ? (ent.age_stage || "幼年期")
+          : (isCompTab ? (rel.bond || ent.attitude || "伙伴") : (ent.attitude || "初识"));
+        const shortBadge = String(rawBadge || "").trim();
+        const badgeIsLong = shortBadge.length > 14;
+        const attDetail = isKidTab ? (ent.age_stage || "幼年期") : (ent.attitude || "中立");
+        const attIsWide = String(attDetail || "").length > 12;
         return `
           <div class="codex-card ${isCompTab ? "companion" : ""}" style="${isKidTab ? "border-color:rgba(234,185,109,0.5);" : ""}">
-            <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:10px;">
-              <div style="display:flex;gap:10px;align-items:center;min-width:0;">
+            <div class="codex-card-head">
+              <div class="codex-card-identity">
                 ${ent.avatar
                   ? `<img class="avatar" style="width:46px;height:46px;border-radius:11px;cursor:pointer;flex-shrink:0;" title="点击更换或 AI 生成头像" onclick="openAvatarStudio('entity','${escJs(ent.id)}','${escJs(ent.name)}','${escJs(ent.avatar)}')" src="${esc(ent.avatar)}" />`
                   : `<div class="avatar" style="width:46px;height:46px;border-radius:11px;font-size:18px;cursor:pointer;flex-shrink:0;" title="点击上传或 AI 生成头像" onclick="openAvatarStudio('entity','${escJs(ent.id)}','${escJs(ent.name)}','')">${esc(String(ent.name || "?").trim().slice(0, 1))}</div>`}
-                <div style="min-width:0;">
-                  <div style="font-size:16px;font-weight:700;">${isKidTab ? "👶" : (isMarried ? "💍" : (isCompTab ? "💞" : "👤"))} ${esc(ent.name)}</div>
-                  <div style="font-size:11.5px;color:var(--text-muted);">${esc(isKidTab ? `双亲：主角 × ${ent.parent_name || "伴侣"} · ${ent.age_stage || "幼年期"}` : (ent.role || "身份待探明"))} · ${isKidTab ? "诞生" : "初遇"} F${ent.first_floor ?? "?"}</div>
+                <div class="codex-card-meta">
+                  <div class="codex-card-name">${isKidTab ? "👶" : (isMarried ? "💍" : (isCompTab ? "💞" : "👤"))} ${esc(ent.name)}</div>
+                  <div class="codex-card-sub">${esc(isKidTab ? `双亲：主角 × ${ent.parent_name || "伴侣"} · ${ent.age_stage || "幼年期"}` : (ent.role || "身份待探明"))} · ${isKidTab ? "诞生" : "初遇"} F${ent.first_floor ?? "?"}</div>
                 </div>
               </div>
-              <div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end;">
-                ${isMarried ? `<span class="tag gold">💍 配偶</span>` : `<span class="tag ${isCompTab ? "accent" : (isKidTab ? "gold" : "")}">${esc(isKidTab ? (ent.age_stage || "幼年期") : (isCompTab ? (rel.bond || ent.attitude || "伙伴") : (ent.attitude || "初识")))}</span>`}
+              <div class="codex-card-topbadges">
+                ${isMarried ? `<span class="tag gold">💍 配偶</span>` : ""}
                 ${ent.auto_discovered ? `<span class="tag green">✨自动收录</span>` : ""}
               </div>
             </div>
+            ${(!isMarried && shortBadge) ? `
+              <div class="codex-card-badges">
+                <span class="tag ${isCompTab ? "accent" : (isKidTab ? "gold" : "")} ${badgeIsLong ? "codex-attitude-pill" : ""}">${esc(shortBadge)}</span>
+              </div>
+            ` : ""}
 
             ${!isKidTab ? (() => {
               const ea = clampAffection(ent.affection, isCompTab ? 65 : 40);
@@ -1220,7 +1231,7 @@ function renderCodex() {
               <div class="codex-sec-title gold">📋 基本信息</div>
               <div class="codex-kv">
                 <div><span style="color:var(--text-muted)">${esc(EL.trait_a)}：</span>${fmtField(ent.race)}</div>
-                <div><span style="color:var(--text-muted)">${isKidTab ? esc(OL.stage_label) : esc(EL.attitude)}：</span>${esc(isKidTab ? (ent.age_stage || "幼年期") : (ent.attitude || "中立"))}</div>
+                <div${attIsWide ? ' style="grid-column:span 2"' : ""}><span style="color:var(--text-muted)">${isKidTab ? esc(OL.stage_label) : esc(EL.attitude)}：</span>${esc(attDetail)}</div>
                 ${isKidTab && ent.parent_name ? `<div style="grid-column:span 2"><span style="color:var(--text-muted)">另一半父母：</span><strong>${esc(ent.parent_name)}</strong></div>` : ""}
                 <div style="grid-column:span 2"><span style="color:var(--text-muted)">${esc(EL.status)}：</span>${fmtField(ent.status, "暂无最新动向")}</div>
                 <div style="grid-column:span 2"><span style="color:var(--text-muted)">${esc(EL.summary)}：</span>${fmtField(ent.summary, "待剧情刻画")}</div>
@@ -1660,8 +1671,8 @@ function renderScenarios() {
               </div>
               <span class="tag ${cat === "主线" ? "gold" : "accent"}">${esc(cat)} · ${acts.length}章</span>
             </div>
-            <div style="font-size:12.5px;color:#cfd2e8;">${esc(sc.summary || "")}</div>
-            <div style="display:flex;flex-direction:column;gap:3px;max-height:145px;overflow-y:auto;background:rgba(12,14,23,0.45);border:1px solid var(--border);border-radius:8px;padding:7px 9px;">
+            <div style="font-size:12.5px;color:var(--text-body);line-height:1.55;">${esc(sc.summary || "")}</div>
+            <div style="display:flex;flex-direction:column;gap:3px;max-height:145px;overflow-y:auto;background:var(--bg-sub);border:1px solid var(--border);border-radius:8px;padding:7px 9px;">
               <div style="font-size:11px;color:var(--accent);font-weight:600;margin-bottom:2px;">章节目录（顺序连载，自动收录沿途登场人物）</div>
               ${acts.map(a => `<div style="font-size:11.5px;color:var(--text-muted);">${esc(a.title)}</div>`).join("")}
             </div>
@@ -1787,16 +1798,16 @@ function renderCharacters() {
                 <div style="font-size:11.5px;color:var(--text-muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${esc(c.personality || "自定义角色卡")}</div>
               </div>
             </div>
-            <div style="font-size:12.5px;color:#cfd2e8;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;">${esc(c.description || "暂无简介")}</div>
+            <div style="font-size:12.5px;color:var(--text-body);line-height:1.55;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;">${esc(c.description || "暂无简介")}</div>
             <div style="display:flex;flex-wrap:wrap;gap:5px;">
               ${(c.tags || []).map(t => `<span class="tag">${esc(t)}</span>`).join("")}
               ${c.has_character_book ? `<span class="tag accent">📖 内嵌世界书</span>` : ""}
             </div>
-            <div id="gprev_${esc(c.id)}" style="font-size:11.5px;color:var(--text-muted);background:rgba(12,14,23,0.45);border:1px solid var(--border);border-radius:8px;padding:6px 8px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">
+            <div id="gprev_${esc(c.id)}" style="font-size:11.5px;color:var(--text-body);line-height:1.5;background:var(--bg-sub);border:1px solid var(--border);border-radius:8px;padding:7px 9px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;">
               「${esc(firstPreview || "默认开场白")}」
             </div>
-            <div style="display:flex;gap:8px;margin-top:auto;padding-top:4px;align-items:center;">
-              <select id="greet_${esc(c.id)}" style="flex:1;min-width:0;" onchange="updateGreetPreview('${escJs(c.id)}', this.value)">${gOpts}</select>
+            <div style="display:flex;gap:6px;margin-top:auto;padding-top:4px;align-items:center;">
+              <select id="greet_${esc(c.id)}" style="flex:1;min-width:84px;" onchange="updateGreetPreview('${escJs(c.id)}', this.value)">${gOpts}</select>
               <button class="btn primary" style="flex-shrink:0;" onclick="startWithChar('${escJs(c.id)}')">▶ 开局</button>
               <button class="btn sm" style="flex-shrink:0;" title="上传本地头像或 AI 一键生成角色头像" onclick="openAvatarStudio('character','${escJs(c.id)}','${escJs(c.name)}','${escJs(c.avatar || "")}')">🎨</button>
               <button class="btn sm" style="flex-shrink:0;" title="导出 SillyTavern V2 PNG 角色卡图片" onclick="exportCharacterPng('${escJs(c.id)}')">🖼️</button>
@@ -1827,14 +1838,14 @@ function renderLorebooks() {
         </span>
       </div>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
-        <div onclick="setLorePreloadMode(false, 'global')" style="cursor:pointer;padding:10px 12px;border-radius:10px;border:1px solid ${!cfgPreload ? "var(--accent)" : "var(--border)"};background:${!cfgPreload ? "rgba(139,124,255,0.12)" : "rgba(12,14,23,0.4)"};transition:border-color 0.15s;">
+        <div onclick="setLorePreloadMode(false, 'global')" style="cursor:pointer;padding:10px 12px;border-radius:10px;border:1px solid ${!cfgPreload ? "var(--accent)" : "var(--border)"};background:${!cfgPreload ? "var(--accent-soft)" : "var(--bg-sub)"};transition:border-color 0.15s;">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
             <strong style="font-size:13px;">🛡️ 精准触发 · 防剧透（默认推荐）</strong>
             ${!cfgPreload ? `<span class="tag green">已启用</span>` : `<span class="tag">点击切换</span>`}
           </div>
           <div style="font-size:11.5px;color:var(--text-muted);line-height:1.55;">仅常驻（Constant）词条进静态缓存；其余词条严格按关键词、次级限定、延迟楼层与冷却动态触发，防悬疑/后期设定剧透，并减少每轮干扰噪声。</div>
         </div>
-        <div onclick="setLorePreloadMode(true, 'global')" style="cursor:pointer;padding:10px 12px;border-radius:10px;border:1px solid ${cfgPreload ? "var(--gold, #eab96d)" : "var(--border)"};background:${cfgPreload ? "rgba(234,185,109,0.12)" : "rgba(12,14,23,0.4)"};transition:border-color 0.15s;">
+        <div onclick="setLorePreloadMode(true, 'global')" style="cursor:pointer;padding:10px 12px;border-radius:10px;border:1px solid ${cfgPreload ? "var(--gold, #eab96d)" : "var(--border)"};background:${cfgPreload ? "rgba(234,185,109,0.12)" : "var(--bg-sub)"};transition:border-color 0.15s;">
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
             <strong style="font-size:13px;">⚡ 全量预载 · 极限省流</strong>
             ${cfgPreload ? `<span class="tag gold">已启用</span>` : `<span class="tag">点击切换</span>`}
@@ -1885,7 +1896,7 @@ function renderLorebooks() {
               </div>
             </div>
             <div style="font-size:11.5px;color:var(--text-muted);margin-bottom:6px;">关键词：${(e.keys || []).length ? esc(e.keys.join(" · ")) : "（无，常驻触发）"}</div>
-            <div style="font-size:12.5px;color:#dadcf0;">${esc(e.content)}</div>
+            <div style="font-size:12.5px;color:var(--text-body);line-height:1.55;">${esc(e.content)}</div>
           </div>
         `).join("")}
       </div>
@@ -1903,6 +1914,7 @@ function renderSettings() {
   body.innerHTML = `
     <div style="display:flex;flex-direction:column;gap:18px;">
       ${typeof renderThemeSettingsCard === "function" ? renderThemeSettingsCard() : ""}
+      ${typeof renderTtsSettingsCard === "function" ? renderTtsSettingsCard() : ""}
       <div>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
           <h3 style="font-size:14px;">👤 玩家人设卡库（可拥有多张人设卡，各自绑定不同世界书与预设）</h3>
@@ -1926,7 +1938,7 @@ function renderSettings() {
                     </div>
                   </div>
                 </div>
-                <div style="font-size:12.5px;color:#cfd2e8;min-height:42px;">${esc(p.description || "暂无简介")}</div>
+                <div style="font-size:12.5px;color:var(--text-body);line-height:1.55;min-height:42px;">${esc(p.description || "暂无简介")}</div>
                 <div style="display:flex;flex-wrap:wrap;gap:5px;">
                   ${boundBooks || `<span class="tag">未绑定世界书</span>`}
                   ${boundPreset}
@@ -1969,7 +1981,7 @@ function renderSettings() {
           <div style="padding:10px 0;border-bottom:1px dashed var(--border);display:flex;justify-content:space-between;align-items:flex-start;gap:12px;">
             <div style="min-width:0;flex:1;">
               <div><strong>${esc(p.name)}</strong> <span class="tag">${esc(p.id)}</span> ${p.custom ? `<span class="tag green">自定义</span>` : ""}</div>
-              ${p.system_instructions ? `<div style="font-size:11.5px;color:#cfd2e8;margin-top:4px;white-space:pre-wrap;">${esc(p.system_instructions)}</div>` : ""}
+              ${p.system_instructions ? `<div style="font-size:11.5px;color:var(--text-body);margin-top:4px;white-space:pre-wrap;">${esc(p.system_instructions)}</div>` : ""}
               ${p.style_guidelines ? `<div style="font-size:12px;color:var(--text-muted);margin-top:3px;white-space:pre-wrap;">${esc(p.style_guidelines)}</div>` : ""}
             </div>
             <div style="display:flex;gap:6px;flex-shrink:0;">
