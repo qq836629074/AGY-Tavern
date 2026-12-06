@@ -495,6 +495,42 @@ class ImageSourcesAndVoicePackTests(unittest.TestCase):
         self.assertIn("罗德岛舰桥灯光柔和", recovered)
         self.assertNotIn("接下来你可以", recovered)
 
+    def test_ssrf_allows_tun_fakeip_dns_while_blocking_private_and_literal_fakeip(self) -> None:
+        from core.image_sources import _validate_public_http_url
+
+        # Literal 198.18.x.x / RFC1918 / loopback URLs remain strictly blocked
+        for bad in (
+            "http://198.18.0.45/pic.png",
+            "https://[fc00::1]/pic.png",
+            "http://192.168.1.10/pic.png",
+            "http://10.0.0.1/pic.png",
+            "http://127.0.0.1:8765/pic.png",
+        ):
+            with self.assertRaises(ValueError):
+                _validate_public_http_url(bad)
+
+        # Public hostname resolving to Clash/Mihomo TUN FakeIP (198.18.0.0/15 or fc00::/18) MUST pass
+        fake_v4 = [(2, 1, 0, "", ("198.18.0.45", 0))]
+        with mock.patch("socket.getaddrinfo", return_value=fake_v4):
+            self.assertEqual(
+                _validate_public_http_url("https://media.prts.wiki/test.png"),
+                "https://media.prts.wiki/test.png",
+            )
+        fake_v6 = [(23, 1, 0, "", ("fc00::1234", 0, 0, 0))]
+        with mock.patch("socket.getaddrinfo", return_value=fake_v6):
+            self.assertEqual(
+                _validate_public_http_url("https://lain.bgm.tv/test.jpg"),
+                "https://lain.bgm.tv/test.jpg",
+            )
+
+        # Public hostname DNS-rebinding to real RFC1918 / loopback / metadata MUST still be blocked
+        for bad_ip in ("127.0.0.1", "10.0.0.5", "172.16.0.2", "192.168.31.1", "169.254.169.254", "fd00::1"):
+            fam = 23 if ":" in bad_ip else 2
+            addr = (bad_ip, 0, 0, 0) if ":" in bad_ip else (bad_ip, 0)
+            with mock.patch("socket.getaddrinfo", return_value=[(fam, 1, 0, "", addr)]):
+                with self.assertRaises(ValueError):
+                    _validate_public_http_url("https://evil.example.com/pic.png")
+
 
 if __name__ == "__main__":
     unittest.main()

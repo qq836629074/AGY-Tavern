@@ -30,15 +30,32 @@ if TYPE_CHECKING:
     from .session import TavernStore
 
 
-def _is_blocked_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    return bool(
-        ip_obj.is_private
-        or ip_obj.is_loopback
+# RFC 2544 benchmarking range (198.18.0.0/15) and Clash/Mihomo IPv6 FakeIP range (fc00::/18)
+# are used by local TUN/FakeIP proxy clients (Clash, Mihomo, sing-box, v2rayN) for DNS answers
+# of public domains. Allow them ONLY when returned by DNS for a public hostname, while strictly
+# blocking literal private/FakeIP URLs and all loopback/RFC1918/link-local/metadata addresses.
+_DNS_FAKEIP_NETS = (
+    ipaddress.ip_network("198.18.0.0/15"),
+    ipaddress.ip_network("fc00::/18"),
+)
+
+
+def _is_blocked_ip(
+    ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_dns_fakeip: bool = False,
+) -> bool:
+    if (
+        ip_obj.is_loopback
         or ip_obj.is_link_local
         or ip_obj.is_multicast
         or ip_obj.is_reserved
         or ip_obj.is_unspecified
-    )
+    ):
+        return True
+    if allow_dns_fakeip and any(ip_obj in net for net in _DNS_FAKEIP_NETS):
+        return False
+    return bool(ip_obj.is_private)
 
 
 def _validate_public_http_url(url: str) -> str:
@@ -52,7 +69,7 @@ def _validate_public_http_url(url: str) -> str:
         raise ValueError("拒绝访问本地/内网地址")
     try:
         ip_lit = ipaddress.ip_address(host)
-        if _is_blocked_ip(ip_lit):
+        if _is_blocked_ip(ip_lit, allow_dns_fakeip=False):
             raise ValueError("拒绝访问本地或局域网私有 IP 地址")
         return u
     except ValueError as exc:
@@ -66,7 +83,7 @@ def _validate_public_http_url(url: str) -> str:
                 ip_resolved = ipaddress.ip_address(addr_str.split("%", 1)[0])
             except ValueError:
                 continue
-            if _is_blocked_ip(ip_resolved):
+            if _is_blocked_ip(ip_resolved, allow_dns_fakeip=True):
                 raise ValueError("目标域名解析到内网/本地地址，已拦截")
     except socket.gaierror:
         pass
