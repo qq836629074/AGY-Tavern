@@ -2664,9 +2664,6 @@ html.has-custom-bg .msg-card.user {
   border: 1px solid var(--border-strong, var(--border));
   border-radius: 16px;
   padding: 18px 20px;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
 }
 .av-modal-head {
@@ -2675,7 +2672,11 @@ html.has-custom-bg .msg-card.user {
   justify-content: space-between;
   gap: 12px;
   padding-bottom: 10px;
+  margin-bottom: 10px;
   border-bottom: 1px solid var(--border);
+}
+.av-modal-head > :last-child {
+  flex-shrink: 0;
 }
 .av-modal-head h3 {
   margin: 0;
@@ -2683,6 +2684,14 @@ html.has-custom-bg .msg-card.user {
 }
 #updateModal {
   z-index: 1280;
+}
+#updateModal .av-modal-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+#updateModal .av-modal-head {
+  margin-bottom: 0;
 }
 
 
@@ -3614,6 +3623,7 @@ html.has-custom-bg .msg-card.user {
 .mp-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  align-content: start;
   gap: 10px;
   max-height: 54vh;
   overflow-y: auto;
@@ -3647,6 +3657,7 @@ html.has-custom-bg .msg-card.user {
 .mp-thumb-wrap {
   position: relative;
   height: 196px;
+  flex-shrink: 0;
   background: repeating-conic-gradient(#1f2233 0% 25%, #181a28 0% 50%) 50% / 16px 16px;
   display: flex;
   align-items: center;
