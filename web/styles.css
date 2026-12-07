@@ -3706,7 +3706,9 @@ html.has-custom-bg .msg-card.user {
 .mp-item-actions .btn {
   flex: 1;
   justify-content: center;
-  font-size: 11.5px;
+  white-space: nowrap;
+  padding: 5px 4px;
+  font-size: 11px;
 }
 
 /* Interactive Cropper Modal */

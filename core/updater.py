@@ -15,7 +15,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Sequence
 
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.4.1"
 GITHUB_REPO = "qq836629074/AGY-Tavern"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 MAX_UPDATE_ZIP_BYTES = 80 * 1024 * 1024

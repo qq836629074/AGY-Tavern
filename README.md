@@ -8,10 +8,10 @@
 
 *纯 Python 3.10+ 标准库 + 原生 HTML/CSS/JS · 免安装开箱即玩 · 100% 隐私留存本机*
 
-[![Version](https://img.shields.io/badge/Release-v0.4.0-7c5cff?style=for-the-badge)](https://github.com/qq836629074/AGY-Tavern/releases)
+[![Version](https://img.shields.io/badge/Release-v0.4.1-7c5cff?style=for-the-badge)](https://github.com/qq836629074/AGY-Tavern/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B%20Stdlib%20Only-3776ab?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero-00c896?style=for-the-badge)](#-为什么选择-agy-tavern)
-[![Tests](https://img.shields.io/badge/Unit%20Tests-80%2F80%20Passing-2ea44f?style=for-the-badge)](#-运行单元测试)
+[![Tests](https://img.shields.io/badge/Unit%20Tests-81%2F81%20Passing-2ea44f?style=for-the-badge)](#-运行单元测试)
 [![License](https://img.shields.io/badge/License-MIT-f5a623?style=for-the-badge)](LICENSE)
 
 [✨ 视觉特性](#-视觉与玩法一览) · [🆕 v0.4.0 更新](#-v040-重磅新特性) · [🚀 30秒开玩](#-快速开始) · [🌌 CLI 协同](#-antigravity-协同-cli) · [🧪 单元测试](#-运行单元测试)
@@ -33,7 +33,7 @@
 | **🪶 极致零依赖** | 纯 Python 标准库 + 原生前端，无需 `pip install` / Node / Docker；Windows 裸机双击 `.bat` 自动拉取绿色便携 Python（SHA-256 校验） |
 | **💰 真·Prefix Caching** | `system_prompt` 永久静态，动态状态 / 世界书 / 记忆严格尾部挂载，实测 DeepSeek / Claude / OpenAI / Gemini 缓存命中率 **97.7%–98.1%** |
 | **🔒 100% 本地隐私** | 所有存档、角色卡、世界书、头像壁纸与 API Key 均留在本地，GitHub 一键热更新严格跳过用户数据零覆盖 |
-| **🛡️ 80 项安全与回归单测** | 覆盖热更新白名单与符号链接拦截、图源代理 SSRF 防护、Zip-Slip/Zip-Bomb 防御、多格式头像与世界线包完整回归 |
+| **🛡️ 81 项安全与回归单测** | 覆盖热更新白名单与符号链接拦截、图源代理 SSRF 防护（兼容 TUN/FakeIP）、Zip-Slip/Zip-Bomb 防御、多格式头像与世界线包完整回归 |
 
 ---
 
@@ -88,7 +88,7 @@
 ## 🚀 快速开始
 
 ### 方式一：下载 Windows 便携压缩包（推荐新手，免装 Python）
-1. 前往本仓库右侧 **[Releases](https://github.com/qq836629074/AGY-Tavern/releases)** 下载最新版 `AGY-Tavern_v0.4.0_Windows.zip` 并解压到任意文件夹。
+1. 前往本仓库右侧 **[Releases](https://github.com/qq836629074/AGY-Tavern/releases)** 下载最新版 `AGY-Tavern_v0.4.1_Windows.zip` 并解压到任意文件夹。
 2. 双击 **`启动酒馆网页.bat`**（即使电脑未安装 Python，也会自动从国内镜像下载约 10.6 MB 绿色便携版 Python 3.12.8 并完成 SHA-256 校验，免安装零污染）。
 3. 浏览器自动打开 `http://127.0.0.1:8765`，按 30 秒新手引导在 **🔌 API 接入** 填入自己的 API Key 即可开玩！
 

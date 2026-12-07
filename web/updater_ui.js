@@ -22,7 +22,7 @@
     if (typeof STATE !== "undefined" && STATE && STATE.app_version) {
       return String(STATE.app_version);
     }
-    return "0.4.0";
+    return "0.4.1";
   }
 
   function _syncUpdateBadges() {
