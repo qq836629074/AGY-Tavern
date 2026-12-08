@@ -32,6 +32,8 @@ const COPILOT_TOOL_LABELS = {
   save_preset: "创建/更新文风预设",
   delete_preset: "删除文风预设",
   distill_novel: "API 蒸馏小说章节",
+  auto_populate_visuals: "自动搜索立绘与场景配图",
+  customize_inspector: "自定义右栏布局与快捷按钮",
 };
 
 function syncCopilotVisibility() {

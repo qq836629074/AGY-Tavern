@@ -794,213 +794,262 @@ function renderInspector(opts = {}) {
     </label>`;
   }).join("");
 
-  ins.innerHTML = `
-    <div class="panel-box">
-      <div class="portrait-hero">
-        ${portrait}
-        <div>
-          <div style="font-weight:700;font-size:15px;">${esc(sess.character_name)}</div>
-          <div style="font-size:12px;color:var(--text-muted);">${esc(sess.active_branch)} · 第 ${sess.current_floor} 楼</div>
-        </div>
+  const layout = typeof getInspectorLayout === "function"
+    ? getInspectorLayout()
+    : { order: ["hero", "quick_actions", "scenario", "cast", "state", "thought", "inventory", "lorebooks", "memory", "codex", "saves"], hidden: [], custom_buttons: [] };
+  const hiddenSet = new Set(layout.hidden || []);
+  const catalogMap = Object.fromEntries(((DATA && DATA.inspector_catalog) || []).map(x => [x.id, x.label]));
+
+  const panels = {};
+
+  panels.hero = `
+    <div class="portrait-hero">
+      ${portrait}
+      <div>
+        <div style="font-weight:700;font-size:15px;">${esc(sess.character_name)}</div>
+        <div style="font-size:12px;color:var(--text-muted);">${esc(sess.active_branch)} · 第 ${sess.current_floor} 楼</div>
       </div>
-      ${heroAffHtml}
     </div>
+    ${heroAffHtml}
+  `;
 
-    ${sess.scenario ? (() => {
-      const sc = sess.scenario;
-      const clk = sc.clock || null;
-      const pct = clk && clk.max ? Math.max(0, Math.min(100, Math.round((Number(clk.current) / Number(clk.max)) * 100))) : 0;
-      const acts = sc.acts || [];
-      const grNovel = sess.chapter_grounding_novel || "";
-      const grLevel = sess.chapter_grounding || "full";
-      const syncAvail = Number(sess.scenario_sync_available || 0);
-      return `
-        <div class="panel-box" style="border-color:rgba(155,135,245,0.45);">
-          <h3><span>📜 当前剧本：${esc(sc.name)}</span></h3>
-          ${grNovel ? `
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;padding:5px 8px;border-radius:8px;background:rgba(155,135,245,0.08);border:1px solid var(--border);font-size:11.5px;">
-              <span title="每进入新幕的首轮一次性载入当前幕原著正文，同幕后续轮次自动走前缀缓存不重复计费" style="color:var(--text-muted);white-space:nowrap;flex-shrink:0;">📖 原著细节</span>
-              <select style="padding:2px 6px;font-size:11px;min-width:0;max-width:165px;" onchange="setChapterGrounding(this.value)">
-                <option value="full" ${grLevel === "full" ? "selected" : ""}>整幕原文 (推荐·幕首一次)</option>
-                <option value="rich" ${grLevel === "rich" ? "selected" : ""}>丰富 (~6000字)</option>
-                <option value="compact" ${grLevel === "compact" ? "selected" : ""}>精简 (~3000字)</option>
-                <option value="off" ${grLevel === "off" ? "selected" : ""}>关闭 (0字)</option>
-              </select>
-            </div>
-          ` : ""}
-          ${syncAvail > 0 ? `
-            <div style="margin-bottom:8px;">
-              <button class="btn sm primary" style="width:100%;" onclick="syncSessionScenarioActs()">🔄 同步新增的 ${syncAvail} 幕剧本（保留当前进度）</button>
-            </div>
-          ` : ""}
-          ${clk && clk.label ? `
-            <div style="margin-bottom:8px;">
-              <div style="display:flex;justify-content:space-between;font-size:11.5px;">
-                <span style="color:var(--gold);">⏳ ${esc(clk.label)}</span>
-                <strong>${esc(clk.current)} / ${esc(clk.max)} ${esc(clk.unit || "")}</strong>
-              </div>
-              <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:linear-gradient(90deg,#eab96d,#f26d7d);"></div></div>
-            </div>
-          ` : ""}
-          <div style="display:flex;flex-direction:column;gap:5px;max-height:260px;overflow-y:auto;padding-right:2px;">
-            ${acts.map(a => {
-              const stIcon = a.status === "done" ? "✅" : (a.status === "active" ? "▶" : "○");
-              const stStyle = a.status === "active"
-                ? "background:rgba(155,135,245,0.16);border:1px solid var(--accent);color:var(--text);"
-                : (a.status === "done" ? "opacity:0.65;text-decoration:line-through;color:var(--text-muted);" : "color:var(--text-muted);");
-              return `
-                <div style="padding:5px 7px;border-radius:7px;font-size:11.5px;${stStyle}">
-                  <div><strong>${stIcon} ${esc(a.title)}</strong></div>
-                  ${a.status === "active" && a.goal ? `<div style="font-size:11px;color:var(--text-body);margin-top:2px;">目标：${esc(a.goal)}</div>` : ""}
-                </div>
-              `;
-            }).join("")}
-          </div>
-        </div>
-      `;
-    })() : ""}
+  panels.quick_actions = typeof renderQuickActionsPanelHtml === "function"
+    ? renderQuickActionsPanelHtml(layout)
+    : "";
 
-    <div class="panel-box">
-      <h3><span>🎭 同台角色（群聊卡槽 · ${(sess.cast_members || []).length}）</span></h3>
-      <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;">
-        ${(sess.cast_members || []).map(cm => `
-          <span class="tag ${cm.primary ? "gold" : "accent"}" style="display:inline-flex;align-items:center;gap:4px;">
-            ${cm.primary ? "★" : "✦"} ${esc(cm.name)}
-            ${cm.primary ? "" : `<button style="background:none;border:none;color:var(--red);cursor:pointer;font-size:11px;" title="移出群聊" onclick="removeCast('${escJs(cm.id)}')">✕</button>`}
-          </span>
-        `).join("")}
-      </div>
-      ${(DATA.characters || []).filter(c => !(sess.cast_ids || []).includes(c.id)).length ? `
-        <div style="display:flex;gap:5px;">
-          <select id="addCastSel" style="flex:1;padding:4px 6px;font-size:12px;">
-            ${(DATA.characters || []).filter(c => !(sess.cast_ids || []).includes(c.id)).map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("")}
+  panels.scenario = sess.scenario ? (() => {
+    const sc = sess.scenario;
+    const clk = sc.clock || null;
+    const pct = clk && clk.max ? Math.max(0, Math.min(100, Math.round((Number(clk.current) / Number(clk.max)) * 100))) : 0;
+    const acts = sc.acts || [];
+    const grNovel = sess.chapter_grounding_novel || "";
+    const grLevel = sess.chapter_grounding || "full";
+    const syncAvail = Number(sess.scenario_sync_available || 0);
+    return `
+      <h3><span>📜 当前剧本：${esc(sc.name)}</span></h3>
+      ${grNovel ? `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;padding:5px 8px;border-radius:8px;background:rgba(155,135,245,0.08);border:1px solid var(--border);font-size:11.5px;">
+          <span title="每进入新幕的首轮一次性载入当前幕原著正文，同幕后续轮次自动走前缀缓存不重复计费" style="color:var(--text-muted);white-space:nowrap;flex-shrink:0;">📖 原著细节</span>
+          <select style="padding:2px 6px;font-size:11px;min-width:0;max-width:165px;" onchange="setChapterGrounding(this.value)">
+            <option value="full" ${grLevel === "full" ? "selected" : ""}>整幕原文 (推荐·幕首一次)</option>
+            <option value="rich" ${grLevel === "rich" ? "selected" : ""}>丰富 (~6000字)</option>
+            <option value="compact" ${grLevel === "compact" ? "selected" : ""}>精简 (~3000字)</option>
+            <option value="off" ${grLevel === "off" ? "selected" : ""}>关闭 (0字)</option>
           </select>
-          <button class="btn sm primary" onclick="addCast()">＋ 入场</button>
         </div>
-      ` : `<div style="font-size:11px;color:var(--text-muted);">导入或新建更多角色卡后即可一键拉入同台群聊</div>`}
-    </div>
-
-    <div class="panel-box">
-      <h3><span>🌍 实时场景与状态</span></h3>
-      <div class="stat-grid">
-        <div class="stat-cell"><small>🕒 时间</small>${esc(st.time || "未知")}</div>
-        <div class="stat-cell"><small>🌤 天气</small>${esc(st.weather || "微风")}</div>
-        <div class="stat-cell" style="grid-column:span 2"><small>📍 地点</small>${esc(st.location || "未知")}</div>
-        <div class="stat-cell"><small>💫 心情</small>${esc(st.mood || "平静")}</div>
-        <div class="stat-cell"><small>👗 着装</small>${esc(st.outfit || "日常")}</div>
-        ${Object.entries(custom).map(([k, v]) => `<div class="stat-cell" style="grid-column:span 2"><small>✦ ${esc(k)}</small>${esc(v)}</div>`).join("")}
-      </div>
-    </div>
-
-    <div class="panel-box">
-      <h3>
-        <span>💭 角色隐藏心声</span>
-        <button class="btn sm" onclick="SHOW_THOUGHT=!SHOW_THOUGHT;renderInspector()">${SHOW_THOUGHT ? "隐藏" : "展开"}</button>
-      </h3>
-      ${SHOW_THOUGHT ? `<div class="thought-box">「${esc(st.inner_thought || "……")}」</div>` : `<div style="font-size:12px;color:var(--text-muted);">已折叠，点击展开偷看心声</div>`}
-    </div>
-
-    <div class="panel-box">
-      <h3><span>🎒 物品栏 (${inv.length})</span></h3>
-      <div style="display:flex;flex-wrap:wrap;gap:6px;">
-        ${inv.length ? inv.map(i => `<span class="tag gold">${esc(i)}</span>`).join("") : `<span style="font-size:12px;color:var(--text-muted);">空空如也</span>`}
-      </div>
-    </div>
-
-    <div class="panel-box">
-      <h3><span>📖 挂载世界书</span></h3>
-      ${sess.character_book ? `<div class="tag accent" style="margin-bottom:6px;display:inline-block;">✦ 角色卡内置书：${esc(sess.character_book.name)}</div>` : ""}
-      ${bookCheckboxes || `<div style="font-size:12px;color:var(--text-muted);">暂无独立世界书</div>`}
-      ${lore.length ? `<div style="margin-top:8px;font-size:11px;color:var(--text-muted);">本楼触发：${lore.map(x => `「${esc(x)}」`).join(" ")}</div>` : ""}
-    </div>
-
-    <div class="panel-box">
-      <h3><span>🧠 长期记忆与别名回捞</span></h3>
-      ${sess.memory_summary ? `<div style="font-size:12px;color:var(--text-body);margin-bottom:6px;">${esc(sess.memory_summary)}</div>` : `<div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">每 10 楼自动沉淀剧情摘要</div>`}
-      ${(sess.key_facts || []).length ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px;">${sess.key_facts.map(f => {
-        const txt = typeof f === "string" ? f : f.text;
-        const badge = typeof f === "string" ? "✦" : (f.pinned ? "📌" : `★${f.importance ?? 4}`);
-        const cls = (typeof f === "object" && (f.pinned || (f.importance ?? 4) >= 4)) ? "green" : "";
-        return `<span class="tag ${cls}">${badge} ${esc(txt)}</span>`;
-      }).join("")}</div>` : ""}
-      <div style="display:flex;gap:5px;">
-        <input id="memRecallInput" type="text" style="flex:1;padding:4px 8px;font-size:12px;" placeholder="检索历史原文（支持别名）..." />
-        <button class="btn sm" onclick="runMemoryRecall()">回捞</button>
-      </div>
-      <div id="memRecallResult" style="margin-top:6px;"></div>
-    </div>
-
-    <div class="panel-box">
-      <h3 style="gap:8px;align-items:center;">
-        <span style="white-space:nowrap;">🧭 角色图鉴</span>
-        <button class="btn sm primary" style="white-space:nowrap;flex-shrink:0;" onclick="switchTab('codex')">完整图鉴 ↗</button>
-      </h3>
-      ${(() => {
-        const allEnt = sess.entities || [];
-        const comps = allEnt.filter(e => e.tier === "companion");
-        const kids = allEnt.filter(e => e.tier === "offspring");
-        const chars = allEnt.filter(e => e.tier !== "companion" && e.tier !== "offspring");
-        const countBar = `
-          <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;">
-            <span class="tag" style="color:var(--pink);cursor:pointer;" onclick="openCodexAt('companions')">💞 伙伴 ${comps.length}</span>
-            <span class="tag gold" style="cursor:pointer;" onclick="openCodexAt('offspring')">👶 子嗣 ${kids.length}</span>
-            <span class="tag accent" style="cursor:pointer;" onclick="openCodexAt('characters')">👥 角色 ${chars.length}</span>
+      ` : ""}
+      ${syncAvail > 0 ? `
+        <div style="margin-bottom:8px;">
+          <button class="btn sm primary" style="width:100%;" onclick="syncSessionScenarioActs()">🔄 同步新增的 ${syncAvail} 幕剧本（保留当前进度）</button>
+        </div>
+      ` : ""}
+      ${clk && clk.label ? `
+        <div style="margin-bottom:8px;">
+          <div style="display:flex;justify-content:space-between;font-size:11.5px;">
+            <span style="color:var(--gold);">⏳ ${esc(clk.label)}</span>
+            <strong>${esc(clk.current)} / ${esc(clk.max)} ${esc(clk.unit || "")}</strong>
           </div>
-        `;
-        if (!allEnt.length) {
-          return `${countBar}<div style="font-size:11.5px;color:var(--text-muted);line-height:1.5;">初遇角色自动进入【角色栏】；仅与核心人物建立深度亲密/核心搭档关系（或手动点击）才会晋升【伙伴栏】，宁缺毋滥！</div>`;
-        }
-        const renderMini = (ent, mode) => {
-          const isComp = mode === "companion";
-          const isKid = mode === "offspring";
-          const isMarried = Boolean(ent.relations && ent.relations.married);
-          const affVal = ent.affection != null ? Number(ent.affection) : (isComp ? 65 : 40);
-          const attText = isKid
-            ? (ent.age_stage || "幼年期")
-            : (isComp ? ((ent.relations && ent.relations.bond) || ent.attitude || "伙伴") : (ent.attitude || "初识"));
-          const subLine = isKid
-            ? (ent.parent_name ? `与${ent.parent_name}之子` : "家族子嗣")
-            : [ent.role, ent.status].filter(Boolean).join(" · ");
+          <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:linear-gradient(90deg,#eab96d,#f26d7d);"></div></div>
+        </div>
+      ` : ""}
+      <div style="display:flex;flex-direction:column;gap:5px;max-height:260px;overflow-y:auto;padding-right:2px;">
+        ${acts.map(a => {
+          const stIcon = a.status === "done" ? "✅" : (a.status === "active" ? "▶" : "○");
+          const stStyle = a.status === "active"
+            ? "background:rgba(155,135,245,0.16);border:1px solid var(--accent);color:var(--text);"
+            : (a.status === "done" ? "opacity:0.65;text-decoration:line-through;color:var(--text-muted);" : "color:var(--text-muted);");
           return `
-            <div style="padding:7px 9px;margin-top:6px;border-radius:9px;background:var(--bg-sub);border:1px solid ${isMarried ? "rgba(234,185,109,0.38)" : (isComp ? "rgba(242,109,157,0.3)" : "var(--border)")};font-size:11.5px;">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
-                <div style="display:flex;align-items:center;gap:5px;min-width:0;overflow:hidden;">
-                  <strong style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${isKid ? "👶" : (isMarried ? "💍" : (isComp ? "💞" : "👤"))} ${esc(ent.name)}</strong>
-                  ${!isKid ? `<span class="tag" style="padding:1px 6px;font-size:10px;color:var(--pink);flex-shrink:0;">💖${affVal}</span>` : `<span class="tag gold" style="padding:1px 6px;font-size:10px;flex-shrink:0;">${esc(attText)}</span>`}
-                </div>
-                ${isKid
-                  ? `<button class="btn sm" style="padding:2px 7px;font-size:10.5px;white-space:nowrap;flex-shrink:0;" onclick="openCodexAt('offspring')">查看</button>`
-                  : (isComp
-                    ? `<button class="btn sm" style="padding:2px 7px;font-size:10.5px;white-space:nowrap;flex-shrink:0;" onclick="openCodexAt('companions')">详情</button>`
-                    : `<button class="btn sm" style="padding:2px 7px;font-size:10.5px;white-space:nowrap;flex-shrink:0;" title="手动晋升至伙伴栏" onclick="changeEntityTier('${escJs(ent.id)}','companion')">💞 升伙伴</button>`)}
-              </div>
-              ${!isKid ? `<div title="${esc(attText)}" style="color:var(--accent);font-size:11px;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">态度：${esc(attText)}</div>` : ""}
-              ${subLine ? `<div title="${esc(subLine)}" style="color:var(--text-muted);font-size:11px;margin-top:2px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:1.45;">${esc(subLine)}</div>` : ""}
+            <div style="padding:5px 7px;border-radius:7px;font-size:11.5px;${stStyle}">
+              <div><strong>${stIcon} ${esc(a.title)}</strong></div>
+              ${a.status === "active" && a.goal ? `<div style="font-size:11px;color:var(--text-body);margin-top:2px;">目标：${esc(a.goal)}</div>` : ""}
             </div>
           `;
-        };
-        return `
-          ${countBar}
-          ${comps.length ? `<div style="font-size:11px;color:var(--pink);font-weight:700;margin-top:4px;">💞 伙伴栏 (${comps.length})</div>${comps.map(e => renderMini(e, "companion")).join("")}` : ""}
-          ${kids.length ? `<div style="font-size:11px;color:var(--gold);font-weight:700;margin-top:8px;">👶 子嗣栏 (${kids.length})</div>${kids.map(e => renderMini(e, "offspring")).join("")}` : ""}
-          ${chars.length ? `<div style="font-size:11px;color:var(--accent);font-weight:700;margin-top:8px;">👥 角色栏 (${chars.length})</div>${chars.map(e => renderMini(e, "character")).join("")}` : ""}
-        `;
-      })()}
-    </div>
+        }).join("")}
+      </div>
+    `;
+  })() : "";
 
-    <div class="panel-box">
-      <h3><span>💾 SL 存档槽位 (${saves.length})</span></h3>
-      ${saves.length ? saves.map(sv => `
-        <div style="display:flex;justify-content:space-between;align-items:center;padding:5px 0;border-bottom:1px dashed var(--border);font-size:12px;">
-          <div>
-            <strong>${esc(sv.slot)}</strong> <span class="tag">F${sv.floor}</span>
-            <div style="font-size:11px;color:var(--text-muted);">${esc(sv.note || sv.saved_at)}</div>
-          </div>
-          <button class="btn sm" onclick="loadSlot('${escJs(sv.slot)}')">读档</button>
-        </div>
-      `).join("") : `<div style="font-size:12px;color:var(--text-muted);">暂无命名存档</div>`}
+  panels.cast = `
+    <h3><span>🎭 同台角色（群聊卡槽 · ${(sess.cast_members || []).length}）</span></h3>
+    <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;">
+      ${(sess.cast_members || []).map(cm => `
+        <span class="tag ${cm.primary ? "gold" : "accent"}" style="display:inline-flex;align-items:center;gap:4px;">
+          ${cm.primary ? "★" : "✦"} ${esc(cm.name)}
+          ${cm.primary ? "" : `<button style="background:none;border:none;color:var(--red);cursor:pointer;font-size:11px;" title="移出群聊" onclick="removeCast('${escJs(cm.id)}')">✕</button>`}
+        </span>
+      `).join("")}
+    </div>
+    ${(DATA.characters || []).filter(c => !(sess.cast_ids || []).includes(c.id)).length ? `
+      <div style="display:flex;gap:5px;">
+        <select id="addCastSel" style="flex:1;padding:4px 6px;font-size:12px;">
+          ${(DATA.characters || []).filter(c => !(sess.cast_ids || []).includes(c.id)).map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("")}
+        </select>
+        <button class="btn sm primary" onclick="addCast()">＋ 入场</button>
+      </div>
+    ` : `<div style="font-size:11px;color:var(--text-muted);">导入或新建更多角色卡后即可一键拉入同台群聊</div>`}
+  `;
+
+  panels.state = `
+    <h3>
+      <span>🌍 实时场景与状态</span>
+      <button type="button" class="btn sm" style="padding:2px 7px;font-size:11px;" title="手动修改状态或自定义字段（如余额/属性）" onclick="openStateEditModal()">✎ 编辑</button>
+    </h3>
+    <div class="stat-grid">
+      <div class="stat-cell"><small>🕒 时间</small>${esc(st.time || "未知")}</div>
+      <div class="stat-cell"><small>🌤 天气</small>${esc(st.weather || "微风")}</div>
+      <div class="stat-cell" style="grid-column:span 2"><small>📍 地点</small>${esc(st.location || "未知")}</div>
+      <div class="stat-cell"><small>💫 心情</small>${esc(st.mood || "平静")}</div>
+      <div class="stat-cell"><small>👗 着装</small>${esc(st.outfit || "日常")}</div>
+      ${Object.entries(custom).map(([k, v]) => `<div class="stat-cell" style="grid-column:span 2"><small>✦ ${esc(k)}</small>${esc(v)}</div>`).join("")}
     </div>
   `;
+
+  panels.thought = `
+    <h3>
+      <span>💭 角色隐藏心声</span>
+      <button class="btn sm" onclick="SHOW_THOUGHT=!SHOW_THOUGHT;renderInspector()">${SHOW_THOUGHT ? "隐藏" : "展开"}</button>
+    </h3>
+    ${SHOW_THOUGHT ? `<div class="thought-box">「${esc(st.inner_thought || "……")}」</div>` : `<div style="font-size:12px;color:var(--text-muted);">已折叠，点击展开偷看心声</div>`}
+  `;
+
+  panels.inventory = `
+    <h3><span>🎒 物品栏 (${inv.length})</span></h3>
+    <div style="display:flex;flex-wrap:wrap;gap:6px;">
+      ${inv.length ? inv.map(i => `<span class="tag gold">${esc(i)}</span>`).join("") : `<span style="font-size:12px;color:var(--text-muted);">空空如也</span>`}
+    </div>
+  `;
+
+  panels.lorebooks = `
+    <h3><span>📖 挂载世界书</span></h3>
+    ${sess.character_book ? `<div class="tag accent" style="margin-bottom:6px;display:inline-block;">✦ 角色卡内置书：${esc(sess.character_book.name)}</div>` : ""}
+    ${bookCheckboxes || `<div style="font-size:12px;color:var(--text-muted);">暂无独立世界书</div>`}
+    ${lore.length ? `<div style="margin-top:8px;font-size:11px;color:var(--text-muted);">本楼触发：${lore.map(x => `「${esc(x)}」`).join(" ")}</div>` : ""}
+  `;
+
+  const billingHtml = typeof renderSessionBillingBox === "function" ? renderSessionBillingBox(sess) : "";
+  const memBadges = [
+    sess.summary_stale ? `<span class="tag gold" title="回溯后摘要已标记待刷新，下一轮会自动重新归档">⚠ 摘要待刷新</span>` : "",
+    Number(sess.quarantined_facts_count || 0) > 0 ? `<span class="tag" title="已自动隔离 ${sess.quarantined_facts_count} 条其他时间线的未来事实，防止回溯串线">🛡 隔离 ${sess.quarantined_facts_count}</span>` : "",
+  ].filter(Boolean).join(" ");
+
+  panels.memory = `
+    <h3>
+      <span>🧠 长期记忆与账单</span>
+      ${memBadges ? `<span style="display:inline-flex;gap:4px;">${memBadges}</span>` : ""}
+    </h3>
+    ${billingHtml}
+    ${sess.memory_summary ? `<div style="font-size:12px;color:var(--text-body);margin-bottom:6px;white-space:pre-wrap;">${esc(sess.memory_summary)}</div>` : `<div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">超出上下文窗口时自动沉淀 600~1100 字长期摘要</div>`}
+    ${(sess.key_facts || []).length ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px;">${sess.key_facts.map(f => {
+      const txt = typeof f === "string" ? f : f.text;
+      const badge = typeof f === "string" ? "✦" : (f.pinned ? "📌" : `★${f.importance ?? 4}`);
+      const cls = (typeof f === "object" && (f.pinned || (f.importance ?? 4) >= 4)) ? "green" : "";
+      return `<span class="tag ${cls}">${badge} ${esc(txt)}</span>`;
+    }).join("")}</div>` : ""}
+    <div style="display:flex;gap:5px;">
+      <input id="memRecallInput" type="text" style="flex:1;padding:4px 8px;font-size:12px;" placeholder="检索历史原文（支持别名）..." />
+      <button class="btn sm" onclick="runMemoryRecall()">回捞</button>
+    </div>
+    <div id="memRecallResult" style="margin-top:6px;"></div>
+  `;
+
+  panels.codex = `
+    <h3 style="gap:8px;align-items:center;">
+      <span style="white-space:nowrap;">🧭 角色图鉴</span>
+      <button class="btn sm primary" style="white-space:nowrap;flex-shrink:0;" onclick="switchTab('codex')">完整图鉴 ↗</button>
+    </h3>
+    ${(() => {
+      const allEnt = sess.entities || [];
+      const comps = allEnt.filter(e => e.tier === "companion");
+      const kids = allEnt.filter(e => e.tier === "offspring");
+      const chars = allEnt.filter(e => e.tier !== "companion" && e.tier !== "offspring");
+      const countBar = `
+        <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px;">
+          <span class="tag" style="color:var(--pink);cursor:pointer;" onclick="openCodexAt('companions')">💞 伙伴 ${comps.length}</span>
+          <span class="tag gold" style="cursor:pointer;" onclick="openCodexAt('offspring')">👶 子嗣 ${kids.length}</span>
+          <span class="tag accent" style="cursor:pointer;" onclick="openCodexAt('characters')">👥 角色 ${chars.length}</span>
+        </div>
+      `;
+      if (!allEnt.length) {
+        return `${countBar}<div style="font-size:11.5px;color:var(--text-muted);line-height:1.5;">初遇角色自动进入【角色栏】；仅与核心人物建立深度亲密/核心搭档关系（或手动点击）才会晋升【伙伴栏】，宁缺毋滥！</div>`;
+      }
+      const renderMini = (ent, mode) => {
+        const isComp = mode === "companion";
+        const isKid = mode === "offspring";
+        const isMarried = Boolean(ent.relations && ent.relations.married);
+        const affVal = ent.affection != null ? Number(ent.affection) : (isComp ? 65 : 40);
+        const attText = isKid
+          ? (ent.age_stage || "幼年期")
+          : (isComp ? ((ent.relations && ent.relations.bond) || ent.attitude || "伙伴") : (ent.attitude || "初识"));
+        const subLine = isKid
+          ? (ent.parent_name ? `与${ent.parent_name}之子` : "家族子嗣")
+          : [ent.role, ent.status].filter(Boolean).join(" · ");
+        return `
+          <div style="padding:7px 9px;margin-top:6px;border-radius:9px;background:var(--bg-sub);border:1px solid ${isMarried ? "rgba(234,185,109,0.38)" : (isComp ? "rgba(242,109,157,0.3)" : "var(--border)")};font-size:11.5px;">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+              <div style="display:flex;align-items:center;gap:5px;min-width:0;overflow:hidden;">
+                <strong style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${isKid ? "👶" : (isMarried ? "💍" : (isComp ? "💞" : "👤"))} ${esc(ent.name)}</strong>
+                ${!isKid ? `<span class="tag" style="padding:1px 6px;font-size:10px;color:var(--pink);flex-shrink:0;">💖${affVal}</span>` : `<span class="tag gold" style="padding:1px 6px;font-size:10px;flex-shrink:0;">${esc(attText)}</span>`}
+              </div>
+              ${isKid
+                ? `<button class="btn sm" style="padding:2px 7px;font-size:10.5px;white-space:nowrap;flex-shrink:0;" onclick="openCodexAt('offspring')">查看</button>`
+                : (isComp
+                  ? `<button class="btn sm" style="padding:2px 7px;font-size:10.5px;white-space:nowrap;flex-shrink:0;" onclick="openCodexAt('companions')">详情</button>`
+                  : `<button class="btn sm" style="padding:2px 7px;font-size:10.5px;white-space:nowrap;flex-shrink:0;" title="手动晋升至伙伴栏" onclick="changeEntityTier('${escJs(ent.id)}','companion')">💞 升伙伴</button>`)}
+            </div>
+            ${!isKid ? `<div title="${esc(attText)}" style="color:var(--accent);font-size:11px;margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">态度：${esc(attText)}</div>` : ""}
+            ${subLine ? `<div title="${esc(subLine)}" style="color:var(--text-muted);font-size:11px;margin-top:2px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:1.45;">${esc(subLine)}</div>` : ""}
+          </div>
+        `;
+      };
+      return `
+        ${countBar}
+        ${comps.length ? `<div style="font-size:11px;color:var(--pink);font-weight:700;margin-top:4px;">💞 伙伴栏 (${comps.length})</div>${comps.map(e => renderMini(e, "companion")).join("")}` : ""}
+        ${kids.length ? `<div style="font-size:11px;color:var(--gold);font-weight:700;margin-top:8px;">👶 子嗣栏 (${kids.length})</div>${kids.map(e => renderMini(e, "offspring")).join("")}` : ""}
+        ${chars.length ? `<div style="font-size:11px;color:var(--accent);font-weight:700;margin-top:8px;">👥 角色栏 (${chars.length})</div>${chars.map(e => renderMini(e, "character")).join("")}` : ""}
+      `;
+    })()}
+  `;
+
+  panels.saves = `
+    <h3><span>💾 SL 存档槽位 (${saves.length})</span></h3>
+    ${saves.length ? saves.map(sv => `
+      <div style="display:flex;justify-content:space-between;align-items:center;padding:5px 0;border-bottom:1px dashed var(--border);font-size:12px;">
+        <div>
+          <strong>${esc(sv.slot)}</strong> <span class="tag">F${sv.floor}</span>
+          <div style="font-size:11px;color:var(--text-muted);">${esc(sv.note || sv.saved_at)}</div>
+        </div>
+        <button class="btn sm" onclick="loadSlot('${escJs(sv.slot)}')">读档</button>
+      </div>
+    `).join("") : `<div style="font-size:12px;color:var(--text-muted);">暂无命名存档</div>`}
+  `;
+
+  const activeOrder = (layout.order || []).filter(pid => pid in panels && (panels[pid] || INSPECTOR_EDIT_MODE));
+  const toolbarHtml = `
+    <div class="insp-toolbar">
+      <button type="button" class="btn sm${typeof INSPECTOR_EDIT_MODE !== "undefined" && INSPECTOR_EDIT_MODE ? " primary" : ""}" onclick="toggleInspectorEditMode()">
+        ${typeof INSPECTOR_EDIT_MODE !== "undefined" && INSPECTOR_EDIT_MODE ? "✅ 完成排版" : "⚙ 自定义右栏"}
+      </button>
+      ${typeof INSPECTOR_EDIT_MODE !== "undefined" && INSPECTOR_EDIT_MODE ? `
+        <button type="button" class="btn sm" onclick="askCopilotForInspector()">🤖 AI帮改</button>
+        <button type="button" class="btn sm" onclick="resetInspectorLayout()">↺ 重置</button>
+      ` : `
+        <button type="button" class="btn sm" title="新增快捷操作按钮" onclick="openCustomBtnModal('')">＋ 按钮</button>
+      `}
+    </div>
+  `;
+
+  const renderedPanels = activeOrder.map((pid, idx) => {
+    const html = panels[pid];
+    if (!html && pid === "scenario") return "";
+    const label = catalogMap[pid] || pid;
+    const isHidden = hiddenSet.has(pid);
+    if (typeof wrapInspectorPanel === "function") {
+      return wrapInspectorPanel(pid, label, html, idx, activeOrder.length, isHidden);
+    }
+    return isHidden ? "" : `<div class="panel-box">${html}</div>`;
+  }).join("");
+
+  ins.innerHTML = toolbarHtml + renderedPanels;
   if (!opts.skipScrollRestore && ins) {
     ins.scrollTop = prevInsTop;
   }

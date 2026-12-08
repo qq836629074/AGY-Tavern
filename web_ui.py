@@ -13,7 +13,9 @@ import socket
 import sys
 import tempfile
 import threading
+import traceback
 import webbrowser
+from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -121,6 +123,7 @@ from core.llm_api import (
     test_api_connection,
 )
 from core.lorebook import evaluate_lorebooks
+from core.memory import merge_summary_safely, prune_key_facts
 from core.models import normalize_character_card, normalize_lorebook, safe_id_path, slugify
 from core.novel import NovelWorkshop
 from core.novel_distill import run_novel_distill_stream
@@ -130,7 +133,7 @@ from core.pack import (
     import_world_pack,
     inspect_world_pack,
 )
-from core.session import TavernStore
+from core.session import INSPECTOR_PANEL_CATALOG, TavernStore
 from core.tavern_agent import run_tavern_agent_stream
 from core.time_sense import (
     fetch_real_weather,
@@ -225,6 +228,54 @@ def _sanitize_error_msg(exc: Exception) -> str:
     msg = re.sub(r"[A-Za-z]:\\[^\s'\",;:)}\]]+", "<local-path>", msg)
     msg = re.sub(r"/(?:Users|home|var|tmp|etc|opt)/[^\s'\",;:)}\]]+", "<local-path>", msg)
     return msg[:300]
+
+
+def _rescue_turn_error(
+    store: TavernStore,
+    session_id: str,
+    user_input: str,
+    raw_partial: str,
+    exc: Exception,
+) -> dict[str, str]:
+    """Persist API turn traceback to data/logs/api_errors.log and rescue generated partial prose to data/drafts/."""
+    out: dict[str, str] = {}
+    ts_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    ts_file = datetime.now().strftime("%Y%m%d_%H%M%S")
+    try:
+        logs_dir = store.data_dir / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        log_fp = logs_dir / "api_errors.log"
+        tb = traceback.format_exc()
+        entry = (
+            f"\n[{ts_str}] session={session_id} err={exc.__class__.__name__}: {exc}\n"
+            f"input={str(user_input or '')[:120]}\n{tb}\n"
+        )
+        with log_fp.open("a", encoding="utf-8", errors="replace") as f:
+            f.write(entry)
+    except Exception:
+        pass
+
+    partial = str(raw_partial or "")
+    idx = partial.lower().find(META_OPEN_TAG)
+    if idx >= 0:
+        partial = partial[:idx]
+    partial = partial.strip()
+    if len(partial) >= 20:
+        try:
+            drafts_dir = store.data_dir / "drafts"
+            drafts_dir.mkdir(parents=True, exist_ok=True)
+            safe_sid = slugify(session_id or "session")[:32]
+            fname = f"draft_{safe_sid}_{ts_file}.txt"
+            draft_fp = drafts_dir / fname
+            draft_fp.write_text(
+                f"# 时间：{ts_str}\n# 存档：{session_id}\n# 输入：{user_input}\n# 错误：{_sanitize_error_msg(exc)}\n\n{partial}\n",
+                encoding="utf-8",
+            )
+            out["draft_file"] = f"data/drafts/{fname}"
+            out["draft_text"] = partial
+        except Exception:
+            out["draft_text"] = partial
+    return out
 
 
 def _extract_host_without_port(host_header: str) -> str:
@@ -570,7 +621,9 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                 "author_note_depth": s.get("author_note_depth", 2),
                 "active_directive_count": len(store.get_active_directives(s)),
                 "memory_summary": s.get("memory_summary", ""),
+                "summary_stale": bool(s.get("summary_stale", False)),
                 "key_facts": s.get("key_facts", []),
+                "quarantined_facts_count": len(s.get("quarantined_facts") or []),
                 "entities": enriched_entities,
                 "chapters": s.get("chapters", []),
                 "active_branch": s["active_branch"],
@@ -582,6 +635,13 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                 "triggered_lore": head.get("triggered_lore", []),
                 "saves": list((s.get("saves") or {}).values()),
                 "messages": messages,
+                "usage_totals": {
+                    "turns": sum(1 for m in messages if isinstance(m.get("usage"), dict) and int(m["usage"].get("prompt_tokens") or 0) > 0),
+                    "prompt_tokens": sum(int((m.get("usage") or {}).get("prompt_tokens") or 0) for m in messages if isinstance(m.get("usage"), dict)),
+                    "cached_tokens": sum(int((m.get("usage") or {}).get("cached_tokens") or 0) for m in messages if isinstance(m.get("usage"), dict)),
+                    "miss_tokens": sum(int((m.get("usage") or {}).get("miss_tokens") or 0) for m in messages if isinstance(m.get("usage"), dict)),
+                    "completion_tokens": sum(int((m.get("usage") or {}).get("completion_tokens") or 0) for m in messages if isinstance(m.get("usage"), dict)),
+                },
                 "latest_choices": head.get("choices") or [],
                 "tree_nodes": tree_nodes,
                 "updated_at": s.get("updated_at", ""),
@@ -599,6 +659,8 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
     payload = {
         "app_version": APP_VERSION,
         "config": cfg,
+        "inspector_layout": store.get_inspector_layout(),
+        "inspector_catalog": [{"id": pid, "label": lbl} for pid, lbl in INSPECTOR_PANEL_CATALOG],
         "time_sense": get_time_sense_snapshot(
             cfg.get("time_sense"),
             persona=active_persona_obj,
@@ -1117,6 +1179,8 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
 
         ctx_turns = int(profile.get("context_turns", 16))
         enable_meta = bool(profile.get("enable_meta_sync", True))
+        length_mode = str(body.get("length_mode") or "").strip().lower()
+        aux_profile = mgr.get_aux_profile(fallback_profile=profile)
         chain_now = store.get_branch_chain(sess)
 
         # Mirror prepare_turn's chunked eviction alignment (window_nodes = max(8, ctx_turns * 2), stride = 8)
@@ -1135,7 +1199,9 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
             last_auto_floor = int(sess.get("last_auto_summary_floor", -1))
             if last_auto_floor > newest_overflow_floor:
                 last_auto_floor = -1
-            if (not str(sess.get("memory_summary") or "").strip()) or (newest_overflow_floor > last_auto_floor):
+            fail_map = sess.get("auto_summary_failures") or {}
+            prev_fails = int(fail_map.get(str(newest_overflow_floor), 0)) if isinstance(fail_map, dict) else 0
+            if prev_fails < 2 and ((not str(sess.get("memory_summary") or "").strip()) or bool(sess.get("summary_stale")) or (newest_overflow_floor > last_auto_floor)):
                 overflow_slice = [
                     {
                         "floor": n.get("floor", 0),
@@ -1144,7 +1210,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     }
                     for n in chain_now[:win_start]
                     if int(n.get("floor", 0)) > last_auto_floor
-                ][-20:]
+                ][-24:]
                 if overflow_slice:
                     pending_overflow = {
                         "session_id": sess["id"],
@@ -1153,7 +1219,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                         "existing_summary": str(sess.get("memory_summary") or ""),
                         "persona_id": sess["persona_id"],
                         "character_id": sess["character_id"],
-                        "profile": dict(profile),
+                        "profile": dict(aux_profile),
                     }
 
         prep = store.prepare_turn(user_input, session_id=sess["id"], recent_turns=ctx_turns, as_swipe=as_swipe)
@@ -1163,6 +1229,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
             enable_meta_sync=enable_meta,
             dice_check=dice_check,
             as_swipe=as_swipe,
+            length_mode=length_mode,
         )
         sent_user_api_content = (
             messages[-1]["content"] if (messages and messages[-1]["role"] == "user") else user_input
@@ -1175,12 +1242,12 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
 
+        full_chunks: list[str] = []
         try:
             self._send_sse_event({"type": "start", "model": profile.get("model"), "as_swipe": as_swipe})
             if dice_check:
                 self._send_sse_event({"type": "dice", "check": dice_check})
 
-            full_chunks: list[str] = []
             thinking_chars = 0
             in_meta = False
             meta_buf = ""
@@ -1276,9 +1343,9 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
             choices_list = _as_str_list(meta.get("choices"))
             need_choices = not choices_list
             need_state = not any(meta.get(k) for k in ("title", "mood", "location", "time"))
-            if enable_meta and need_choices:
+            if enable_meta and (need_choices or not meta):
                 fb_meta = generate_fallback_meta(
-                    profile=profile,
+                    profile=aux_profile,
                     prose=prose,
                     persona_name=prep["persona"].get("name", "主角"),
                     character_name=prep["character"].get("name", ""),
@@ -1299,6 +1366,8 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                             if fb_meta.get(k) and k not in state_patch:
                                 state_patch[k] = str(fb_meta[k])
                                 meta[k] = str(fb_meta[k])
+                        if fb_meta.get("npcs") and not meta.get("npcs"):
+                            meta["npcs"] = list(fb_meta["npcs"])
 
             usage_for_save: dict[str, Any] | None = None
             if usage_out:
@@ -1356,18 +1425,9 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 ov = pending_overflow
                 ov_sid = ov["session_id"]
                 ov_floor = int(ov["newest_overflow_floor"])
-                # Persist last_auto_summary_floor immediately to prevent retry loops on timeout/unchanged summary
-                try:
-                    with store._store_lock():
-                        fresh = store.get_session(session_id=ov_sid)
-                        fresh["last_auto_summary_floor"] = max(
-                            int(fresh.get("last_auto_summary_floor", -1)), ov_floor
-                        )
-                        store.save_session(fresh)
-                except Exception:
-                    pass
 
                 def _bg_summarize_overflow() -> None:
+                    st_out: dict[str, Any] = {}
                     try:
                         p_obj = store.get_persona(ov["persona_id"])
                         c_obj = store.get_character(ov["character_id"])
@@ -1377,29 +1437,21 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                             overflow_messages=ov["overflow_slice"],
                             persona_name=p_obj.get("name", "主角"),
                             character_name=c_obj.get("name", ""),
+                            status_out=st_out,
                         )
-                        if new_sum and (new_sum != ov["existing_summary"] or new_facts):
-                            with store._store_lock():
-                                fresh = store.get_session(session_id=ov_sid)
-                                cur_sum = str(fresh.get("memory_summary") or "").strip()
-                                old_sum = str(ov["existing_summary"] or "").strip()
-                                if cur_sum == old_sum or not cur_sum:
-                                    fresh["memory_summary"] = new_sum
-                                elif new_sum not in cur_sum:
-                                    # Main turn updated summary while background thread ran -> merge instead of clobbering
-                                    merged = f"{new_sum}\n{cur_sum}"
-                                    fresh["memory_summary"] = merged[-2400:] if len(merged) > 2400 else merged
-                                fresh["last_auto_summary_floor"] = max(
-                                    int(fresh.get("last_auto_summary_floor", -1)), ov_floor
-                                )
-                                if new_facts:
-                                    kf = list(fresh.get("key_facts") or [])
-                                    existing_texts = {
-                                        str(f.get("text") if isinstance(f, dict) else f).strip()
-                                        for f in kf
-                                    }
-                                    for ft in new_facts:
-                                        if ft not in existing_texts:
+                        with store._store_lock():
+                            fresh = store.get_session(session_id=ov_sid)
+                            if st_out.get("ok"):
+                                if new_sum and (new_sum != ov["existing_summary"] or new_facts):
+                                    cur_sum = str(fresh.get("memory_summary") or "").strip()
+                                    old_sum = str(ov["existing_summary"] or "").strip()
+                                    if cur_sum == old_sum or not cur_sum:
+                                        fresh["memory_summary"] = merge_summary_safely(old_sum, new_sum)
+                                    elif new_sum not in cur_sum:
+                                        fresh["memory_summary"] = merge_summary_safely(new_sum, cur_sum)
+                                    if new_facts:
+                                        kf = list(fresh.get("key_facts") or [])
+                                        for ft in new_facts:
                                             kf.append(
                                                 {
                                                     "text": ft,
@@ -1408,16 +1460,20 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                                                     "pinned": True,
                                                 }
                                             )
-                                            existing_texts.add(ft)
-                                    # Enforce 80-fact cap (keep pinned + highest importance / newest)
-                                    if len(kf) > 80:
-                                        pinned_k = [x for x in kf if isinstance(x, dict) and x.get("pinned")]
-                                        normal_k = [x for x in kf if not (isinstance(x, dict) and x.get("pinned"))]
-                                        if len(pinned_k) >= 80:
-                                            kf = pinned_k[-80:]
-                                        else:
-                                            kf = pinned_k + normal_k[-(80 - len(pinned_k)):]
-                                    fresh["key_facts"] = kf
+                                        fresh["key_facts"] = prune_key_facts(kf, max_total=120)
+                                fresh["last_auto_summary_floor"] = max(
+                                    int(fresh.get("last_auto_summary_floor", -1)), ov_floor
+                                )
+                                fresh["summary_stale"] = False
+                                fail_map = fresh.get("auto_summary_failures")
+                                if isinstance(fail_map, dict):
+                                    fail_map.pop(str(ov_floor), None)
+                                store.save_session(fresh)
+                            else:
+                                # Do NOT advance last_auto_summary_floor on failure; cap retries to 2 per range
+                                fail_map = dict(fresh.get("auto_summary_failures") or {})
+                                fail_map[str(ov_floor)] = int(fail_map.get(str(ov_floor), 0)) + 1
+                                fresh["auto_summary_failures"] = fail_map
                                 store.save_session(fresh)
                     except Exception:
                         pass
@@ -1427,8 +1483,19 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
             # Client cancelled generation cleanly
             return
         except Exception as exc:
+            draft_info = _rescue_turn_error(
+                store=store,
+                session_id=sess["id"],
+                user_input=user_input,
+                raw_partial="".join(full_chunks),
+                exc=exc,
+            )
             try:
-                self._send_sse_event({"type": "error", "error": _sanitize_error_msg(exc)})
+                err_ev: dict[str, Any] = {"type": "error", "error": _sanitize_error_msg(exc)}
+                if draft_info.get("draft_text"):
+                    err_ev["draft_text"] = draft_info["draft_text"]
+                    err_ev["draft_file"] = draft_info.get("draft_file", "")
+                self._send_sse_event(err_ev)
             except OSError:
                 pass
 
@@ -1929,6 +1996,21 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/session/dice":
                 res = store.set_dice_enabled(bool(body.get("enabled")))
                 self._send_json({"ok": True, **res})
+                return
+
+            if path == "/api/session/state":
+                patch = body.get("state_patch") if isinstance(body.get("state_patch"), dict) else body
+                res = store.update_session_state_patch(
+                    patch,
+                    session_id=str(body.get("session_id") or "").strip() or None,
+                )
+                self._send_json({"ok": True, **res})
+                return
+
+            if path == "/api/inspector/layout":
+                act = str(body.get("action") or "replace").strip().lower()
+                layout = store.mutate_inspector_layout(act, body)
+                self._send_json({"ok": True, "inspector_layout": layout})
                 return
 
             if path == "/api/session/author_note":
@@ -2482,6 +2564,12 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/llm/profile/select":
                 mgr = LLMApiManager(store)
                 pub = mgr.select_profile(str(body["id"]))
+                self._send_json({"ok": True, "api_config": pub})
+                return
+
+            if path == "/api/llm/profile/aux":
+                mgr = LLMApiManager(store)
+                pub = mgr.select_aux_profile(str(body.get("id") or ""))
                 self._send_json({"ok": True, "api_config": pub})
                 return
 

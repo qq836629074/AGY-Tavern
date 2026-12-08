@@ -11,7 +11,7 @@
       if (_t && _t !== "midnight") document.documentElement.dataset.theme = _t;
     } catch (_) {}
   </script>
-  <link rel="stylesheet" href="/styles.css?v=38" />
+  <link rel="stylesheet" href="/styles.css?v=39" />
 </head>
 <body>
   <div id="customBgLayer" class="custom-bg-layer" aria-hidden="true">
@@ -28,7 +28,7 @@
           <h1>AGY-Tavern</h1>
           <div class="brand-sub-row">
             <span>本机酒馆</span>
-            <button id="brandVerBadge" class="brand-ver-badge" type="button" title="点击检查 GitHub 新版本 / 一键无损热更新" onclick="if(typeof openUpdateModal==='function') openUpdateModal(false)">v0.4.1<span id="brandUpdateDot" class="update-dot" style="display:none;"></span></button>
+            <button id="brandVerBadge" class="brand-ver-badge" type="button" title="点击检查 GitHub 新版本 / 一键无损热更新" onclick="if(typeof openUpdateModal==='function') openUpdateModal(false)">v0.4.2<span id="brandUpdateDot" class="update-dot" style="display:none;"></span></button>
           </div>
         </div>
         <div class="brand-actions" style="gap:4px;flex-shrink:0;">
@@ -351,6 +351,11 @@
       <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
         <input id="apMetaSync" type="checkbox" checked /> 启用后台自动状态/图鉴/选项同步（模型输出末尾隐形附带 &lt;tavern_meta&gt;）
       </label>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:4px;">
+        <div class="form-row"><label title="可选，用于右栏本局账单估算；留空将按常见模型参考价自动估算">输入单价 (￥/M)</label><input id="apPriceIn" type="number" step="0.01" min="0" placeholder="留空自动" /></div>
+        <div class="form-row"><label title="缓存命中输入单价（元/百万Token）">缓存单价 (￥/M)</label><input id="apPriceCached" type="number" step="0.01" min="0" placeholder="留空自动" /></div>
+        <div class="form-row"><label title="输出单价（元/百万Token）">输出单价 (￥/M)</label><input id="apPriceOut" type="number" step="0.01" min="0" placeholder="留空自动" /></div>
+      </div>
       <div id="apTestOut" style="font-size:12px;color:var(--accent);min-height:16px;"></div>
       <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
         <button class="btn" type="button" onclick="testApiInModal()">⚡ 测试连接</button>
@@ -633,6 +638,96 @@
     </div>
   </div>
 
+  <!-- Custom Inspector Quick-Action Button Modal -->
+  <div id="customBtnModal" class="modal-backdrop">
+    <div class="modal" style="max-width:480px;">
+      <h2 id="customBtnModalTitle">＋ 新增快捷按钮</h2>
+      <div style="display:grid;grid-template-columns:1fr 86px;gap:8px;">
+        <div class="form-row">
+          <label>按钮名称</label>
+          <input id="cbLabel" type="text" placeholder="例如：推进到夜晚 / 领工资+500" />
+        </div>
+        <div class="form-row">
+          <label>图标</label>
+          <input id="cbIcon" type="text" value="⚡" />
+        </div>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div class="form-row">
+          <label>动作类型</label>
+          <select id="cbActionType" onchange="onCustomBtnTypeChange()">
+            <option value="send_prompt">⚡ 一键发送剧情指令</option>
+            <option value="fill_input">✏️ 填入输入框模板</option>
+            <option value="state_patch">🌍 修改实时状态/字段</option>
+            <option value="ui_action">🎛 触发内置快捷功能</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label>按钮配色</label>
+          <select id="cbStyle">
+            <option value="primary">紫蓝高亮</option>
+            <option value="default">常规简约</option>
+            <option value="gold">暖金</option>
+            <option value="green">翠绿</option>
+            <option value="pink">粉红</option>
+            <option value="danger">警示红</option>
+          </select>
+        </div>
+      </div>
+      <div id="cbPayloadTextWrap" class="form-row">
+        <label>指令 / 模板 / 状态 JSON</label>
+        <textarea id="cbPayloadText" rows="3" placeholder="例如：时间推进到傍晚，我们一起去夜市逛逛。"></textarea>
+        <div id="cbPayloadHint" class="meta-text" style="font-size:11.5px;margin-top:4px;"></div>
+      </div>
+      <div id="cbUiActionWrap" class="form-row" style="display:none;">
+        <label>选择内置功能</label>
+        <select id="cbUiActionSel">
+          <option value="toggle_galgame">🎭 切换 Galgame 舞台</option>
+          <option value="open_codex">🧭 打开角色图鉴</option>
+          <option value="quick_save">💾 快速 SL 存档</option>
+          <option value="auto_visuals">🎨 一键自动配图</option>
+          <option value="toggle_thought">💭 展开/隐藏心声</option>
+          <option value="tts_play_latest">🔊 朗读最新楼层</option>
+          <option value="open_copilot_inspector">🤖 让 AI 助手帮改右栏</option>
+        </select>
+      </div>
+      <div class="form-row">
+        <label>悬停提示（可选）</label>
+        <input id="cbTooltip" type="text" placeholder="鼠标悬停时的简短说明" />
+      </div>
+      <div class="modal-actions">
+        <button class="btn" type="button" onclick="closeModal('customBtnModal')">取消</button>
+        <button class="btn primary" type="button" onclick="saveCustomBtnFromModal()">保存按钮</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Manual Session State & Custom Fields Editor Modal -->
+  <div id="stateEditModal" class="modal-backdrop">
+    <div class="modal" style="max-width:520px;">
+      <h2>✎ 编辑实时场景与自定义状态</h2>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+        <div class="form-row"><label>🕒 时间</label><input id="seTime" type="text" /></div>
+        <div class="form-row"><label>🌤 天气</label><input id="seWeather" type="text" /></div>
+        <div class="form-row" style="grid-column:span 2;"><label>📍 地点</label><input id="seLocation" type="text" /></div>
+        <div class="form-row"><label>💫 心情</label><input id="seMood" type="text" /></div>
+        <div class="form-row"><label>👗 着装</label><input id="seOutfit" type="text" /></div>
+        <div class="form-row"><label>💖 全局好感 (-100~100)</label><input id="seAffection" type="number" min="-100" max="100" /></div>
+      </div>
+      <div class="form-row">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <label style="margin:0;">✦ 自定义状态字段（如银行卡余额、体力、声望）</label>
+          <button type="button" class="btn sm" onclick="addStateCustomRow('','')">＋ 添加字段</button>
+        </div>
+        <div id="seCustomRows"></div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn" type="button" onclick="closeModal('stateEditModal')">取消</button>
+        <button class="btn primary" type="button" onclick="saveStateEditModal()">💾 保存修改</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Update Check & Lossless Hot-Update Modal -->
   <div id="updateModal" class="av-modal" onclick="if(event.target===this) closeUpdateModal()">
     <div class="av-modal-card" style="max-width:560px;">
@@ -657,7 +752,7 @@
   <div id="themePopover" class="theme-popover" role="menu" aria-label="界面主题切换"></div>
   <div id="toast" class="toast"></div>
   <script src="/theme_ui.js?v=5"></script>
-  <script src="/updater_ui.js?v=5"></script>
+  <script src="/updater_ui.js?v=6"></script>
   <script src="/manage_actions.js?v=1"></script>
   <script src="/pack_export_ui.js?v=4"></script>
   <script src="/media_picker_ui.js?v=10"></script>
@@ -665,10 +760,11 @@
   <script src="/graph_ui.js?v=6"></script>
   <script src="/ambiance_tts.js?v=6"></script>
   <script src="/vn_stage_ui.js?v=9"></script>
-  <script src="/api_chat.js?v=18"></script>
+  <script src="/api_chat.js?v=19"></script>
   <script src="/novel_api.js?v=4"></script>
-  <script src="/copilot_ui.js?v=10"></script>
+  <script src="/copilot_ui.js?v=11"></script>
+  <script src="/inspector_custom.js?v=1"></script>
   <script src="/onboarding.js?v=2"></script>
-  <script src="/app.js?v=45"></script>
+  <script src="/app.js?v=46"></script>
 </body>
 </html>

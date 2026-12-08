@@ -11,6 +11,39 @@ let _API_SCROLL_BOUND = false;
 let _API_RAF_ID = null;
 let _API_DIRTY_KINDS = new Set();
 let API_LAST_CACHE_INFO = null; // { prompt_tokens, cached_tokens, pct }
+let API_LENGTH_MODE = (typeof localStorage !== "undefined" && localStorage.getItem("agy_length_mode")) || "";
+let API_RESCUED_DRAFT = null; // { text, file, error }
+
+function setApiLengthMode(val) {
+  API_LENGTH_MODE = String(val || "").trim();
+  try { localStorage.setItem("agy_length_mode", API_LENGTH_MODE); } catch {}
+}
+
+function copyRescuedDraft() {
+  if (!API_RESCUED_DRAFT || !API_RESCUED_DRAFT.text) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(API_RESCUED_DRAFT.text).then(() => toast("已复制抢救到的正文！")).catch(() => toast("复制失败，请手动全选文本框"));
+  }
+}
+
+function dismissRescuedDraft() {
+  API_RESCUED_DRAFT = null;
+  if (typeof renderActionDock === "function") renderActionDock();
+}
+
+async function selectAuxApiProfile(pid) {
+  try {
+    await api("/api/llm/profile/aux", { id: pid || "" });
+    toast(pid ? "已指定辅助任务独立模型（摘要与兜底选项更省钱）" : "辅助任务已恢复跟随当前主力模型");
+    await refresh(true);
+  } catch (e) {
+    toast("设置辅助模型失败：" + (e.message || e));
+  }
+}
+
+async function sendApiTurn(text) {
+  return sendApiMessage(text, false);
+}
 
 function isLocalNoKeyProfile(prof) {
   if (!prof) return false;
@@ -390,8 +423,29 @@ function renderApiActionDock(dock, sess) {
         : `<span class="tag" style="color:var(--text-muted);" title="本轮为首轮冷启动，已写入前缀缓存 ${effCache.prompt_tokens} tokens，下一轮起命中缓存">🧊 冷启动 · 未命中 ${effCache.miss_tokens}t</span>`)
     : "";
 
+  const lengthOpts = [
+    ["", "📏 篇幅:跟随预设"],
+    ["short", "📏 紧凑 (500~900字)"],
+    ["standard", "📏 标准 (1000~1800字)"],
+    ["long", "📏 长篇 (2500~4000字)"],
+  ].map(([v, l]) => `<option value="${v}" ${API_LENGTH_MODE === v ? "selected" : ""}>${l}</option>`).join("");
+
+  const rescuedHtml = API_RESCUED_DRAFT && API_RESCUED_DRAFT.text ? `
+    <div class="rescue-draft-box">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+        <strong>🛟 上一轮中断，已自动抢救 ${API_RESCUED_DRAFT.text.length} 字正文${API_RESCUED_DRAFT.file ? `（已落盘 ${esc(API_RESCUED_DRAFT.file)}）` : ""}</strong>
+        <span style="display:inline-flex;gap:6px;">
+          <button type="button" class="btn sm primary" onclick="copyRescuedDraft()">📋 复制正文</button>
+          <button type="button" class="btn sm" onclick="dismissRescuedDraft()">✕ 关闭</button>
+        </span>
+      </div>
+      <div class="rescue-draft-pre">${esc(API_RESCUED_DRAFT.text)}</div>
+    </div>
+  ` : "";
+
   dock.innerHTML = `
     <div class="api-composer">
+      ${rescuedHtml}
       <div class="api-composer-box">
         <textarea id="apiChatInput" rows="2" ${API_STREAMING ? "disabled" : ""} placeholder="输入你的台词、动作或剧情推进（Enter 直接发送，Shift+Enter 换行）..." onkeydown="handleApiInputKey(event)">${esc(prevDraft)}</textarea>
         ${API_STREAMING
@@ -407,6 +461,7 @@ function renderApiActionDock(dock, sess) {
         </div>
         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
           <button class="btn sm" ${API_STREAMING ? "disabled" : ""} title="一键收尾当前闲聊并推动时间/场景向前演进" onclick="sendApiAdvanceScene()">⏩ 推进剧情</button>
+          <select title="快速切换本轮单次正文目标篇幅（仅影响尾部提示，绝不破坏前缀缓存）" style="padding:3px 7px;font-size:11.5px;" onchange="setApiLengthMode(this.value)">${lengthOpts}</select>
           <select title="快速调节推理模型思考强度（GLM-5 / o3 等支持；普通模型选默认）" style="padding:3px 7px;font-size:11.5px;" onchange="setApiReasoningEffort(this.value)">${effortOpts}</select>
           <select style="max-width:220px;padding:3px 8px;font-size:11.5px;" onchange="selectApiProfile(this.value)">${profOpts}</select>
           <button class="btn sm" onclick="switchTab('api')">🔌 API 设置</button>
@@ -639,6 +694,7 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
         message: text,
         as_swipe: Boolean(asSwipe),
         profile_id: prof.id,
+        length_mode: API_LENGTH_MODE || "",
       },
       ev => {
         if (ev.type === "dice") {
@@ -660,8 +716,16 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
           API_STREAM_STATE.choicesComplete = Boolean(ev.complete);
           _updateStreamingBubbleDom("choices");
         } else if (ev.type === "error") {
+          if (ev.draft_text) {
+            API_RESCUED_DRAFT = {
+              text: String(ev.draft_text),
+              file: String(ev.draft_file || ""),
+              error: String(ev.error || ""),
+            };
+          }
           throw new Error(ev.error || "API 生成出错");
         } else if (ev.type === "done") {
+          API_RESCUED_DRAFT = null;
           _updateStreamingBubbleDom("flush");
           const u = ev.usage || {};
           const pt = Number(u.prompt_tokens || 0);
@@ -738,6 +802,21 @@ function renderApiSettings() {
         </div>
       </div>
 
+      <div class="panel-box" style="border-color:rgba(234,185,109,0.42);">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;">
+          <div>
+            <div style="font-size:14px;font-weight:700;margin-bottom:3px;">💰 辅助任务独立模型（摘要归档 / 兜底选项省流分流）</div>
+            <div style="font-size:12px;color:var(--text-muted);line-height:1.55;">
+              主力模型专心写正文；长局溢出摘要与兜底选项可交给免费/低价模型（如免费 GLM-4-9B / Flash）执行，长局更省钱！
+            </div>
+          </div>
+          <select style="min-width:240px;max-width:320px;padding:6px 10px;font-size:12.5px;" onchange="selectAuxApiProfile(this.value)">
+            <option value="" ${!cfg.aux_profile ? "selected" : ""}>🔗 跟随当前主力模型（默认）</option>
+            ${profiles.map(p => `<option value="${esc(p.id)}" ${cfg.aux_profile === p.id ? "selected" : ""}>${esc(p.name)} (${esc(p.model)})</option>`).join("")}
+          </select>
+        </div>
+      </div>
+
       <div>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
           <h3 style="font-size:14px;margin:0;">🔌 已保存的 API 接入方案（密钥独立保存在 data/api_config.json，绝不写入存档）</h3>
@@ -792,6 +871,11 @@ function openApiProfileModal(pid) {
   document.getElementById("apCtxTurns").value = p ? String(p.context_turns ?? 16) : "16";
   document.getElementById("apEffort").value = p ? String(p.reasoning_effort || "") : "";
   document.getElementById("apMetaSync").checked = p ? Boolean(p.enable_meta_sync ?? true) : true;
+  if (document.getElementById("apPriceIn")) {
+    document.getElementById("apPriceIn").value = p && Number(p.input_price_per_m || 0) > 0 ? String(p.input_price_per_m) : "";
+    document.getElementById("apPriceCached").value = p && Number(p.cached_price_per_m || 0) > 0 ? String(p.cached_price_per_m) : "";
+    document.getElementById("apPriceOut").value = p && Number(p.output_price_per_m || 0) > 0 ? String(p.output_price_per_m) : "";
+  }
   document.getElementById("apModelList").innerHTML = "";
   document.getElementById("apTestOut").textContent = "";
   openModal("apiProfileModal");
@@ -824,6 +908,9 @@ function _collectApiModalPayload() {
     context_turns: Number(document.getElementById("apCtxTurns").value || 16),
     reasoning_effort: document.getElementById("apEffort").value || "",
     enable_meta_sync: document.getElementById("apMetaSync").checked,
+    input_price_per_m: Number(document.getElementById("apPriceIn")?.value || 0) || 0,
+    cached_price_per_m: Number(document.getElementById("apPriceCached")?.value || 0) || 0,
+    output_price_per_m: Number(document.getElementById("apPriceOut")?.value || 0) || 0,
     activate: true,
   };
 }

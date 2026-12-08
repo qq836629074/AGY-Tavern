@@ -49,6 +49,16 @@ TOOL_CATALOG_PROMPT = """你拥有以下酒馆全功能操作工具（每次只�
 
 【立绘与场景自动配图（0生图费）】
 23. `auto_populate_visuals` {"session_id":"可选(默认当前局)","allow_online":true,"max_entities":8,"max_scenes":4} — 一键为当前剧本所有缺头像的角色/NPC及关键地点自动搜寻官方/二次元立绘与场景背景（免费公开图库，离线自动降级）
+
+【自定义右栏布局与快捷按钮】
+24. `customize_inspector` {"action":"get|reorder|move|toggle_panel|upsert_button|delete_button|reset", ...} — 读取或修改右侧信息栏的卡片上下顺序、显隐状态，以及增删改「⚡ 快捷操作按钮」卡片里的按钮。
+   - 可用 panel_id：hero(角色头图与好感), quick_actions(快捷操作按钮), scenario(当前剧本进度), cast(同台角色群聊), state(实时场景与状态), thought(隐藏心声), inventory(物品栏), lorebooks(挂载世界书), memory(长期记忆与账单), codex(角色图鉴), saves(SL存档槽位)
+   - `reorder`: {"action":"reorder","order":["hero","state","memory",...]}
+   - `move`: {"action":"move","panel_id":"memory","direction":"up|down|top|bottom"}
+   - `toggle_panel`: {"action":"toggle_panel","panel_id":"lorebooks","visible":false}
+   - `upsert_button`: {"action":"upsert_button","label":"按钮名","icon":"⚡","style":"default|primary|gold|green|pink|danger","action_type":"send_prompt|fill_input|state_patch|ui_action","payload":"文本或state_patch对象(如{\"custom\":{\"金币\":\"+100\"}}或ui_action值:toggle_galgame|open_codex|quick_save|auto_visuals|toggle_thought|tts_play_latest)","tooltip":"可选说明"}
+   - `delete_button`: {"action":"delete_button","button_id":"可选","label":"可选"}
+   - `reset`: {"action":"reset"}
 """.strip()
 
 
@@ -502,6 +512,19 @@ def execute_agent_tool(
             max_entities=max(1, min(20, int(a.get("max_entities", 8)))),
             max_scenes=max(1, min(10, int(a.get("max_scenes", 4)))),
         )
+
+    if t == "customize_inspector":
+        from .session import INSPECTOR_PANEL_CATALOG
+
+        act = str(a.get("action") or "get").strip().lower()
+        if act == "get":
+            return {
+                "ok": True,
+                "layout": store.get_inspector_layout(),
+                "panel_catalog": [{"id": pid, "label": lbl} for pid, lbl in INSPECTOR_PANEL_CATALOG],
+            }
+        updated = store.mutate_inspector_layout(act, a)
+        return {"ok": True, "action": act, "layout": updated}
 
     raise ValueError(f"未知工具: {t}")
 

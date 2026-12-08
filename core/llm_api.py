@@ -21,6 +21,7 @@ from .session import TavernStore
 DEFAULT_API_CONFIG: dict[str, Any] = {
     "engine_mode": "api",  # "antigravity" | "api"
     "active_profile": "deepseek_official",
+    "aux_profile": "",  # Optional cheaper/free profile for summary/fallback choices ("" = follow active_profile)
     "profiles": [
         {
             "id": "openai_default",
@@ -173,6 +174,8 @@ class LLMApiManager:
             cfg["active_profile"] = ap
         else:
             cfg["active_profile"] = cfg["profiles"][0]["id"]
+        aux_p = str(raw.get("aux_profile") or "").strip()
+        cfg["aux_profile"] = aux_p if (aux_p and any(p.get("id") == aux_p for p in cfg["profiles"])) else ""
         if isinstance(raw.get("image_api"), dict):
             cfg["image_api"] = copy.deepcopy(raw["image_api"])
         return cfg
@@ -191,6 +194,7 @@ class LLMApiManager:
         return {
             "engine_mode": cfg["engine_mode"],
             "active_profile": cfg["active_profile"],
+            "aux_profile": cfg.get("aux_profile", ""),
             "profiles": pub_profiles,
         }
 
@@ -208,6 +212,16 @@ class LLMApiManager:
             if not any(p.get("id") == profile_id for p in cfg["profiles"]):
                 raise ValueError(f"API 配置不存在: {profile_id}")
             cfg["active_profile"] = profile_id
+            self.store._write_json(self.config_path, cfg)
+        return self.get_public_config()
+
+    def select_aux_profile(self, profile_id: str) -> dict[str, Any]:
+        pid = str(profile_id or "").strip()
+        with self.store._store_lock():
+            cfg = self.get_config()
+            if pid and not any(p.get("id") == pid for p in cfg["profiles"]):
+                raise ValueError(f"辅助模型配置不存在: {pid}")
+            cfg["aux_profile"] = pid
             self.store._write_json(self.config_path, cfg)
         return self.get_public_config()
 
@@ -253,6 +267,9 @@ class LLMApiManager:
                 "timeout": max(15, min(600, int(data.get("timeout", 120)))),
                 "reasoning_effort": str(data.get("reasoning_effort") or "").strip().lower(),
                 "enable_meta_sync": bool(data.get("enable_meta_sync", True)),
+                "input_price_per_m": max(0.0, float(data.get("input_price_per_m") or (existing.get("input_price_per_m", 0.0) if existing else 0.0) or 0.0)),
+                "cached_price_per_m": max(0.0, float(data.get("cached_price_per_m") or (existing.get("cached_price_per_m", 0.0) if existing else 0.0) or 0.0)),
+                "output_price_per_m": max(0.0, float(data.get("output_price_per_m") or (existing.get("output_price_per_m", 0.0) if existing else 0.0) or 0.0)),
             }
             if existing:
                 existing.update(rec)
@@ -271,6 +288,8 @@ class LLMApiManager:
             cfg["profiles"] = [p for p in cfg["profiles"] if p.get("id") != profile_id]
             if cfg["active_profile"] == profile_id:
                 cfg["active_profile"] = cfg["profiles"][0]["id"]
+            if cfg.get("aux_profile") == profile_id:
+                cfg["aux_profile"] = ""
             self.store._write_json(self.config_path, cfg)
         return self.get_public_config()
 
@@ -281,6 +300,19 @@ class LLMApiManager:
         if not prof:
             prof = cfg["profiles"][0]
         return prof
+
+    def get_aux_profile(self, fallback_profile: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Return configured auxiliary profile (for summaries/fallback choices) or fall back to main profile."""
+        cfg = self.get_config()
+        aux_id = str(cfg.get("aux_profile") or "").strip()
+        if aux_id:
+            prof = next((p for p in cfg["profiles"] if p.get("id") == aux_id), None)
+            if prof:
+                base_u = str(prof.get("base_url") or "").lower()
+                is_local = any(h in base_u for h in ("127.0.0.1", "localhost", "::1"))
+                if str(prof.get("api_key") or "").strip() or is_local:
+                    return prof
+        return fallback_profile if isinstance(fallback_profile, dict) else self.get_active_profile()
 
 
 def _neutralize_cli_hints(text: str) -> str:
@@ -305,12 +337,20 @@ def _neutralize_cli_hints(text: str) -> str:
     return s
 
 
+PROSE_LENGTH_MODES: dict[str, str] = {
+    "short": "【本轮篇幅：紧凑精炼 500~900 字，节奏明快，及时把控制权交回主角】",
+    "standard": "【本轮篇幅：标准畅读 1000~1800 字，兼顾细节描写与实质推进】",
+    "long": "【本轮篇幅：沉浸长篇 2500~4000 字，充分展开对话互动、心理刻画与环境细节，但严禁注水复读】",
+}
+
+
 def build_chat_messages(
     prep: dict[str, Any],
     user_input: str,
     enable_meta_sync: bool = True,
     dice_check: dict[str, Any] | None = None,
     as_swipe: bool = False,
+    length_mode: str = "",
 ) -> tuple[str, list[dict[str, str]]]:
     """Assemble cache-friendly static system prompt + multi-turn history + per-turn dynamic user context.
 
@@ -640,7 +680,10 @@ def build_chat_messages(
                 "\n[⚡ 最高优先级导演覆写：玩家已明确要求立刻推进剧情/跳出当前卡点！"
                 "本轮无条件覆盖任何慢节奏限制，立刻结束当前原地对话与细节磨蹭，干脆推动进入下一个实质事件或场景！]"
             )
+        length_hint = PROSE_LENGTH_MODES.get(str(length_mode or "").strip().lower(), "")
         suffix = ""
+        if length_hint:
+            suffix += f"\n\n{length_hint}"
         if enable_meta_sync:
             cur_floor = int(prep.get("next_floor") or prep.get("floor") or 0)
             mem_hint = (
@@ -648,7 +691,7 @@ def build_chat_messages(
                 if (cur_floor >= 10 and (cur_floor % 10 in (0, 1) or not prep.get("memory_summary")))
                 else ""
             )
-            suffix = (
+            suffix += (
                 '\n\n[协议提醒：正文结束后另起一行输出 <tavern_meta>{"choices":["A. ...","B. ...","C. ..."],...}</tavern_meta>；'
                 "凡本轮发生变动的 location/time/mood/custom(余额·技能)/affection_delta/char_aff 必须如实同步，未变动字段再省略。"
                 f"{mem_hint}]"
@@ -781,6 +824,52 @@ def extract_streaming_choices(meta_buf: str) -> tuple[list[str], str, bool]:
     return completed, partial, array_closed
 
 
+def _escape_control_chars_in_json(raw: str) -> str:
+    """Escape raw unescaped newlines/tabs/control chars inside JSON double-quoted strings."""
+    if not raw:
+        return raw
+    out: list[str] = []
+    in_str = False
+    escaped = False
+    for ch in raw:
+        if in_str:
+            if escaped:
+                out.append(ch)
+                escaped = False
+            elif ch == "\\":
+                out.append(ch)
+                escaped = True
+            elif ch == '"':
+                out.append(ch)
+                in_str = False
+            elif ch == "\n":
+                out.append("\\n")
+            elif ch == "\r":
+                out.append("\\r")
+            elif ch == "\t":
+                out.append("\\t")
+            elif ord(ch) < 0x20:
+                out.append(f"\\u{ord(ch):04x}")
+            else:
+                out.append(ch)
+        else:
+            out.append(ch)
+            if ch == '"':
+                in_str = True
+    return "".join(out)
+
+
+def _safe_json_loads(raw: str) -> Any:
+    """Parse JSON with automatic control-character escaping fallback for long LLM outputs."""
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        fixed = _escape_control_chars_in_json(raw)
+        if fixed != raw:
+            return json.loads(fixed)
+        raise
+
+
 def parse_tavern_meta(full_text: str) -> tuple[str, dict[str, Any]]:
     """Strip trailing <tavern_meta>...</tavern_meta> JSON block from prose and parse it safely."""
     idx = full_text.lower().find(META_OPEN_TAG)
@@ -796,7 +885,7 @@ def parse_tavern_meta(full_text: str) -> tuple[str, dict[str, Any]]:
         raw_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_json, flags=re.IGNORECASE).strip()
         if raw_json:
             try:
-                obj = json.loads(raw_json)
+                obj = _safe_json_loads(raw_json)
                 if isinstance(obj, dict):
                     meta = obj
             except json.JSONDecodeError:
@@ -804,7 +893,7 @@ def parse_tavern_meta(full_text: str) -> tuple[str, dict[str, Any]]:
                 m = re.search(r"\{[\s\S]*\}", raw_json)
                 if m:
                     try:
-                        obj = json.loads(m.group(0))
+                        obj = _safe_json_loads(m.group(0))
                         if isinstance(obj, dict):
                             meta = obj
                     except json.JSONDecodeError:
@@ -1737,6 +1826,7 @@ def generate_fallback_meta(
                 '"time": "若本楼时间有推进则填最新时间，否则留空字符串"',
                 '"location": "若本楼地点有切换则填最新地点，否则留空字符串"',
                 '"mood": "当前核心氛围/情绪（2~6字）"',
+                '"npcs": ["姓名|身份|外貌性格或现状简述|对主角态度(可选)|好感度数字(可选)"]（若本轮出现新具名NPC或重点互动角色则填，否则输出空数组 []）',
             ]
         )
 
@@ -1775,7 +1865,7 @@ def generate_fallback_meta(
     m_obj = re.search(r"\{[\s\S]*\}", raw)
     if m_obj:
         try:
-            obj = json.loads(m_obj.group(0))
+            obj = _safe_json_loads(m_obj.group(0))
             if isinstance(obj, dict):
                 if need_choices and isinstance(obj.get("choices"), list):
                     ch = [_clean_choice_text(x) for x in obj["choices"] if _clean_choice_text(x)]
@@ -1786,6 +1876,10 @@ def generate_fallback_meta(
                         val = str(obj.get(field) or "").strip()
                         if val:
                             out[field] = val
+                    if isinstance(obj.get("npcs"), list):
+                        npcs_clean = [str(x).strip() for x in obj["npcs"] if str(x).strip()]
+                        if npcs_clean:
+                            out["npcs"] = npcs_clean[:8]
         except json.JSONDecodeError:
             pass
 
@@ -1837,12 +1931,16 @@ def summarize_overflow_history(
     overflow_messages: list[dict[str, Any]],
     persona_name: str = "主角",
     character_name: str = "",
+    status_out: dict[str, Any] | None = None,
 ) -> tuple[str, list[str]]:
     """Compress older dialogue floors about to slide out of the context window into rolling memory.
 
     Returns `(updated_summary, new_key_facts)` and never raises on network/parse issues.
+    When `status_out` dict is provided, sets `status_out["ok"] = True/False` and optional `error`.
     """
     if not overflow_messages:
+        if isinstance(status_out, dict):
+            status_out["ok"] = True
         return existing_summary, []
 
     transcript_lines: list[str] = []
@@ -1852,21 +1950,23 @@ def summarize_overflow_history(
         txt = re.sub(r"\s+", " ", str(item.get("content") or "")).strip()
         if not txt:
             continue
-        if len(txt) > 360:
-            txt = txt[:320] + "……" + txt[-40:]
+        if len(txt) > 420:
+            txt = txt[:360] + "……" + txt[-60:]
         transcript_lines.append(f"[F{fl} {spk}] {txt}")
     if not transcript_lines:
+        if isinstance(status_out, dict):
+            status_out["ok"] = True
         return existing_summary, []
 
-    fast_prof = _make_fast_aux_profile(profile, max_tokens=720, temperature=0.25, timeout=22)
+    fast_prof = _make_fast_aux_profile(profile, max_tokens=1800, temperature=0.25, timeout=45)
     fast_prof["frequency_penalty"] = 0.0
     fast_prof["presence_penalty"] = 0.0
     sys_p = (
-        "你是互动小说的记忆归档员。将即将滑出上下文窗口的早期剧情与已有长期摘要合并，防止后续AI失忆。\n"
-        "只输出严格合法的 JSON：{\"summary\": \"...\", \"facts\": [\"...\", ...]}，严禁输出 Markdown 或多余解释。\n"
+        "你是互动小说的长期记忆归档员。将即将滑出上下文窗口的早期剧情与已有长期摘要合并，防止长局（200+轮）失忆。\n"
+        "只输出严格合法的 JSON：{\"summary\": \"...\", \"facts\": [\"...\", ...]}，严禁输出 Markdown 代码块或多余解释。\n"
         "归档原则：\n"
-        "1) `summary` 控制在 260~480 字内，按时间线忠实保留：主角已做决定、关键对话结果、资金/技能/系统奖励真实数值、人物关系进展与当前去向；\n"
-        "2) `facts` 提取 1~3 条**不可逆硬事实**（特别强调：已消耗的一次性道具/创作机会、已完成的画作/作品、已发放的精确金额奖励、重大承诺），防止后续重复触发或改写历史！"
+        "1) `summary` 控制在 600~1100 字内，按时间线忠实保留：主线阶段、主角关键决定、重要人物关系与立场变化、资金/道具/技能精确数值与当前去向，绝不丢失早期主线脉络；\n"
+        "2) `facts` 提取 1~5 条**不可逆硬事实**（已消耗的一次性道具/机会、已完成的作品/任务、精确资金与奖励、重大誓言/关系转折），防止后续重复触发或改写历史！"
     )
     user_parts = [f"玩家主角：{persona_name} | 世界/角色卡：{character_name}"]
     if existing_summary:
@@ -1879,25 +1979,39 @@ def summarize_overflow_history(
         for kind, delta in stream_llm_events(fast_prof, sys_p, [{"role": "user", "content": "\n\n".join(user_parts)}]):
             if kind == "content" and delta:
                 chunks.append(delta)
-    except Exception:
+    except Exception as exc:
+        if isinstance(status_out, dict):
+            status_out["ok"] = False
+            status_out["error"] = str(exc)[:200]
         return existing_summary, []
 
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", "".join(chunks).strip(), flags=re.IGNORECASE).strip()
     m = re.search(r"\{[\s\S]*\}", raw)
     if not m:
+        if isinstance(status_out, dict):
+            status_out["ok"] = False
+            status_out["error"] = "no_json_object"
         return existing_summary, []
     try:
-        obj = json.loads(m.group(0))
-    except json.JSONDecodeError:
+        obj = _safe_json_loads(m.group(0))
+    except json.JSONDecodeError as exc:
+        if isinstance(status_out, dict):
+            status_out["ok"] = False
+            status_out["error"] = f"json_decode:{exc}"
         return existing_summary, []
     if not isinstance(obj, dict):
+        if isinstance(status_out, dict):
+            status_out["ok"] = False
+            status_out["error"] = "not_dict"
         return existing_summary, []
     new_sum = str(obj.get("summary") or "").strip() or existing_summary
     new_facts = [
         str(x).strip()
         for x in (obj.get("facts") or [])
         if str(x).strip()
-    ][:4]
+    ][:5]
+    if isinstance(status_out, dict):
+        status_out["ok"] = True
     return new_sum, new_facts
 
 

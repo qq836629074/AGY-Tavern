@@ -32,7 +32,10 @@ from .dice import DEFAULT_DC, extract_stat_bonus, roll_check, roll_raw_d100
 from .lorebook import evaluate_lorebooks
 from .memory import (
     match_entities,
+    merge_summary_safely,
     normalize_fact,
+    prune_key_facts,
+    quarantine_facts_for_timeline,
     recall_older_floors,
     split_facts_by_tier,
 )
@@ -52,6 +55,102 @@ COMPACT_HINT_TURNS = 16
 COMPACT_HINT_REPEAT = 5
 _MAX_REGEX_PATTERN_LEN = 300
 _MAX_REGEX_TEXT_LEN = 50000
+
+
+INSPECTOR_PANEL_CATALOG: tuple[tuple[str, str], ...] = (
+    ("hero", "👤 角色头图与好感"),
+    ("quick_actions", "⚡ 快捷操作按钮"),
+    ("scenario", "📜 当前剧本进度"),
+    ("cast", "🎭 同台角色群聊"),
+    ("state", "🌍 实时场景与状态"),
+    ("thought", "💭 角色隐藏心声"),
+    ("inventory", "🎒 物品栏"),
+    ("lorebooks", "📖 挂载世界书"),
+    ("memory", "🧠 长期记忆与账单"),
+    ("codex", "🧭 角色图鉴"),
+    ("saves", "💾 SL 存档槽位"),
+)
+
+VALID_INSPECTOR_PANEL_IDS: tuple[str, ...] = tuple(pid for pid, _ in INSPECTOR_PANEL_CATALOG)
+VALID_CUSTOM_BTN_ACTIONS: tuple[str, ...] = ("send_prompt", "fill_input", "state_patch", "ui_action")
+VALID_CUSTOM_BTN_STYLES: tuple[str, ...] = ("default", "primary", "gold", "green", "pink", "danger")
+
+
+def default_inspector_layout() -> dict[str, Any]:
+    return {
+        "order": list(VALID_INSPECTOR_PANEL_IDS),
+        "hidden": [],
+        "custom_buttons": [],
+    }
+
+
+def normalize_inspector_layout(raw: Any) -> dict[str, Any]:
+    """Validate and normalize right-inspector layout + safe sandboxed custom buttons."""
+    base = default_inspector_layout()
+    if not isinstance(raw, dict):
+        return base
+
+    seen: set[str] = set()
+    order: list[str] = []
+    for pid in raw.get("order") or []:
+        spid = str(pid or "").strip()
+        if spid in VALID_INSPECTOR_PANEL_IDS and spid not in seen:
+            order.append(spid)
+            seen.add(spid)
+    for pid in VALID_INSPECTOR_PANEL_IDS:
+        if pid not in seen:
+            order.append(pid)
+            seen.add(pid)
+
+    hidden: list[str] = []
+    for pid in raw.get("hidden") or []:
+        spid = str(pid or "").strip()
+        if spid in VALID_INSPECTOR_PANEL_IDS and spid not in hidden:
+            hidden.append(spid)
+
+    buttons: list[dict[str, Any]] = []
+    seen_btn_ids: set[str] = set()
+    for idx, b in enumerate(raw.get("custom_buttons") or []):
+        if not isinstance(b, dict):
+            continue
+        label = str(b.get("label") or "").strip()[:32]
+        if not label:
+            continue
+        bid = str(b.get("id") or "").strip() or slugify(f"btn_{idx}_{label}")
+        if bid in seen_btn_ids:
+            bid = f"{bid}_{idx}"
+        seen_btn_ids.add(bid)
+        icon = str(b.get("icon") or "⚡").strip()[:8] or "⚡"
+        action_type = str(b.get("action_type") or "send_prompt").strip().lower()
+        if action_type not in VALID_CUSTOM_BTN_ACTIONS:
+            action_type = "send_prompt"
+        style = str(b.get("style") or "default").strip().lower()
+        if style not in VALID_CUSTOM_BTN_STYLES:
+            style = "default"
+        payload = b.get("payload")
+        if action_type == "state_patch":
+            clean_payload: Any = payload if isinstance(payload, dict) else {}
+        else:
+            clean_payload = str(payload if payload is not None else "").strip()[:1200]
+        buttons.append(
+            {
+                "id": bid,
+                "label": label,
+                "icon": icon,
+                "style": style,
+                "action_type": action_type,
+                "payload": clean_payload,
+                "tooltip": str(b.get("tooltip") or "").strip()[:120],
+            }
+        )
+        if len(buttons) >= 24:
+            break
+
+    return {
+        "order": order,
+        "hidden": hidden,
+        "custom_buttons": buttons,
+    }
 
 
 def now_iso() -> str:
@@ -259,6 +358,169 @@ class TavernStore:
     def save_config(self, cfg: dict[str, Any]) -> None:
         with self._store_lock():
             self._write_json(self.config_path, cfg)
+
+    def get_inspector_layout(self) -> dict[str, Any]:
+        cfg = self.get_config()
+        return normalize_inspector_layout(cfg.get("inspector_layout"))
+
+    def save_inspector_layout(self, layout: dict[str, Any]) -> dict[str, Any]:
+        norm = normalize_inspector_layout(layout)
+        with self._store_lock():
+            cfg = self.get_config()
+            cfg["inspector_layout"] = norm
+            self._write_json(self.config_path, cfg)
+        return norm
+
+    def mutate_inspector_layout(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Apply a structured mutation (reorder/move/toggle_panel/upsert_button/delete_button/reset) to right inspector."""
+        act = str(action or "").strip().lower()
+        p = payload if isinstance(payload, dict) else {}
+        with self._store_lock():
+            cfg = self.get_config()
+            cur = normalize_inspector_layout(cfg.get("inspector_layout"))
+            if act == "reset":
+                cur = default_inspector_layout()
+            elif act == "reorder":
+                new_order = p.get("order")
+                if isinstance(new_order, list) and new_order:
+                    cur["order"] = list(new_order)
+                    cur = normalize_inspector_layout(cur)
+            elif act == "move":
+                pid = str(p.get("panel_id") or "").strip()
+                direction = str(p.get("direction") or "").strip().lower()
+                if pid in cur["order"]:
+                    idx = cur["order"].index(pid)
+                    if direction == "up" and idx > 0:
+                        cur["order"][idx - 1], cur["order"][idx] = cur["order"][idx], cur["order"][idx - 1]
+                    elif direction == "down" and idx < len(cur["order"]) - 1:
+                        cur["order"][idx + 1], cur["order"][idx] = cur["order"][idx], cur["order"][idx + 1]
+                    elif direction == "top" and idx > 0:
+                        cur["order"].insert(0, cur["order"].pop(idx))
+                    elif direction == "bottom" and idx < len(cur["order"]) - 1:
+                        cur["order"].append(cur["order"].pop(idx))
+            elif act == "toggle_panel":
+                pid = str(p.get("panel_id") or "").strip()
+                if pid in VALID_INSPECTOR_PANEL_IDS:
+                    hidden_set = set(cur["hidden"])
+                    if "visible" in p:
+                        if bool(p["visible"]):
+                            hidden_set.discard(pid)
+                        else:
+                            hidden_set.add(pid)
+                    elif "hidden" in p:
+                        if bool(p["hidden"]):
+                            hidden_set.add(pid)
+                        else:
+                            hidden_set.discard(pid)
+                    else:
+                        if pid in hidden_set:
+                            hidden_set.remove(pid)
+                        else:
+                            hidden_set.add(pid)
+                    cur["hidden"] = [x for x in cur["order"] if x in hidden_set]
+            elif act == "upsert_button":
+                btn_in = p.get("button") if isinstance(p.get("button"), dict) else p
+                label = str(btn_in.get("label") or "").strip()
+                if not label:
+                    raise ValueError("按钮名称不能为空")
+                bid = str(btn_in.get("id") or "").strip() or slugify(f"btn_{label}")
+                rec = {
+                    "id": bid,
+                    "label": label,
+                    "icon": str(btn_in.get("icon") or "⚡").strip() or "⚡",
+                    "style": str(btn_in.get("style") or "default").strip().lower(),
+                    "action_type": str(btn_in.get("action_type") or "send_prompt").strip().lower(),
+                    "payload": btn_in.get("payload", ""),
+                    "tooltip": str(btn_in.get("tooltip") or "").strip(),
+                }
+                btns = list(cur["custom_buttons"])
+                replaced = False
+                for i, ex in enumerate(btns):
+                    if ex.get("id") == bid:
+                        btns[i] = rec
+                        replaced = True
+                        break
+                if not replaced:
+                    btns.append(rec)
+                cur["custom_buttons"] = btns
+                cur = normalize_inspector_layout(cur)
+            elif act == "delete_button":
+                bid = str(p.get("button_id") or p.get("id") or "").strip()
+                label = str(p.get("label") or "").strip()
+                cur["custom_buttons"] = [
+                    b for b in cur["custom_buttons"]
+                    if not ((bid and b.get("id") == bid) or (label and b.get("label") == label))
+                ]
+            elif act == "replace":
+                cur = normalize_inspector_layout(p)
+            else:
+                raise ValueError(f"Unsupported inspector layout action: {act}")
+            cfg["inspector_layout"] = cur
+            self._write_json(self.config_path, cfg)
+        return cur
+
+    def update_session_state_patch(
+        self,
+        state_patch: dict[str, Any],
+        session_id: str | None = None,
+        conv_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Directly patch current head node's state fields (including custom key-value add/edit/remove)."""
+        if not isinstance(state_patch, dict):
+            raise ValueError("state_patch 必须是对象")
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            head = self.current_head(session)
+            st = copy.deepcopy(head.get("state") or {})
+            for field in ("time", "weather", "location", "mood", "outfit", "inner_thought"):
+                if field in state_patch and state_patch[field] is not None:
+                    st[field] = str(state_patch[field]).strip()
+            if "affection" in state_patch and state_patch["affection"] is not None:
+                try:
+                    st["affection"] = max(-100, min(100, int(round(float(state_patch["affection"])))))
+                except (TypeError, ValueError):
+                    pass
+            if "affection_delta" in state_patch and state_patch["affection_delta"] is not None:
+                try:
+                    delta = int(round(float(state_patch["affection_delta"])))
+                    st["affection"] = max(-100, min(100, int(st.get("affection", 50)) + delta))
+                except (TypeError, ValueError):
+                    pass
+            if isinstance(state_patch.get("custom"), dict):
+                custom = dict(st.get("custom") or {})
+                for k, v in state_patch["custom"].items():
+                    sk = str(k or "").strip()
+                    if not sk:
+                        continue
+                    if v is None or v == "__DELETE__":
+                        custom.pop(sk, None)
+                    else:
+                        custom[sk] = str(v).strip()
+                st["custom"] = custom
+            if isinstance(state_patch.get("custom_remove"), list):
+                custom = dict(st.get("custom") or {})
+                for k in state_patch["custom_remove"]:
+                    custom.pop(str(k or "").strip(), None)
+                st["custom"] = custom
+            if isinstance(state_patch.get("inventory_add"), list):
+                inv = list(st.get("inventory") or [])
+                for item in state_patch["inventory_add"]:
+                    sitem = str(item or "").strip()
+                    if sitem and sitem not in inv:
+                        inv.append(sitem)
+                st["inventory"] = inv
+            if isinstance(state_patch.get("inventory_remove"), list):
+                rm = {str(x or "").strip() for x in state_patch["inventory_remove"]}
+                st["inventory"] = [x for x in (st.get("inventory") or []) if x not in rm]
+
+            head["state"] = st
+            sw_states = head.get("swipe_states")
+            if isinstance(sw_states, list):
+                idx = int(head.get("active_swipe", 0))
+                if 0 <= idx < len(sw_states):
+                    sw_states[idx] = copy.deepcopy(st)
+            self.save_session(session)
+            return {"session_id": session["id"], "floor": head.get("floor", 0), "state": st}
 
     # ---------- Global & World Directives (规则库 / 导演准则) ----------
 
@@ -1184,7 +1446,7 @@ class TavernStore:
         raw_facts = session.get("key_facts") or []
 
         # Tier-2/3: Split importance/pinned facts & match dynamic Entity Memory Cards
-        pinned_facts, recalled_cold_facts = split_facts_by_tier(raw_facts, query_text=user_input)
+        pinned_facts, recalled_cold_facts = split_facts_by_tier(raw_facts, query_text=user_input, max_pinned=20)
         entity_scan = user_input + "\n" + (self.node_text(head) if head else "")
         triggered_entities = match_entities(entities, entity_scan)
 
@@ -1193,7 +1455,7 @@ class TavernStore:
             chain=chain,
             query_text=user_input,
             exclude_recent=len(sliced_chain),
-            top_k=3,
+            top_k=5,
             entities=entities,
             raw_facts=raw_facts,
         )
@@ -1578,26 +1840,23 @@ class TavernStore:
                 else:
                     new_state[k] = v
 
-        if summary_update is not None:
-            session["memory_summary"] = summary_update
+        target_fact_node_id = head["id"] if (as_swipe and head["role"] == "assistant") else f"n_{uuid.uuid4().hex[:8]}"
+        target_fact_floor = head["floor"] if (as_swipe and head["role"] == "assistant") else (head["floor"] + 2)
+
+        if summary_update is not None and str(summary_update).strip():
+            session["memory_summary"] = merge_summary_safely(
+                session.get("memory_summary", ""),
+                str(summary_update),
+            )
+            session["summary_stale"] = False
 
         if facts_add:
             cur_facts = [normalize_fact(f) for f in (session.get("key_facts") or [])]
-            by_text = {f["text"]: f for f in cur_facts if f["text"]}
-            for raw_f in facts_add:
-                nf = normalize_fact(raw_f, default_floor=head["floor"] + 2)
-                if not nf["text"]:
-                    continue
-                if nf["text"] in by_text:
-                    # Merge aliases & keep higher importance / pinned
-                    ex = by_text[nf["text"]]
-                    ex["importance"] = max(ex["importance"], nf["importance"])
-                    ex["pinned"] = ex["pinned"] or nf["pinned"]
-                    ex["aliases"] = list(dict.fromkeys(ex["aliases"] + nf["aliases"]))
-                else:
-                    cur_facts.append(nf)
-                    by_text[nf["text"]] = nf
-            session["key_facts"] = cur_facts[-80:]
+            new_norm = [
+                normalize_fact(raw_f, default_floor=target_fact_floor, default_node_id=target_fact_node_id)
+                for raw_f in facts_add
+            ]
+            session["key_facts"] = prune_key_facts(cur_facts + new_norm, max_total=120)
 
         all_entities_to_upsert = list(entities_upsert or [])
         for spec in npcs_spec or []:
@@ -1917,7 +2176,7 @@ class TavernStore:
 
         # Append user node then assistant node
         u_id = f"n_{uuid.uuid4().hex[:8]}"
-        a_id = f"n_{uuid.uuid4().hex[:8]}"
+        a_id = target_fact_node_id
         u_floor = head["floor"] + 1
         a_floor = head["floor"] + 2
 
@@ -2514,14 +2773,38 @@ class TavernStore:
                 return node
         raise ValueError(f"Floor {floor} not found in branch '{session['active_branch']}'")
 
+    def _sync_timeline_memory(self, session: dict[str, Any], target_node: dict[str, Any]) -> None:
+        """Quarantine future/off-branch facts and rewind summary cursor cleanly on rewind or branch switch."""
+        target_floor = int(target_node.get("floor", 0))
+        chain = self.get_branch_chain(session)
+        kept, quarantined = quarantine_facts_for_timeline(
+            session.get("key_facts") or [],
+            session.get("quarantined_facts") or [],
+            chain,
+            target_floor=target_floor,
+        )
+        session["key_facts"] = kept
+        session["quarantined_facts"] = quarantined
+        last_auto = int(session.get("last_auto_summary_floor", -1))
+        if last_auto > target_floor:
+            session["last_auto_summary_floor"] = max(-1, target_floor)
+            session["summary_stale"] = True
+        session.pop("auto_summary_failures", None)
+
     def rewind(self, floor: int, session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
         with self._store_lock():
             session = self.get_session(session_id=session_id, conv_id=conv_id)
             target = self._find_node_at_floor(session, floor)
             session["branches"][session["active_branch"]] = target["id"]
             self._restore_codex_from_node(session, target)
+            self._sync_timeline_memory(session, target)
             self.save_session(session)
-            return {"branch": session["active_branch"], "floor": target["floor"], "state": target["state"]}
+            return {
+                "branch": session["active_branch"],
+                "floor": target["floor"],
+                "state": target["state"],
+                "quarantined_count": len(session.get("quarantined_facts") or []),
+            }
 
     def create_branch(self, branch_name: str, from_floor: int | None = None, session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
         with self._store_lock():
@@ -2537,6 +2820,7 @@ class TavernStore:
             session["branches"][bname] = target["id"]
             session["active_branch"] = bname
             self._restore_codex_from_node(session, target)
+            self._sync_timeline_memory(session, target)
             self.save_session(session)
             return {"branch": bname, "floor": target["floor"], "state": target["state"]}
 
@@ -2548,6 +2832,7 @@ class TavernStore:
             session["active_branch"] = branch_name
             head = self.current_head(session)
             self._restore_codex_from_node(session, head)
+            self._sync_timeline_memory(session, head)
             self.save_session(session)
             return {"branch": branch_name, "floor": head["floor"], "state": head["state"]}
 

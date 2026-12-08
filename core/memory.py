@@ -54,8 +54,8 @@ def tokenize(text: str) -> list[str]:
     return tokens
 
 
-def normalize_fact(raw: Any, default_floor: int = 0) -> dict[str, Any]:
-    """Normalize legacy string facts or structured fact dicts with importance/pin/aliases."""
+def normalize_fact(raw: Any, default_floor: int = 0, default_node_id: str = "") -> dict[str, Any]:
+    """Normalize legacy string facts or structured fact dicts with importance/pin/aliases/node_id."""
     if isinstance(raw, str):
         return {
             "text": raw.strip(),
@@ -63,6 +63,7 @@ def normalize_fact(raw: Any, default_floor: int = 0) -> dict[str, Any]:
             "pinned": False,
             "aliases": [],
             "floor": default_floor,
+            "node_id": default_node_id,
         }
     if isinstance(raw, dict):
         aliases = raw.get("aliases") or []
@@ -74,14 +75,120 @@ def normalize_fact(raw: Any, default_floor: int = 0) -> dict[str, Any]:
             "pinned": bool(raw.get("pinned", False)),
             "aliases": [str(a).strip() for a in aliases if str(a).strip()],
             "floor": int(raw.get("floor", default_floor)),
+            "node_id": str(raw.get("node_id") or default_node_id or "").strip(),
         }
-    return {"text": "", "importance": 3, "pinned": False, "aliases": [], "floor": default_floor}
+    return {
+        "text": "",
+        "importance": 3,
+        "pinned": False,
+        "aliases": [],
+        "floor": default_floor,
+        "node_id": default_node_id,
+    }
+
+
+def prune_key_facts(raw_facts: list[Any], max_total: int = 120) -> list[dict[str, Any]]:
+    """Deduplicate facts and enforce `max_total` while ALWAYS protecting pinned & high-importance facts."""
+    dedup: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for raw in raw_facts or []:
+        f = normalize_fact(raw)
+        txt = f["text"]
+        if not txt:
+            continue
+        if txt in dedup:
+            ex = dedup[txt]
+            ex["importance"] = max(ex["importance"], f["importance"])
+            ex["pinned"] = ex["pinned"] or f["pinned"]
+            ex["aliases"] = list(dict.fromkeys(ex["aliases"] + f["aliases"]))
+            if not ex.get("node_id") and f.get("node_id"):
+                ex["node_id"] = f["node_id"]
+            if f["floor"] > ex["floor"]:
+                ex["floor"] = f["floor"]
+        else:
+            dedup[txt] = f
+            order.append(txt)
+
+    facts = [dedup[k] for k in order]
+    if len(facts) <= max_total:
+        return facts
+
+    pinned_list = [f for f in facts if f.get("pinned")]
+    normal_list = [f for f in facts if not f.get("pinned")]
+    if len(pinned_list) >= max_total:
+        # Keep highest-importance & earliest/latest core vows safely
+        pinned_list.sort(key=lambda f: (-f["importance"], f["floor"]))
+        return pinned_list[:max_total]
+
+    remain = max_total - len(pinned_list)
+    # Keep higher-importance & newer normal facts
+    normal_list.sort(key=lambda f: (-f["importance"], -f["floor"]))
+    kept_normal = normal_list[:remain]
+    kept_normal.sort(key=lambda f: f["floor"])
+    return pinned_list + kept_normal
+
+
+def merge_summary_safely(old_summary: str, incoming_summary: str, max_chars: int = 2600) -> str:
+    """Protect long-running memory_summary from being wiped by a short/lazy model summary_update."""
+    old_s = str(old_summary or "").strip()
+    new_s = str(incoming_summary or "").strip()
+    if not new_s:
+        return old_s
+    if not old_s:
+        return new_s[:max_chars]
+    if new_s == old_s:
+        return old_s
+    if new_s in old_s:
+        return old_s
+
+    # Guard: if existing summary is substantial (>= 180 chars) and incoming text shrank drastically
+    # (e.g. model output a 70-char snippet of just the latest turn), append instead of overwriting!
+    shrink_threshold = max(140, int(len(old_s) * 0.52))
+    if len(old_s) >= 180 and len(new_s) < shrink_threshold:
+        merged = f"{old_s}\n{new_s}"
+        if len(merged) > max_chars:
+            # Preserve opening anchor + latest progression
+            head_keep = min(650, max_chars // 4)
+            tail_keep = max_chars - head_keep - 6
+            merged = merged[:head_keep].rstrip() + "\n……\n" + merged[-tail_keep:].lstrip()
+        return merged
+
+    if len(new_s) > max_chars:
+        return new_s[:max_chars]
+    return new_s
+
+
+def quarantine_facts_for_timeline(
+    active_facts: list[Any],
+    quarantined_facts: list[Any],
+    active_chain: list[dict[str, Any]],
+    target_floor: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Partition key facts between active timeline and quarantine on rewind / branch switch.
+
+    Facts originating from future floors or non-ancestor branches are moved to quarantine
+    (never permanently lost, so switching back to that branch restores them cleanly).
+    """
+    valid_node_ids = {str(n.get("id") or "") for n in (active_chain or []) if n.get("id")}
+    combined = prune_key_facts(list(active_facts or []) + list(quarantined_facts or []), max_total=240)
+    kept: list[dict[str, Any]] = []
+    quarantined: list[dict[str, Any]] = []
+    for f in combined:
+        nid = str(f.get("node_id") or "").strip()
+        fl = int(f.get("floor", 0))
+        if fl > target_floor:
+            quarantined.append(f)
+        elif nid and valid_node_ids and nid not in valid_node_ids:
+            quarantined.append(f)
+        else:
+            kept.append(f)
+    return prune_key_facts(kept, max_total=120), quarantined[-120:]
 
 
 def split_facts_by_tier(
     raw_facts: list[Any],
     query_text: str = "",
-    max_pinned: int = 10,
+    max_pinned: int = 20,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Split facts into (pinned_core_facts, on_demand_recalled_cold_facts).
 
@@ -171,9 +278,9 @@ def recall_older_floors(
     chain: list[dict[str, Any]],
     query_text: str,
     exclude_recent: int = 10,
-    top_k: int = 3,
+    top_k: int = 5,
     min_score: float = 2.2,
-    max_chars_per_hit: int = 240,
+    max_chars_per_hit: int = 280,
     entities: dict[str, dict[str, Any]] | None = None,
     raw_facts: list[Any] | None = None,
 ) -> list[dict[str, Any]]:

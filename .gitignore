@@ -6,6 +6,8 @@ data/image_api_config.json
 data/image_sources.json
 data/voice_pack.json
 data/sfx/
+data/drafts/
+data/logs/
 data/sessions/*
 !data/sessions/.gitkeep
 data/novels/*

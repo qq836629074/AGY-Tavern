@@ -3818,3 +3818,121 @@ html.has-custom-bg .msg-card.user {
 @keyframes mpSpin {
   to { transform: rotate(360deg); }
 }
+
+/* Customizable Right Inspector, Quick Actions, State Editor & Billing */
+.insp-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.insp-edit-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 8px;
+  padding: 4px 7px;
+  border-radius: 7px;
+  background: rgba(155, 135, 245, 0.14);
+  border: 1px dashed rgba(155, 135, 245, 0.45);
+  font-size: 11px;
+}
+.insp-edit-name {
+  font-weight: 600;
+  color: var(--accent);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.insp-edit-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.insp-mini-ctl {
+  background: var(--bg-sub);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 6px;
+  padding: 1px 6px;
+  font-size: 11px;
+  cursor: pointer;
+  line-height: 1.4;
+}
+.insp-mini-ctl:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.insp-mini-ctl:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+.insp-mini-ctl.danger:hover {
+  border-color: var(--red);
+  color: var(--red);
+}
+.insp-hidden-preview {
+  opacity: 0.62;
+  border-style: dashed !important;
+}
+.insp-quick-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.insp-quick-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.insp-quick-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.insp-billing-box {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 4px 8px;
+  padding: 6px 8px;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  background: rgba(155, 135, 245, 0.08);
+  border: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.insp-billing-box strong {
+  color: var(--gold);
+}
+.se-custom-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.rescue-draft-box {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: rgba(234, 185, 109, 0.1);
+  border: 1px solid rgba(234, 185, 109, 0.45);
+  font-size: 12px;
+}
+.rescue-draft-pre {
+  max-height: 180px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  margin: 6px 0;
+  padding: 8px;
+  border-radius: 7px;
+  background: var(--bg-sub);
+  border: 1px solid var(--border);
+  font-size: 12px;
+  line-height: 1.55;
+}
