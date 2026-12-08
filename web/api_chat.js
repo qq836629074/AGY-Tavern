@@ -14,9 +14,39 @@ let API_LAST_CACHE_INFO = null; // { prompt_tokens, cached_tokens, pct }
 let API_LENGTH_MODE = (typeof localStorage !== "undefined" && localStorage.getItem("agy_length_mode")) || "";
 let API_RESCUED_DRAFT = null; // { text, file, error }
 
+let API_TUNE_OPEN = false;
+
+function toggleApiTunePopover(ev) {
+  if (ev) ev.stopPropagation();
+  API_TUNE_OPEN = !API_TUNE_OPEN;
+  const pop = document.getElementById("apiTunePopover");
+  if (pop) pop.classList.toggle("open", API_TUNE_OPEN);
+  else if (typeof renderActionDock === "function") renderActionDock();
+}
+
+function closeApiTunePopover() {
+  if (!API_TUNE_OPEN) return;
+  API_TUNE_OPEN = false;
+  const pop = document.getElementById("apiTunePopover");
+  if (pop) pop.classList.remove("open");
+}
+
+if (!window._API_TUNE_DOC_BOUND) {
+  window._API_TUNE_DOC_BOUND = true;
+  document.addEventListener("click", e => {
+    if (!API_TUNE_OPEN) return;
+    if (e.target && e.target.closest && e.target.closest(".api-tune-wrap")) return;
+    closeApiTunePopover();
+  });
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && API_TUNE_OPEN) closeApiTunePopover();
+  });
+}
+
 function setApiLengthMode(val) {
   API_LENGTH_MODE = String(val || "").trim();
   try { localStorage.setItem("agy_length_mode", API_LENGTH_MODE); } catch {}
+  if (typeof renderActionDock === "function") renderActionDock();
 }
 
 function copyRescuedDraft() {
@@ -169,9 +199,10 @@ function getDeepSeekPeakStatus(now = new Date()) {
   const hh = Math.floor(remMins / 60);
   const mm = remMins % 60;
   const cd = hh >= 24 ? `${Math.floor(hh / 24)}天${hh % 24}h` : hh > 0 ? `${hh}h${mm}m` : `${mm}m`;
-  const shortLabel = isPeak ? `🔥 峰时原价 · 距${nextLabel} ${cd}` : `🌙 闲时 5折 · 距${nextLabel} ${cd}`;
+  const shortLabel = isPeak ? `🔥 峰时 ${cd}` : `🌙 5折 ${cd}`;
   const cls = isPeak ? "gold" : "green";
   const tooltip =
+    (isPeak ? `当前处于峰时原价时段，距闲时半价还有 ${cd}\n` : `当前处于闲时 5 折半价时段，距峰时还有 ${cd}\n`) +
     "DeepSeek 官方峰谷计费（北京时间 UTC+8）：\n" +
     "• 峰时（原价）：周一至周五 09:00-12:00、14:00-18:00\n" +
     "• 闲时（半价 5折）：工作日其余全部时段 + 周末全天（法定节假日亦全天闲时）";
@@ -392,8 +423,8 @@ function renderApiActionDock(dock, sess) {
     .map(([val, lbl]) => `<option value="${val}" ${(isGlm53 ? effectiveEffort : curEffort) === val ? "selected" : ""}>${lbl}</option>`)
     .join("");
   const keyWarn = prof && !prof.has_key && !isLocalNoKeyProfile(prof)
-    ? `<span class="tag" style="color:var(--gold);border-color:rgba(234,185,109,0.45);cursor:pointer;" onclick="switchTab('api')">⚠️ 尚未填写 API Key，点此配置</span>`
-    : `<span class="tag green">● API 直连就绪 · ${esc(prof ? prof.model : "未配置")}</span>`;
+    ? `<span class="tag" style="color:var(--gold);border-color:rgba(234,185,109,0.45);cursor:pointer;" onclick="switchTab('api')">⚠️ 填 API Key</span>`
+    : (!prof ? `<span class="tag" style="color:var(--gold);cursor:pointer;" onclick="switchTab('api')">⚠️ 配置模型</span>` : "");
   let effCache = (
     API_LAST_CACHE_INFO
     && API_LAST_CACHE_INFO.session_id === sess.id
@@ -419,16 +450,23 @@ function renderApiActionDock(dock, sess) {
   }
   const cacheBadge = effCache && effCache.prompt_tokens > 0
     ? (effCache.cached_tokens > 0
-        ? `<span class="tag green" title="最近一轮输入 ${effCache.prompt_tokens} tokens：缓存命中 ${effCache.cached_tokens}t，未命中 ${effCache.miss_tokens}t">⚡ 缓存命中 ${effCache.pct}% · 未命中 ${effCache.miss_tokens}t</span>`
-        : `<span class="tag" style="color:var(--text-muted);" title="本轮为首轮冷启动，已写入前缀缓存 ${effCache.prompt_tokens} tokens，下一轮起命中缓存">🧊 冷启动 · 未命中 ${effCache.miss_tokens}t</span>`)
+        ? `<span class="tag green" title="最近一轮输入 ${effCache.prompt_tokens} tokens：缓存命中 ${effCache.cached_tokens}t，未命中 ${effCache.miss_tokens}t">⚡ 缓存 ${effCache.pct}%</span>`
+        : `<span class="tag" style="color:var(--text-muted);" title="本轮为首轮冷启动，已写入前缀缓存 ${effCache.prompt_tokens} tokens，下一轮起命中缓存">🧊 冷启动</span>`)
     : "";
 
-  const lengthOpts = [
-    ["", "📏 篇幅:跟随预设"],
-    ["short", "📏 紧凑 (500~900字)"],
-    ["standard", "📏 标准 (1000~1800字)"],
-    ["long", "📏 长篇 (2500~4000字)"],
-  ].map(([v, l]) => `<option value="${v}" ${API_LENGTH_MODE === v ? "selected" : ""}>${l}</option>`).join("");
+  const lenShortMap = { short: "紧凑", standard: "标准", long: "长篇" };
+  const activeEffVal = isGlm53 ? effectiveEffort : curEffort;
+  const tuneParts = [];
+  if (API_LENGTH_MODE && lenShortMap[API_LENGTH_MODE]) tuneParts.push(lenShortMap[API_LENGTH_MODE]);
+  if (activeEffVal) tuneParts.push(activeEffVal);
+  const tuneBtnLabel = tuneParts.length ? `🎛 ${tuneParts.join("·")}` : "🎛 调参";
+  const tuneBtnActive = tuneParts.length > 0;
+  const lenPills = [
+    ["", "跟随预设"],
+    ["short", "紧凑"],
+    ["standard", "标准"],
+    ["long", "长篇"],
+  ].map(([v, l]) => `<button type="button" class="api-tune-pill${API_LENGTH_MODE === v ? " active" : ""}" onclick="setApiLengthMode('${v}')">${l}</button>`).join("");
 
   const rescuedHtml = API_RESCUED_DRAFT && API_RESCUED_DRAFT.text ? `
     <div class="rescue-draft-box">
@@ -452,19 +490,31 @@ function renderApiActionDock(dock, sess) {
           ? `<button class="btn danger" style="height:44px;padding:0 16px;flex-shrink:0;" onclick="stopApiStream()">⏹ 停止生成</button>`
           : `<button class="btn primary" style="height:44px;padding:0 18px;flex-shrink:0;" onclick="sendApiMessage()">🚀 发送</button>`}
       </div>
-      <div class="api-composer-bar">
-        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <div class="api-composer-bar api-composer-bar-compact">
+        <div class="api-bar-left">
           ${keyWarn}
           ${cacheBadge}
           ${renderDeepSeekPeakBadge(prof)}
-          ${sess.dice_enabled ? `<span class="tag accent">🎲 后台自动掷骰:开</span>` : ""}
+          ${sess.dice_enabled ? `<span class="tag accent" title="已开启后台自动掷骰检定">🎲 掷骰:开</span>` : ""}
         </div>
-        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-          <button class="btn sm" ${API_STREAMING ? "disabled" : ""} title="一键收尾当前闲聊并推动时间/场景向前演进" onclick="sendApiAdvanceScene()">⏩ 推进剧情</button>
-          <select title="快速切换本轮单次正文目标篇幅（仅影响尾部提示，绝不破坏前缀缓存）" style="padding:3px 7px;font-size:11.5px;" onchange="setApiLengthMode(this.value)">${lengthOpts}</select>
-          <select title="快速调节推理模型思考强度（GLM-5 / o3 等支持；普通模型选默认）" style="padding:3px 7px;font-size:11.5px;" onchange="setApiReasoningEffort(this.value)">${effortOpts}</select>
-          <select style="max-width:220px;padding:3px 8px;font-size:11.5px;" onchange="selectApiProfile(this.value)">${profOpts}</select>
-          <button class="btn sm" onclick="switchTab('api')">🔌 API 设置</button>
+        <div class="api-bar-right">
+          <button class="btn sm" ${API_STREAMING ? "disabled" : ""} title="一键收尾当前闲聊并推动时间/场景向前演进" onclick="sendApiAdvanceScene()">⏩ 推进</button>
+          <div class="api-tune-wrap">
+            <button type="button" id="apiTuneBtn" class="btn sm${tuneBtnActive ? " primary" : ""}" title="快速调整本轮正文篇幅与模型思考深度" onclick="toggleApiTunePopover(event)">${esc(tuneBtnLabel)}</button>
+            <div id="apiTunePopover" class="api-tune-popover${API_TUNE_OPEN ? " open" : ""}" onclick="event.stopPropagation()">
+              <div class="api-tune-row">
+                <span class="api-tune-lbl">📏 单轮篇幅</span>
+                <div class="api-tune-pills">${lenPills}</div>
+              </div>
+              <div class="api-tune-row">
+                <span class="api-tune-lbl">🧠 思考深度</span>
+                <select style="width:100%;padding:4px 7px;font-size:12px;" onchange="setApiReasoningEffort(this.value)">${effortOpts}</select>
+              </div>
+              <div class="api-tune-tip">✨ 仅微调本轮参数，绝不破坏前缀缓存</div>
+            </div>
+          </div>
+          <select class="api-model-sel" title="切换当前对话使用的 API 模型" onchange="selectApiProfile(this.value)">${profOpts}</select>
+          <button class="btn sm" title="打开 API 模型、辅助模型与费率设置" onclick="switchTab('api')">🔌 设置</button>
         </div>
       </div>
     </div>

@@ -1038,6 +1038,10 @@ function renderInspector(opts = {}) {
     </div>
   `;
 
+  const editHintHtml = (typeof INSPECTOR_EDIT_MODE !== "undefined" && INSPECTOR_EDIT_MODE)
+    ? `<div class="insp-drag-hint">✋ 按住任意卡片直接上下拖拽即可排序，松手自动保存</div>`
+    : "";
+
   const renderedPanels = activeOrder.map((pid, idx) => {
     const html = panels[pid];
     if (!html && pid === "scenario") return "";
@@ -1049,7 +1053,7 @@ function renderInspector(opts = {}) {
     return isHidden ? "" : `<div class="panel-box">${html}</div>`;
   }).join("");
 
-  ins.innerHTML = toolbarHtml + renderedPanels;
+  ins.innerHTML = toolbarHtml + editHintHtml + renderedPanels;
   if (!opts.skipScrollRestore && ins) {
     ins.scrollTop = prevInsTop;
   }

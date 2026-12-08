@@ -11,7 +11,7 @@
       if (_t && _t !== "midnight") document.documentElement.dataset.theme = _t;
     } catch (_) {}
   </script>
-  <link rel="stylesheet" href="/styles.css?v=39" />
+  <link rel="stylesheet" href="/styles.css?v=40" />
 </head>
 <body>
   <div id="customBgLayer" class="custom-bg-layer" aria-hidden="true">
@@ -638,32 +638,49 @@
     </div>
   </div>
 
-  <!-- Custom Inspector Quick-Action Button Modal -->
+  <!-- Custom Inspector Quick-Action Button Modal (Beginner-Friendly) -->
   <div id="customBtnModal" class="modal-backdrop">
-    <div class="modal" style="max-width:480px;">
+    <div class="modal" style="max-width:540px;">
       <h2 id="customBtnModalTitle">＋ 新增快捷按钮</h2>
-      <div style="display:grid;grid-template-columns:1fr 86px;gap:8px;">
+      <div class="cb-tpl-section">
+        <div class="cb-sec-label">✨ 懒人一键套用（点一下自动填好，直接点保存就能用）</div>
+        <div id="cbTemplateChips" class="cb-tpl-chips"></div>
+      </div>
+
+      <div class="form-row">
+        <label>1. 点这个按钮你想干嘛？</label>
+        <input id="cbActionType" type="hidden" value="send_prompt" />
+        <div id="cbTypeCards" class="cb-type-grid">
+          <button type="button" class="cb-type-card active" data-type="send_prompt" onclick="selectCustomBtnType('send_prompt')">
+            <strong>💬 替我发一句话</strong>
+            <span>点了直接给 AI 发指令</span>
+          </button>
+          <button type="button" class="cb-type-card" data-type="fill_input" onclick="selectCustomBtnType('fill_input')">
+            <strong>✏️ 填进输入框</strong>
+            <span>先填好句子再自己改</span>
+          </button>
+          <button type="button" class="cb-type-card" data-type="state_patch" onclick="selectCustomBtnType('state_patch')">
+            <strong>📊 改状态/数值</strong>
+            <span>好感/余额/地点免写代码</span>
+          </button>
+          <button type="button" class="cb-type-card" data-type="ui_action" onclick="selectCustomBtnType('ui_action')">
+            <strong>🎛 触发软件功能</strong>
+            <span>存档/图鉴/舞台/配图</span>
+          </button>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:1fr 78px 104px;gap:8px;">
         <div class="form-row">
-          <label>按钮名称</label>
-          <input id="cbLabel" type="text" placeholder="例如：推进到夜晚 / 领工资+500" />
+          <label>2. 按钮叫什么名字</label>
+          <input id="cbLabel" type="text" placeholder="例如：推进到夜晚 / 好感+5" />
         </div>
         <div class="form-row">
           <label>图标</label>
-          <input id="cbIcon" type="text" value="⚡" />
-        </div>
-      </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-        <div class="form-row">
-          <label>动作类型</label>
-          <select id="cbActionType" onchange="onCustomBtnTypeChange()">
-            <option value="send_prompt">⚡ 一键发送剧情指令</option>
-            <option value="fill_input">✏️ 填入输入框模板</option>
-            <option value="state_patch">🌍 修改实时状态/字段</option>
-            <option value="ui_action">🎛 触发内置快捷功能</option>
-          </select>
+          <input id="cbIcon" type="text" value="⚡" style="text-align:center;" />
         </div>
         <div class="form-row">
-          <label>按钮配色</label>
+          <label>颜色</label>
           <select id="cbStyle">
             <option value="primary">紫蓝高亮</option>
             <option value="default">常规简约</option>
@@ -674,30 +691,55 @@
           </select>
         </div>
       </div>
+      <div class="cb-emoji-bar">
+        <span style="font-size:11px;color:var(--text-muted);">快选图标：</span>
+        <button type="button" class="cb-emoji-btn" onclick="pickCustomBtnIcon('⏩')">⏩</button>
+        <button type="button" class="cb-emoji-btn" onclick="pickCustomBtnIcon('🔍')">🔍</button>
+        <button type="button" class="cb-emoji-btn" onclick="pickCustomBtnIcon('💭')">💭</button>
+        <button type="button" class="cb-emoji-btn" onclick="pickCustomBtnIcon('💖')">💖</button>
+        <button type="button" class="cb-emoji-btn" onclick="pickCustomBtnIcon('💰')">💰</button>
+        <button type="button" class="cb-emoji-btn" onclick="pickCustomBtnIcon('🎲')">🎲</button>
+        <button type="button" class="cb-emoji-btn" onclick="pickCustomBtnIcon('💾')">💾</button>
+        <button type="button" class="cb-emoji-btn" onclick="pickCustomBtnIcon('✨')">✨</button>
+        <button type="button" class="cb-emoji-btn" onclick="pickCustomBtnIcon('🎭')">🎭</button>
+        <button type="button" class="cb-emoji-btn" onclick="pickCustomBtnIcon('🌙')">🌙</button>
+      </div>
+
       <div id="cbPayloadTextWrap" class="form-row">
-        <label>指令 / 模板 / 状态 JSON</label>
+        <label id="cbPayloadLabel">3. 点击后替你发送给 AI 的话</label>
         <textarea id="cbPayloadText" rows="3" placeholder="例如：时间推进到傍晚，我们一起去夜市逛逛。"></textarea>
         <div id="cbPayloadHint" class="meta-text" style="font-size:11.5px;margin-top:4px;"></div>
       </div>
+
+      <div id="cbStateBuilderWrap" class="form-row" style="display:none;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+          <label style="margin:0;">3. 要修改哪些状态或数值？（完全不用写代码）</label>
+          <button type="button" class="btn sm" onclick="addCustomStateRuleRow('custom','','')">＋ 再加一项</button>
+        </div>
+        <div id="cbStateRules"></div>
+        <div class="meta-text" style="font-size:11px;margin-top:4px;">💡 选“好感度加减”填 <code>5</code> 或 <code>-5</code>；选“自定义属性”填字段名（如 <code>余额</code>）和目标值（如 <code>3800元</code>）</div>
+      </div>
+
       <div id="cbUiActionWrap" class="form-row" style="display:none;">
-        <label>选择内置功能</label>
+        <label>3. 选择要触发的功能</label>
         <select id="cbUiActionSel">
           <option value="toggle_galgame">🎭 切换 Galgame 舞台</option>
           <option value="open_codex">🧭 打开角色图鉴</option>
           <option value="quick_save">💾 快速 SL 存档</option>
           <option value="auto_visuals">🎨 一键自动配图</option>
-          <option value="toggle_thought">💭 展开/隐藏心声</option>
+          <option value="toggle_thought">💭 展开/隐藏角色心声</option>
           <option value="tts_play_latest">🔊 朗读最新楼层</option>
-          <option value="open_copilot_inspector">🤖 让 AI 助手帮改右栏</option>
+          <option value="open_copilot_inspector">🤖 召唤 AI 助手帮改右栏</option>
         </select>
       </div>
-      <div class="form-row">
-        <label>悬停提示（可选）</label>
-        <input id="cbTooltip" type="text" placeholder="鼠标悬停时的简短说明" />
-      </div>
-      <div class="modal-actions">
-        <button class="btn" type="button" onclick="closeModal('customBtnModal')">取消</button>
-        <button class="btn primary" type="button" onclick="saveCustomBtnFromModal()">保存按钮</button>
+
+      <input id="cbTooltip" type="hidden" value="" />
+      <div class="modal-actions" style="justify-content:space-between;flex-wrap:wrap;">
+        <button class="btn sm" type="button" title="打一句大白话让 AI 助手帮你做好按钮" onclick="closeModal('customBtnModal');askCopilotForInspector();">🤖 懒得配？让 AI 助手帮我做</button>
+        <div style="display:flex;gap:8px;">
+          <button class="btn" type="button" onclick="closeModal('customBtnModal')">取消</button>
+          <button class="btn primary" type="button" onclick="saveCustomBtnFromModal()">✅ 保存按钮</button>
+        </div>
       </div>
     </div>
   </div>
@@ -760,11 +802,11 @@
   <script src="/graph_ui.js?v=6"></script>
   <script src="/ambiance_tts.js?v=6"></script>
   <script src="/vn_stage_ui.js?v=9"></script>
-  <script src="/api_chat.js?v=19"></script>
+  <script src="/api_chat.js?v=20"></script>
   <script src="/novel_api.js?v=4"></script>
   <script src="/copilot_ui.js?v=11"></script>
-  <script src="/inspector_custom.js?v=1"></script>
+  <script src="/inspector_custom.js?v=2"></script>
   <script src="/onboarding.js?v=2"></script>
-  <script src="/app.js?v=46"></script>
+  <script src="/app.js?v=47"></script>
 </body>
 </html>
