@@ -495,6 +495,7 @@ def main() -> None:
             summary_only = True
         else:
             rtext = ""
+            summary_only = True
 
         patch: dict[str, object] = dict(in_payload.get("state") or {}) if isinstance(in_payload.get("state"), dict) else {}
         if args.state:

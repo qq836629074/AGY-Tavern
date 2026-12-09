@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .agy_transcript import recover_antigravity_prose
+from .agy_transcript import needs_prose_recovery, recover_antigravity_prose
 from .avatar_gen import detect_image_mime
 from .models import safe_id_path, slugify
 
@@ -78,13 +78,13 @@ def _collect_export_context(
             "summary_only_total": sum(
                 1
                 for n in chain
-                if str(n.get("role") or "assistant") == "assistant" and bool(n.get("summary_only"))
+                if needs_prose_recovery(n)
             ),
             "recovered_count": 0,
             "missing_floors": [
                 int(n.get("floor", 0))
                 for n in chain
-                if str(n.get("role") or "assistant") == "assistant" and bool(n.get("summary_only"))
+                if needs_prose_recovery(n)
             ],
             "sources": [],
         }
@@ -109,7 +109,7 @@ def _collect_export_context(
         if role == "user" and not include_player_turns:
             continue
         floor_num = int(node.get("floor", 0))
-        was_summary_only = role == "assistant" and bool(node.get("summary_only"))
+        was_summary_only = needs_prose_recovery(node)
         recovered_text = prose_by_floor.get(floor_num, "") if was_summary_only else ""
         if recovered_text:
             text = _strip_meta_noise(recovered_text)

@@ -295,16 +295,32 @@ def _scan_transcript_file(
     return found
 
 
+def needs_prose_recovery(node: dict[str, Any]) -> bool:
+    """Return True when an assistant node needs prose recovery from Antigravity logs.
+
+    Covers both explicit fast-play ``summary_only=True`` floors and Antigravity
+    ``turn-commit`` floors where ``--brief``/``--reply`` was omitted (empty active swipe).
+    """
+    if str(node.get("role") or "assistant") != "assistant":
+        return False
+    if bool(node.get("summary_only")):
+        return True
+    swipes = node.get("swipes") or [""]
+    aidx = min(max(0, int(node.get("active_swipe", 0))), len(swipes) - 1) if swipes else 0
+    raw = str(swipes[aidx] if swipes else "").strip()
+    return not raw
+
+
 def recover_antigravity_prose(
     store: TavernStore,
     session: dict[str, Any],
     chain: list[dict[str, Any]],
     brain_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Recover full Antigravity narrative prose for summary_only floors on a branch."""
+    """Recover full Antigravity narrative prose for summary_only or empty floors on a branch."""
     target_floors: dict[int, dict[str, Any]] = {}
     for node in chain:
-        if str(node.get("role") or "assistant") == "assistant" and bool(node.get("summary_only")):
+        if needs_prose_recovery(node):
             target_floors[int(node.get("floor", 0))] = node
 
     if not target_floors:
@@ -473,7 +489,7 @@ def recover_antigravity_prose_cached(
         sorted(
             int(n.get("floor", 0))
             for n in chain
-            if str(n.get("role") or "assistant") == "assistant" and bool(n.get("summary_only"))
+            if needs_prose_recovery(n)
         )
     )
     if not target_floors:

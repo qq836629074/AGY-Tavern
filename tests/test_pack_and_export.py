@@ -997,6 +997,71 @@ class PackAndExportTests(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_empty_assistant_node_recovers_antigravity_prose(self) -> None:
+        from core.agy_transcript import needs_prose_recovery, recover_antigravity_prose
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            store = _seed_sandbox(td_path / "repo")
+            sess = store.start_session(scenario_id="sc_north", conv_id="conv_empty_prose")
+            # Simulate an Antigravity turn-commit where both --brief and --reply were omitted
+            store.commit_turn(
+                user_input="推开塔门",
+                assistant_reply="",
+                summary_only=False,
+                session_id=sess["id"],
+            )
+            sess_loaded = store.get_session(sess["id"])
+            chain = store.get_branch_chain(sess_loaded)
+            last_node = chain[-1]
+            self.assertEqual(last_node["role"], "assistant")
+            self.assertEqual(last_node["swipes"], [""])
+            self.assertTrue(needs_prose_recovery(last_node))
+
+            # Seed fake Antigravity transcript matching floor 2
+            brain_root = td_path / "brain"
+            log_dir = brain_root / "conv_empty_prose" / ".system_generated" / "logs"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            commit_stdout = (
+                "Command exited with code 0.\n\nCommand output:\n"
+                + json.dumps(
+                    {
+                        "ok": True,
+                        "session_id": sess["id"],
+                        "branch": "main",
+                        "floor": last_node["floor"],
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            full_prose = (
+                "厚重的铁门在风雪中缓缓洞开，星塔深处传来清越钟鸣，穹顶折射出细碎的银白微光。"
+                "霜华停在长廊尽头回眸望向你，指尖轻轻拂过腰间星晶，声音在寒风里却格外沉稳清晰。\n\n"
+                "“你终于来了，风暴比预计提早了半小时，我们得立刻检查信标回路。”"
+            )
+            records = [
+                {"step_index": 1, "type": "GENERIC", "content": commit_stdout},
+                {
+                    "step_index": 2,
+                    "type": "PLANNER_RESPONSE",
+                    "content": full_prose + "\n\n**接下来你可以：**\n- **A.** 走上前去",
+                },
+            ]
+            (log_dir / "transcript_full.jsonl").write_text(
+                "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n",
+                encoding="utf-8",
+            )
+
+            rec = recover_antigravity_prose(store, sess_loaded, chain, brain_dir=brain_root)
+            self.assertEqual(rec["recovered_count"], 1)
+            self.assertIn("星塔深处传来清越钟鸣", rec["prose_by_floor"][last_node["floor"]])
+
+            # Also verify exporter recovers the empty floor seamlessly
+            _, md_text = export_session_markdown(
+                store, session_id=sess["id"], recover_antigravity=True, brain_dir=brain_root
+            )
+            self.assertIn("星塔深处传来清越钟鸣", md_text)
+
 
 if __name__ == "__main__":
     unittest.main()

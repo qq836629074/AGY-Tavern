@@ -413,7 +413,9 @@ function renderStage(opts = {}) {
         const summaryBadge = m.summary_only
           ? (m.recovered_prose
               ? `<span class="tag green" title="已自动从本地 Antigravity 对话记录同步完整正文（0 额外 Token）">✨ 已同步正文</span>`
-              : `<span class="tag" title="极速爽玩模式速记（完整长文在 Antigravity 对话框内）">⚡ 极速速记</span>`)
+              : (isLast && !apiOnNow
+                  ? `<span class="tag" title="反重力正文输出完成后约 2 秒内自动同步，无需手动刷新">⏳ 同步正文中…</span>`
+                  : `<span class="tag" title="极速爽玩模式速记（完整长文在 Antigravity 对话框内）">⚡ 极速速记</span>`))
           : "";
         const npcBadges = (m.discovered_npcs && m.discovered_npcs.length)
           ? m.discovered_npcs.map(n => `<span class="tag green">✨ 新收录角色：${esc(n)}</span>`).join("")
@@ -471,7 +473,11 @@ function renderStage(opts = {}) {
                      <button class="btn sm primary" onclick="saveEditFloor(${m.floor})">保存修改</button>
                    </div>
                  </div>`
-              : `<div class="msg-body">${m.role === "assistant" && typeof renderRichProse === "function" ? renderRichProse(m.content) : esc(m.content)}</div>`}
+              : `<div class="msg-body">${
+                  (!String(m.content || "").trim() && m.role === "assistant" && m.summary_only && !apiOnNow)
+                    ? `<span class="meta-text">（反重力正在输出本幕正文，完成后自动无损同步…）</span>`
+                    : (m.role === "assistant" && typeof renderRichProse === "function" ? renderRichProse(m.content) : esc(m.content))
+                }</div>`}
             ${m.act_clear && typeof renderActClearBanner === "function" ? renderActClearBanner(m.act_clear) : ""}
             ${inlineChoicesHtml}
             ${loreTags}

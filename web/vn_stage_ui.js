@@ -202,13 +202,17 @@
     );
   }
 
+  var _GENERIC_GIVEN_STOP = /^(老师|母亲|父亲|妈妈|爸爸|主任|经理|会长|校长|小姐|先生|老板|医生|护士|学长|学姐|学弟|学妹|同学|教授|队长|警官|记者|导演|总监|助理|秘书|管家|大爷|大妈|老人|少女|少年)$/;
+
   function _collectActorRoster(sess) {
     var roster = [];
     if (!sess.is_world_card) {
+      var primaryShort = String(sess.character_name || "").replace(/[🌏🌍🗺️✨📜🎭【】\[\]()（）].*$/g, "").split("·")[0].trim();
       roster.push({
         key: String(sess.character_id || ""),
         name: String(sess.character_name || "角色"),
-        shortName: String(sess.character_name || "").replace(/[🌏🌍🗺️✨📜🎭【】\[\]()（）].*$/g, "").split("·")[0].trim(),
+        shortName: primaryShort,
+        matchNames: primaryShort ? [primaryShort] : [],
         avatar: sess.character_avatar || null,
         sprites: sess.character_sprites || { slots: {}, has_alpha: false },
         isPrimary: true,
@@ -219,10 +223,21 @@
     for (var i = 0; i < ents.length; i++) {
       var e = ents[i];
       if (!e || !e.name) continue;
+      var ename = String(e.name).trim();
+      var mNames = [ename];
+      if (Array.isArray(e.aliases)) {
+        for (var ai = 0; ai < e.aliases.length; ai++) {
+          var al = String(e.aliases[ai] || "").trim();
+          if (al.length >= 2 && al.length <= 6 && /^[\u4e00-\u9fa5A-Za-z0-9·]+$/.test(al) && mNames.indexOf(al) === -1) {
+            mNames.push(al);
+          }
+        }
+      }
       roster.push({
         key: String(e.effective_avatar_key || e.avatar_key || e.id || ""),
-        name: String(e.name),
-        shortName: String(e.name).trim(),
+        name: ename,
+        shortName: ename,
+        matchNames: mNames,
         avatar: e.avatar || null,
         sprites: e.sprites || { slots: {}, has_alpha: false },
         isPrimary: false,
@@ -235,6 +250,26 @@
         personality: e.attitude || "",
         affection: typeof e.affection === "number" ? e.affection : null,
       });
+    }
+    // Add unambiguous 2-char Chinese given names (e.g. 林婉秋 -> 婉秋, 白小玉 -> 小玉) only when unique in roster
+    var givenCounts = {};
+    for (var g = 0; g < roster.length; g++) {
+      var sn = roster[g].shortName || "";
+      if (/^[\u4e00-\u9fa5]{3}$/.test(sn)) {
+        var gv = sn.slice(1);
+        if (!_GENERIC_GIVEN_STOP.test(gv)) {
+          givenCounts[gv] = (givenCounts[gv] || 0) + 1;
+        }
+      }
+    }
+    for (var g2 = 0; g2 < roster.length; g2++) {
+      var sn2 = roster[g2].shortName || "";
+      if (/^[\u4e00-\u9fa5]{3}$/.test(sn2)) {
+        var gv2 = sn2.slice(1);
+        if (givenCounts[gv2] === 1 && roster[g2].matchNames.indexOf(gv2) === -1) {
+          roster[g2].matchNames.push(gv2);
+        }
+      }
     }
     return roster;
   }
@@ -264,7 +299,20 @@
   var U = window.__VN_INTERNAL;
   if (!U) return;
 
-  var NON_SPEAKER_PREFIX = /^(旁白|系统|提示|注|此时|此刻|随后|接着|然后|于是|突然|忽然|不久|片刻|良久|第二天|次日|傍晚|清晨|夜晚|中午|下午|上午|屏幕上|手机上|系统界面|公告|标题)$/;
+  var NON_SPEAKER_PREFIX = /^(旁白|系统|提示|注|注意|备注|警告|总结|小结|结论|此时|此刻|随后|接着|然后|于是|突然|忽然|不久|片刻|良久|第二天|次日|傍晚|清晨|夜晚|中午|下午|上午|屏幕上|手机上|系统界面|公告|标题|时间|地点|场景|状态|心情|物品|剧情)$/;
+  var CLAUSE_PREFIX_STOP_RE = /(?:顺着|心里|心底|心中|飞快|转了|看着|望着|听见|听到|觉得|想起|突然|忽然|脑海|手机|屏幕|话头|打趣|微微|轻轻|冷冷|悄悄|随即|于是|其实|可是|不过|但是|虽然|如果|因为|所以|甚至|居然|竟然|刚才|此刻|此时|随后|接着|然后|最后|终于|已经|正在|仿佛|好像|似乎|忍不住|不由得)/;
+  var DIRECT_BAD_START_RE = /^[他她它你我这那一在把将被从向往到对跟和又也却便只才刚还就都可但虽因所随于]/;
+  var VALID_ADHOC_ROLE_RE = /(?:^|[。！？!?\n，,；;\s])(?:坐在|站在|靠在)?(?:那位|这位|一位|旁边那位|左手边那位|右手边那位)?(?:白发苍苍的|戴眼镜的|年轻的|年长的|穿西装的)?(老编审|编审|评审|老板娘|服务员|工作人员|制片人|主持人|中年男人|中年女人|年轻女孩|老奶奶|老爷爷|老板|侍者|店员|医生|护士|保安|门卫|司机|前台|客服|导购|老师|教授|经理|主管|主任|院长|校长|局长|队长|警官|记者|评委|导演|编剧|助理|秘书|管家|掌柜|伙计|摊主|大爷|大妈|老人|老者|路人)(?:笑着|冷声|轻声|沉声|低声|点头|抬头|开口|连忙|急忙|忍不住|看到|摘下|揉了揉)?(?:[^。！？!?\n]{0,48})?(?:说道|问道|答道|回道|笑道|怒道|冷笑道|轻笑道|喊道|叹道|提醒道|解释道|催促道|补充道|开口|望向|看向|说|道|问|回)/;
+  // Marks names acting as objects/targets/mentions rather than speaking subjects
+  var OBJECT_PREPOSITION_RE = /(?:冲着?|对着?|向着?|朝着?|跟|与|和|同|给|把|被|替|帮|为|连同|背着|瞒着|陪着?|找|问|叫|喊|唤|称|提起?|提到|说起|说到|听人说|听说|想起|想到|念着|盯着|看着|望着|望向|看向|瞄向|瞥向|瞪着|迎着|顺着|揽着|抱着|搂着|拉着|拽着|牵着|扶着|推着|拍了?拍|摸了?摸|递给|塞给|搁到了?|放到了?|送到了?|发给|传给|落在|落回|停在|扫在|定格在|留在|在|让|令|使|请|约|见|遇|撞见|碰见|打量|审视|观察|模仿|误了|除了|关于|至于|包括|想起|像|比)[^，,。！？!?\n；;：:]{0,22}$/;
+  // Explicit reveal phrases where the name after "是/竟是/发来" IS the speaker
+  var REVEAL_SPEAKER_RE = /(?:竟是|正是|原来是|赫然是|分明是|居然是|竟然是|却是|就是|却是那位|发来的(?:微信|消息|短信|语音)|弹窗[—\-—\s]*是)[^，,。！？!?\n；;：:]{0,16}$/;
+  // Unidentified voice intro cue ("一道清脆女声响起" -> wait for next paragraph to reveal speaker)
+  var UNKNOWN_VOICE_CUE_RE = /(?:一道|一个|一阵|忽然|突然)[^，,。！？!?\n]{0,24}(?:女声|男声|嗓音|声音|声音响|响了起来|切了进来|插了进来|传了过来|传来)/;
+  // Pronoun subject that refers back to ongoing scene actor (she/he) rather than protagonist
+  var THIRD_PERSON_SUBJ_RE = /(?:^|[。！？!?\n，,；;——\s])(她|他)(?![们俩的])/;
+  // Protagonist subject at clause start in narration (generalized, not limited to narrow verb whitelist)
+  var PROTAGONIST_CLAUSE_RE = /(?:^|[。！？!?\n，,；;——\s])(你|我)(?![们俩的这那]|(?:口袋里|手机|兜里))/g;
   var TRIVIAL_TAG_RE = /^[\u4e00-\u9fa5A-Za-z0-9·]{0,8}(?:轻声|低声|冷声|沉声|柔声|笑着|冷笑着|淡淡|微微一笑|微微笑|叹气|叹了口气|回头|抬头|转头|开口|连忙|急忙|忍不住|终于|又|也|却|便|只)?(?:说道|问道|答道|回道|笑道|怒道|冷笑道|轻笑道|哼道|喊道|叫道|叹道|喃喃道|低语道|嘀咕道|补充道|打断道|接话道|催促道|回答道|解释道|说|道|问|答|回过去|回复|回|笑|哼|喊|叹|嘀咕|呢喃|嘟囔)\s*[:：，,]?\s*$/;
   var TRAILING_SAY_RE = /(?:，|,|\s)*(?:开口|索性|随口|顺口|轻声|低声|冷声|沉声|笑着|冷笑着|淡淡|忍不住)?(?:说道|问道|答道|回道|笑道|怒道|喊道|叹道|喃喃道|补充道|解释道|回答道|回过去|回复道|开口道|把话补完|接着说|补了一句|说|道|问|答|回)\s*[:：，,]?\s*$/;
 
@@ -273,53 +321,208 @@
     if (!q) return null;
     for (var i = 0; i < roster.length; i++) {
       if (roster[i].name === q || roster[i].shortName === q) return roster[i];
+      var mns = roster[i].matchNames || [];
+      if (mns.indexOf(q) >= 0) return roster[i];
     }
     for (var j = 0; j < roster.length; j++) {
       var n = roster[j].shortName || roster[j].name;
-      if (n && n.length >= 2 && (q.indexOf(n) >= 0 || n.indexOf(q) >= 0)) return roster[j];
+      if (n && n.length >= 2 && (q.indexOf(n) >= 0 || (q.length >= 2 && n.indexOf(q) >= 0))) return roster[j];
     }
     return null;
   }
 
-  function _findLastMentionedInText(text, roster, personaName) {
-    var bestPos = -1;
-    var bestLen = 0;
-    var bestRes = null;
+  function _speakerKeyOf(sp) {
+    if (!sp) return "";
+    if (sp.isProtagonist) return "__PROTAGONIST__";
+    if (sp.actor && sp.actor.key) return "actor:" + sp.actor.key;
+    return "label:" + String(sp.label || "");
+  }
+
+  function _clauseBeforePos(text, pos) {
+    var sub = text.slice(0, pos);
+    var m = sub.match(/[^。！？!?\n，,；;：:——]*$/);
+    return m ? m[0] : sub;
+  }
+
+  function _isNameInObjectPosition(text, pos) {
+    var clause = _clauseBeforePos(text, pos);
+    if (!clause) return false;
+    if (REVEAL_SPEAKER_RE.test(clause)) return false;
+    // Also check "是XXX发来的微信" pattern
+    if (/是\s*$/.test(clause) && /^.{1,8}发来/.test(text.slice(pos))) return false;
+    // Locative modifier before subject head: "坐在她身旁的白小玉", "站在门口的罗妍", "主位上的冯国安"
+    if (/(?:坐在|站在|靠在|立在|倚在|走在|停在|主位上|左手边|右手边)[^，,。！？!?\n]{0,12}的\s*$/.test(clause)) return false;
+    return OBJECT_PREPOSITION_RE.test(clause);
+  }
+
+  function _findSubjectSpeakerInText(text, roster, personaName, opts) {
+    opts = opts || {};
     var s = String(text || "");
+    if (!s.trim()) return null;
+    var preferFirst = !!opts.preferFirst;
+    var candidates = [];
+
+    function pushMatches(nameStr, spObj) {
+      if (!nameStr || nameStr.length < 2) return;
+      var idx = 0;
+      while (idx < s.length) {
+        var pos = s.indexOf(nameStr, idx);
+        if (pos < 0) break;
+        idx = pos + nameStr.length;
+        var clause = _clauseBeforePos(s, pos);
+        var isReveal = REVEAL_SPEAKER_RE.test(clause) || (/是\s*$/.test(clause) && /^.{1,8}发来/.test(s.slice(pos)));
+        var isObj = !isReveal && _isNameInObjectPosition(s, pos);
+        if (isObj) continue;
+        // Skip names embedded as mere possessives inside someone else's object phrase, or passive mention "XXX的会"
+        var after = s.slice(pos + nameStr.length, pos + nameStr.length + 4);
+        if (/^的(?:会|事|话|电话|微信|手机|名)/.test(after) && !/^\s*$/.test(clause)) continue;
+        candidates.push({
+          pos: pos,
+          len: nameStr.length,
+          reveal: isReveal,
+          sp: spObj,
+        });
+      }
+    }
+
     for (var i = 0; i < roster.length; i++) {
       var a = roster[i];
-      var n = a.shortName || a.name;
-      if (!n || n.length < 2) continue;
-      var pos = s.lastIndexOf(n);
-      if (pos >= 0 && (pos > bestPos || (pos === bestPos && n.length > bestLen))) {
-        bestPos = pos;
-        bestLen = n.length;
-        bestRes = { actor: a, label: n, isProtagonist: false };
+      var names = (a.matchNames && a.matchNames.length) ? a.matchNames : [a.shortName || a.name];
+      var spA = { actor: a, label: a.shortName || a.name, isProtagonist: false };
+      for (var ni = 0; ni < names.length; ni++) {
+        pushMatches(String(names[ni] || "").trim(), spA);
+      }
+    }
+
+    if (personaName && personaName.length >= 2) {
+      pushMatches(personaName, { actor: null, label: personaName, isProtagonist: true });
+    }
+
+    // Second/first-person protagonist as clause subject in narration (e.g. "你支着身子", "你压根没经过大脑思考")
+    PROTAGONIST_CLAUSE_RE.lastIndex = 0;
+    var pm;
+    while ((pm = PROTAGONIST_CLAUSE_RE.exec(s)) !== null) {
+      var pPos = pm.index + (pm[0].length - pm[1].length);
+      var pAfter = s.slice(pPos + 1, pPos + 6);
+      if (/^(?:自己)?(?:这|那|个|位|句|声|眼|边|旁|身|手|脸|肩|怀|心口|锁骨|小腿|袖口|夹克|藏青)/.test(pAfter)) continue;
+      if (_isNameInObjectPosition(s, pPos)) continue;
+      candidates.push({
+        pos: pPos,
+        len: 1,
+        reveal: false,
+        sp: { actor: null, label: personaName || "你", isProtagonist: true },
+      });
+    }
+
+    if (!candidates.length) return null;
+
+    // Prefer explicit reveal phrases (e.g. "竟是...罗妍", "是林婉秋发来的微信") when present
+    var reveals = candidates.filter(function (c) { return c.reveal; });
+    var pool = reveals.length ? reveals : candidates;
+    pool.sort(function (a, b) {
+      if (preferFirst) {
+        if (a.pos !== b.pos) return a.pos - b.pos;
+        return b.len - a.len;
+      }
+      if (a.pos !== b.pos) return b.pos - a.pos;
+      return b.len - a.len;
+    });
+    var win = pool[0];
+    return {
+      actor: win.sp.actor,
+      label: win.sp.label,
+      isProtagonist: !!win.sp.isProtagonist,
+      _pos: win.pos,
+    };
+  }
+
+  function _detectSelfIntroInQuote(quoteInner, roster, personaName) {
+    var q = String(quoteInner || "").trim();
+    if (!q) return null;
+    // "我是...梁雪娴" / "我叫XXX" / "我林婉秋什么时候怕过"
+    for (var i = 0; i < roster.length; i++) {
+      var a = roster[i];
+      var names = (a.matchNames && a.matchNames.length) ? a.matchNames : [a.shortName || a.name];
+      for (var ni = 0; ni < names.length; ni++) {
+        var n = String(names[ni] || "").trim();
+        if (!n || n.length < 2) continue;
+        var pos = q.indexOf(n);
+        if (pos < 0) continue;
+        var before = q.slice(Math.max(0, pos - 20), pos);
+        if (/(?:我是|我叫|我就是|本人叫|本人是)[^，,。！？!?]{0,14}$/.test(before) || /(?:^|[，,。！？!?\s])我$/.test(before)) {
+          return { actor: a, label: a.shortName || a.name, isProtagonist: false };
+        }
       }
     }
     if (personaName && personaName.length >= 2) {
-      var ppos = s.lastIndexOf(personaName);
-      if (ppos >= 0 && (ppos > bestPos || (ppos === bestPos && personaName.length > bestLen))) {
-        bestPos = ppos;
-        bestLen = personaName.length;
-        bestRes = { actor: null, label: personaName, isProtagonist: true };
+      var ppos = q.indexOf(personaName);
+      if (ppos >= 0) {
+        var pb = q.slice(Math.max(0, ppos - 16), ppos);
+        if (/(?:我是|我叫|我就是)[^，,。！？!?]{0,12}$/.test(pb) || /(?:^|[，,。！？!?\s])我$/.test(pb)) {
+          return { actor: null, label: personaName, isProtagonist: true };
+        }
       }
     }
-    return bestRes;
+    return null;
+  }
+
+  function _detectAddresseeInQuote(quoteInner, roster, personaName) {
+    // Detects who the speaker is directly addressing at the opening of the quote (so they CANNOT be the speaker!)
+    var q = String(quoteInner || "").replace(/^[…\.\s]+/, "").trim();
+    if (!q) return null;
+    var head = q.slice(0, 18);
+    // Strip harmless interjections before vocative: "行了，梁大记者" / "对了，学弟" / "秋、秋远学弟"
+    var normHead = head.replace(/^([\u4e00-\u9fa5])、\1/, "$1").replace(/^(?:行了|好了|好啦|喂|嗨|对了|说起来|再说了|老实交代|其实|不过|等等|哎|诶)[，,！!、\s]*/, "");
+    var targets = [];
+    for (var i = 0; i < roster.length; i++) {
+      var a = roster[i];
+      var names = (a.matchNames && a.matchNames.length) ? a.matchNames : [a.shortName || a.name];
+      for (var ni = 0; ni < names.length; ni++) {
+        var n = String(names[ni] || "").trim();
+        if (!n || n.length < 2) continue;
+        if (normHead.indexOf(n) === 0) {
+          var after = normHead.slice(n.length);
+          if (/^(?:[，,！!？?…\s]|姐|哥|总|学姐|学弟|学长|学妹|主任|老师|经理|大记者|记者|小姐|先生|觉得|你|这)/.test(after)) {
+            targets.push({ len: n.length, sp: { actor: a, label: a.shortName || a.name, isProtagonist: false } });
+          }
+        }
+      }
+    }
+    if (personaName && personaName.length >= 2 && normHead.indexOf(personaName) === 0) {
+      var pafter = normHead.slice(personaName.length);
+      if (/^(?:[，,！!？?…\s]|学弟|学长|小友|小学弟|大编剧|编剧|你|这)/.test(pafter)) {
+        targets.push({ len: personaName.length, sp: { actor: null, label: personaName, isProtagonist: true } });
+      }
+    }
+    // Also detect surname+title vocative like "林总觉得呢" / "梁大记者" -> map to unique matching surname in roster
+    if (!targets.length) {
+      var surM = normHead.match(/^([\u4e00-\u9fa5])(?:总|大记者|记者|主任|老师|学姐|学弟|小友)(?:[，,！!？?…\s]|觉得|自己|你)/);
+      if (surM) {
+        var sur = surM[1];
+        if (personaName && personaName.charAt(0) === sur && /小友|学弟|大编剧/.test(surM[0])) {
+          return { actor: null, label: personaName, isProtagonist: true };
+        }
+        var surHits = roster.filter(function (r) { return (r.shortName || "").charAt(0) === sur; });
+        if (surHits.length === 1) {
+          return { actor: surHits[0], label: surHits[0].shortName || surHits[0].name, isProtagonist: false };
+        }
+      }
+    }
+    if (!targets.length) return null;
+    targets.sort(function (a, b) { return b.len - a.len; });
+    return targets[0].sp;
+  }
+
+  function _findLastMentionedInText(text, roster, personaName) {
+    return _findSubjectSpeakerInText(text, roster, personaName, { preferFirst: false });
   }
 
   function _inferAdhocNameFromClause(clause) {
     var s = String(clause || "").replace(/[。！？!?\s]+$/, "").trim();
     if (!s) return "";
-    var parts = s.split(/[。！？!?\n]+/).map(function (x) { return x.trim(); }).filter(Boolean);
-    var re = /^([\u4e00-\u9fa5]{2,4})(?:已经|这才|见|看|盯|笑|冷|微|轻|低|点|摇|摆|转|回|走|站|坐|拿|递|接|收|说|道|问|回|一见|听|顿|忍|忽|突|也|又|便|只|却|皱|挑)/;
-    var badStart = /^[他她它你我这那一在把将被从向往到对跟和又也却便只才刚还就都]/;
-    var stop = /^(老人|少年|少女|老师|老板|店里|屏幕|手机|论坛|系统|评论|走廊|电梯|门面|大家|众人|别人|对方|他们|她们|我们|自己|听到|动作|外套|傍晚|清晨|夜晚|此时|此刻|随后|话音|目光|视线|眼神|手指|嘴角|眉头)$/;
-    for (var i = parts.length - 1; i >= 0; i--) {
-      var m = parts[i].match(re);
-      if (m && !badStart.test(m[1]) && !NON_SPEAKER_PREFIX.test(m[1]) && !stop.test(m[1])) return m[1];
-    }
-    return "";
+    // Strict whitelist of common passerby/role titles directly performing a speech verb — NEVER guess arbitrary substrings!
+    var m = s.match(VALID_ADHOC_ROLE_RE);
+    return m ? m[1] : "";
   }
 
   function _scanSpeechQuotes(line) {
@@ -335,15 +538,19 @@
         if (end > i + 1) {
           var inner = line.slice(i + 1, end);
           var prevChar = i > 0 ? line[i - 1] : "";
-          var nextChunk = line.slice(end + 1, end + 5);
+          var nextChunk = line.slice(end + 1, end + 6);
           var precededByIntro = i === 0 || /[:：，,\s。！？]/.test(prevChar);
           var hasSentenceEnd = /[。！？!?…~～]$/.test(inner.trim());
+          // Handle split dialogue like: “我左手可好着呢，”你支着身子...
+          var isSplitLeadQuote = i === 0 && /[，,]$/.test(inner.trim()) && inner.trim().length >= 3;
           var looksLikeInlineTerm =
-            (inner.length <= 10 && !hasSentenceEnd && !/[:：]$/.test(buf.trim())) ||
-            /^(?:的|门面|二字|两字|两个字|一词|那句|这句|这几个字|店|铺|社|馆)/.test(nextChunk) ||
-            /(?:那句|这句|叫|名为|写着|标着|问|套|所谓)$/.test(buf.trim());
+            !isSplitLeadQuote && (
+              (inner.length <= 10 && !hasSentenceEnd && !/[:：]$/.test(buf.trim())) ||
+              /^(?:的|门面|二字|两字|两个字|一词|那句|这句|这几个字|店|铺|社|馆)/.test(nextChunk) ||
+              /(?:那句|这句|叫|名为|写着|标着|问|套|所谓)$/.test(buf.trim())
+            );
 
-          if ((precededByIntro || hasSentenceEnd) && !looksLikeInlineTerm && inner.trim().length >= 1) {
+          if ((precededByIntro || hasSentenceEnd || isSplitLeadQuote) && !looksLikeInlineTerm && inner.trim().length >= 1) {
             if (buf) {
               segs.push({ type: "narr", text: buf });
               buf = "";
@@ -399,12 +606,10 @@
     var rawLines = cleaned.split(/\n+/).map(function (p) { return p.trim(); }).filter(Boolean);
     var pages = [];
     var curMood = U._matchEmotionSlot(defaultMood);
-    var lastSpeaker = (!sess.is_world_card && roster[0])
-      ? { actor: roster[0], label: roster[0].shortName || roster[0].name, isProtagonist: false }
-      : null;
     var inSystemBlock = false;
     var spriteTagRe = /[〈<]\s*(?:立绘|表情|sprite)\s*[:：]\s*([^〉>]+)[〉>]/gi;
 
+    // Pass 1: segment paragraphs into narration / system / dialogue pages with local attribution hints
     for (var li = 0; li < rawLines.length; li++) {
       var line = rawLines[li];
       var tagSpeaker = null;
@@ -424,7 +629,7 @@
       // Detect system notification intro or lines
       if (/^系统(?:界面|提示|通知|消息)?.*[:：]?$/.test(line) && line.length <= 24) {
         inSystemBlock = true;
-        pages.push({ kind: "narration", speaker: null, speakerLabel: "旁白", mood: "normal", text: line.replace(/[:：]+$/, "。") });
+        pages.push({ kind: "narration", speaker: null, speakerLabel: "旁白", mood: "normal", text: line.replace(/[:：]+$/, "。"), _raw: line });
         continue;
       }
       if (inSystemBlock && /^[「『【\[].+[」』】\]]$/.test(line)) {
@@ -434,85 +639,309 @@
       inSystemBlock = false;
 
       // 1) Direct script line: "任盈：「听说陈会长亲自约你了？」" or "阿米娅：准备好了吗？"
-      var directM = line.match(/^([^\s「『“"：:，。！？]{1,10})\s*[:：]\s*(.+)$/);
-      if (directM && !NON_SPEAKER_PREFIX.test(directM[1])) {
+      var directM = line.match(/^([^\s「『“"：:，。！？*_`#>0-9]{1,8})\s*[:：]\s*(.+)$/);
+      if (directM && !NON_SPEAKER_PREFIX.test(directM[1]) && !CLAUSE_PREFIX_STOP_RE.test(directM[1])) {
         var prefixWho = directM[1].trim();
         var spoken = directM[2].trim();
         var matchedActor = _findActorByName(roster, prefixWho);
-        var isPro = !matchedActor && personaName && (prefixWho === personaName || personaName.indexOf(prefixWho) >= 0);
-        var spObj = matchedActor
-          ? { actor: matchedActor, label: matchedActor.shortName || matchedActor.name, isProtagonist: false }
-          : { actor: null, label: prefixWho, isProtagonist: !!isPro };
-        lastSpeaker = spObj;
-        pages.push({
-          kind: "dialogue",
-          speaker: spObj.actor,
-          speakerLabel: spObj.label,
-          isProtagonist: spObj.isProtagonist,
-          mood: U._inferInlineMood(spoken, curMood),
-          text: spoken,
-        });
-        continue;
+        var isPro = !matchedActor && (
+          prefixWho === "你" ||
+          prefixWho === "我" ||
+          (personaName && (prefixWho === personaName || (prefixWho.length >= 2 && personaName.indexOf(prefixWho) >= 0)))
+        );
+        var looksLikeShortName =
+          prefixWho.length >= 2 &&
+          prefixWho.length <= 5 &&
+          /^[\u4e00-\u9fa5A-Za-z·]+$/.test(prefixWho) &&
+          !DIRECT_BAD_START_RE.test(prefixWho);
+        var spokenIsQuoted = /^[“「『"]/.test(spoken);
+        if (matchedActor || isPro || (looksLikeShortName && spokenIsQuoted)) {
+          var spObj = matchedActor
+            ? { actor: matchedActor, label: matchedActor.shortName || matchedActor.name, isProtagonist: false }
+            : { actor: null, label: isPro ? (personaName || prefixWho) : prefixWho, isProtagonist: !!isPro };
+          pages.push({
+            kind: "dialogue",
+            speaker: spObj.actor,
+            speakerLabel: spObj.label,
+            isProtagonist: spObj.isProtagonist,
+            mood: U._inferInlineMood(spoken, curMood),
+            text: spoken,
+            _locked: spObj,
+          });
+          continue;
+        }
       }
 
       // 2) Scan for embedded spoken dialogue vs narration
       var segs = _scanSpeechQuotes(line);
       var hasQuote = segs.some(function (x) { return x.type === "quote"; });
       if (!hasQuote) {
-        var mentioned = _findLastMentionedInText(line, roster, personaName);
-        if (mentioned) lastSpeaker = mentioned;
-        else {
-          var adhocN = _inferAdhocNameFromClause(line);
-          if (adhocN) lastSpeaker = { actor: null, label: adhocN, isProtagonist: false };
-        }
         pages.push({
           kind: "narration",
           speaker: null,
           speakerLabel: "旁白",
           mood: U._inferInlineMood(line, curMood),
           text: _stripDanglingMdStars(line),
+          _raw: line,
         });
         continue;
       }
 
-      var lineSpeaker = tagSpeaker;
+      var inlineSp = tagSpeaker;
+      var inlineAdhoc = null;
+      var inlineUnknownVoice = false;
+      var inlineThirdPronoun = false;
+      var prevNarrWasSystemCue = false;
       for (var si = 0; si < segs.length; si++) {
         var seg = segs[si];
         if (seg.type === "narr") {
-          var hit = _findLastMentionedInText(seg.text, roster, personaName);
-          if (hit) lineSpeaker = hit;
-          else {
+          prevNarrWasSystemCue = /(?:提示音|系统提示|系统通知|脑海里.{0,8}响起)/.test(seg.text);
+          inlineUnknownVoice = UNKNOWN_VOICE_CUE_RE.test(seg.text);
+          inlineThirdPronoun = THIRD_PERSON_SUBJ_RE.test(seg.text);
+          var hit = inlineUnknownVoice ? null : _findSubjectSpeakerInText(seg.text, roster, personaName, { preferFirst: false });
+          if (hit) {
+            inlineSp = hit;
+            inlineAdhoc = null;
+          } else {
             var adhoc = _inferAdhocNameFromClause(seg.text);
-            if (adhoc) lineSpeaker = { actor: null, label: adhoc, isProtagonist: false };
+            if (adhoc) inlineAdhoc = { actor: null, label: adhoc, isProtagonist: false };
           }
           var beatMood = U._inferInlineMood(seg.text, curMood);
           var cleanNarr = _cleanNarrationBeat(seg.text);
           if (cleanNarr) {
-            pages.push({ kind: "narration", speaker: null, speakerLabel: "旁白", mood: beatMood, text: cleanNarr });
+            pages.push({ kind: "narration", speaker: null, speakerLabel: "旁白", mood: beatMood, text: cleanNarr, _raw: seg.text });
           }
           curMood = beatMood;
         } else {
-          // If quote comes FIRST (e.g. “还没定。”秋远往椅子上一坐), peek next narration segment for attribution
-          if (!lineSpeaker && si + 1 < segs.length && segs[si + 1].type === "narr") {
-            var peekHit = _findLastMentionedInText(segs[si + 1].text, roster, personaName);
-            if (peekHit) lineSpeaker = peekHit;
-            else {
+          if (prevNarrWasSystemCue || /^[「『【]?(?:您收到了|获得|系统提示|任务完成|解锁)/.test(seg.inner || "")) {
+            prevNarrWasSystemCue = false;
+            pages.push({ kind: "system", speaker: null, speakerLabel: "系统提示", mood: "normal", text: seg.text });
+            continue;
+          }
+          // Same-line post-quote narration attribution (e.g. “我左手可好着呢，”你支着身子...)
+          var inlinePostSp = null;
+          var inlinePostAdhoc = null;
+          if (!inlineSp && si + 1 < segs.length && segs[si + 1].type === "narr") {
+            inlinePostSp = _findSubjectSpeakerInText(segs[si + 1].text, roster, personaName, { preferFirst: true });
+            if (!inlinePostSp) {
               var peekAdhoc = _inferAdhocNameFromClause(segs[si + 1].text);
-              if (peekAdhoc) lineSpeaker = { actor: null, label: peekAdhoc, isProtagonist: false };
+              if (peekAdhoc) inlinePostAdhoc = { actor: null, label: peekAdhoc, isProtagonist: false };
             }
           }
-          var sp = lineSpeaker || lastSpeaker || { actor: null, label: "对话", isProtagonist: false };
-          lastSpeaker = sp;
           pages.push({
             kind: "dialogue",
-            speaker: sp.actor,
-            speakerLabel: sp.label,
-            isProtagonist: !!sp.isProtagonist,
+            speaker: null,
+            speakerLabel: "对话",
+            isProtagonist: false,
             mood: U._inferInlineMood(seg.text, curMood),
             text: seg.text,
+            _inner: seg.inner || "",
+            _inlinePre: inlineSp,
+            _inlinePost: inlinePostSp,
+            _inlineAdhoc: inlineAdhoc || inlinePostAdhoc,
+            _unknownVoice: inlineUnknownVoice,
+            _thirdPronoun: inlineThirdPronoun,
+            _hasInlinePreNarr: si > 0 && segs[si - 1].type === "narr",
           });
+          // Reset single-use inline cue after consuming a quote
+          inlineUnknownVoice = false;
+          inlineThirdPronoun = false;
         }
       }
+    }
+
+    // Pass 2: cross-paragraph attribution with subject/object filtering, lookahead & vocative exclusion
+    var defaultSingleSp = (!sess.is_world_card && roster[0])
+      ? { actor: roster[0], label: roster[0].shortName || roster[0].name, isProtagonist: false }
+      : null;
+    var lastSpeaker = defaultSingleSp;
+    var activeNonPro = defaultSingleSp;
+    var protagonistSp = { actor: null, label: personaName || "你", isProtagonist: true };
+
+    function _conflictsWithAddressee(cand, addressee) {
+      if (!cand || !addressee) return false;
+      var ck = _speakerKeyOf(cand);
+      var ak = _speakerKeyOf(addressee);
+      return !!(ck && ak && ck === ak);
+    }
+
+    function _peekNextNarrAttribution(startIdx, addressee, requireNonPro, deepReveal) {
+      // Inspect immediately following narration pages before the next dialogue (or deeper if unknownVoice)
+      var limit = deepReveal ? Math.min(pages.length, startIdx + 7) : Math.min(pages.length, startIdx + 3);
+      for (var k = startIdx + 1; k < limit; k++) {
+        var np = pages[k];
+        if (!np) break;
+        if (np.kind === "dialogue") {
+          if (!deepReveal) break;
+          // In deep reveal mode (for "一道女声响起"), check if a nearby dialogue self-introduces
+          var si = _detectSelfIntroInQuote(np._inner || np.text, roster, personaName);
+          if (si && !_conflictsWithAddressee(si, addressee) && (!requireNonPro || !si.isProtagonist)) {
+            return si;
+          }
+          continue;
+        }
+        if (np.kind !== "narration") continue;
+        var raw = np._raw || np.text || "";
+        // If next paragraph begins with a completely different topic/time jump, stop lookahead
+        if (k > startIdx + 1 && /^(?:一个小时后|半小时后|次日|第二天|傍晚|深夜|晚上|上午|下午)/.test(raw.trim())) break;
+        var found = _findSubjectSpeakerInText(raw, roster, personaName, { preferFirst: true });
+        if (found && !_conflictsWithAddressee(found, addressee) && (!requireNonPro || !found.isProtagonist)) {
+          return found;
+        }
+      }
+      return null;
+    }
+
+    for (var pi = 0; pi < pages.length; pi++) {
+      var pg = pages[pi];
+      if (pg.kind === "narration") {
+        // Track active non-protagonist subject ONLY when narration explicitly has a non-object actor subject
+        var rawN = pg._raw || pg.text || "";
+        if (!UNKNOWN_VOICE_CUE_RE.test(rawN)) {
+          var nSubj = _findSubjectSpeakerInText(rawN, roster, personaName, { preferFirst: false });
+          if (nSubj && !nSubj.isProtagonist && nSubj.actor) {
+            activeNonPro = nSubj;
+          }
+        }
+        continue;
+      }
+      if (pg.kind !== "dialogue") continue;
+
+      if (pg._locked) {
+        lastSpeaker = pg._locked;
+        if (!pg._locked.isProtagonist && pg._locked.actor) activeNonPro = pg._locked;
+        continue;
+      }
+
+      var innerTxt = pg._inner || pg.text.replace(/^[“「『"]|[”」』"]$/g, "");
+      var selfIntro = _detectSelfIntroInQuote(innerTxt, roster, personaName);
+      var addressee = _detectAddresseeInQuote(innerTxt, roster, personaName);
+
+      // Inspect immediately preceding narration page if this dialogue didn't have an inline pre-narration
+      var prevNarr = (pi > 0 && pages[pi - 1].kind === "narration") ? pages[pi - 1] : null;
+      var prevRaw = prevNarr ? (prevNarr._raw || prevNarr.text || "") : "";
+      var prevUnknownVoice = pg._unknownVoice || (!pg._hasInlinePreNarr && !!prevNarr && UNKNOWN_VOICE_CUE_RE.test(prevRaw));
+      var prevThirdPronoun = pg._thirdPronoun || (!pg._hasInlinePreNarr && !!prevNarr && THIRD_PERSON_SUBJ_RE.test(prevRaw));
+
+      var preSubj = pg._inlinePre || null;
+      var preAdhoc = pg._inlineAdhoc || null;
+      if (!preSubj && !prevUnknownVoice && prevNarr && !pg._hasInlinePreNarr) {
+        // Check whether previous narration leads directly into this speech (ends with colon, speech/emotion cue, or is the immediately preceding beat)
+        preSubj = _findSubjectSpeakerInText(prevRaw, roster, personaName, { preferFirst: false });
+        if (!preSubj && !preAdhoc) {
+          var pa = _inferAdhocNameFromClause(prevRaw);
+          if (pa) preAdhoc = { actor: null, label: pa, isProtagonist: false };
+        }
+      }
+
+      // If previous narration uses "她/他" as a later clause subject (e.g. "你扶起她。她抿了两口水，抬眼斜睨着你"),
+      // compare against the matched subject position rather than object occurrences of "你"!
+      if (prevThirdPronoun && preSubj && preSubj.isProtagonist) {
+        var lastThirdSubjPos = -1;
+        var tRe = /(?:^|[。！？!?\n，,；;——\s])(她|他)(?![们俩的])/g;
+        var tm;
+        while ((tm = tRe.exec(prevRaw)) !== null) {
+          lastThirdSubjPos = tm.index + (tm[0].length - tm[1].length);
+        }
+        var proSubjPos = typeof preSubj._pos === "number" ? preSubj._pos : -1;
+        if (lastThirdSubjPos > proSubjPos) {
+          preSubj = null;
+        }
+      }
+
+      // Indirect question by protagonist ending in period (e.g. "你随口问起她有没有拿到角色。") -> next quote is the answer!
+      if (preSubj && preSubj.isProtagonist && prevRaw && /(?:问起|询问|打听|问她|问他)[^：:]*[。]$/.test(prevRaw.trim())) {
+        var ansLook = _peekNextNarrAttribution(pi, addressee, true, false);
+        if (ansLook) preSubj = ansLook;
+      }
+
+      var chosen = null;
+
+      // Priority 1: Explicit self-introduction inside the quote ("我是梁雪娴", "我林婉秋...")
+      if (selfIntro) {
+        chosen = selfIntro;
+      }
+
+      // Priority 2: Explicit pre-narration subject (when not contradicted by opening vocative)
+      if (!chosen && preSubj && !_conflictsWithAddressee(preSubj, addressee)) {
+        chosen = preSubj;
+      }
+
+      // Priority 3: Same-line post-narration subject (e.g. “我左手可好着呢，”你支着身子...)
+      if (!chosen && pg._inlinePost && !_conflictsWithAddressee(pg._inlinePost, addressee)) {
+        chosen = pg._inlinePost;
+      }
+
+      // Priority 4: Pre-narration whitelisted passerby role (e.g. "老编审") before falling through to lookahead
+      if (!chosen && preAdhoc && !prevUnknownVoice) {
+        chosen = preAdhoc;
+      }
+
+      // Priority 4.5: Continuing "她/他" when an active onstage non-protagonist speaker is already established
+      // (avoid jumping 2 paragraphs forward onto another character reacting to this line)
+      if (!chosen && prevThirdPronoun && !prevUnknownVoice && activeNonPro && !_conflictsWithAddressee(activeNonPro, addressee)) {
+        // Still allow immediate next-paragraph reveal ONLY if the very next page directly names someone after "她" at turn start
+        var immediateNext = (pi + 1 < pages.length && pages[pi + 1].kind === "narration") ? pages[pi + 1] : null;
+        var immRaw = immediateNext ? (immediateNext._raw || immediateNext.text || "") : "";
+        var immSp = (!lastSpeaker && immRaw) ? _findSubjectSpeakerInText(immRaw, roster, personaName, { preferFirst: true }) : null;
+        if (immSp && !immSp.isProtagonist && !_conflictsWithAddressee(immSp, addressee)) {
+          chosen = immSp;
+        } else {
+          chosen = activeNonPro;
+        }
+      }
+
+      // Priority 5: Cross-paragraph lookahead (for standalone quotes, "一道女声...", or opening "她..." revealed in next paragraph)
+      if (!chosen) {
+        var needNonPro = prevThirdPronoun || (prevUnknownVoice && /(?:女声|男声)/.test(prevRaw));
+        var lookSp = _peekNextNarrAttribution(pi, addressee, needNonPro, prevUnknownVoice);
+        if (lookSp) chosen = lookSp;
+      }
+
+      // Priority 6: Ongoing scene speaker / turn-taking fallback (strictly respecting addressee exclusion)
+      if (!chosen) {
+        if (prevUnknownVoice) {
+          chosen = { actor: null, label: /女声/.test(prevRaw) ? "陌生女声" : (/男声/.test(prevRaw) ? "陌生男声" : "对话"), isProtagonist: false };
+        } else if (prevThirdPronoun && activeNonPro && !_conflictsWithAddressee(activeNonPro, addressee)) {
+          chosen = activeNonPro;
+        } else if (addressee && lastSpeaker && _conflictsWithAddressee(lastSpeaker, addressee)) {
+          // Speaker is directly addressing the previous speaker -> turn alternation!
+          if (lastSpeaker.isProtagonist && activeNonPro && !_conflictsWithAddressee(activeNonPro, addressee)) {
+            chosen = activeNonPro;
+          } else if (!lastSpeaker.isProtagonist && !_conflictsWithAddressee(protagonistSp, addressee)) {
+            chosen = protagonistSp;
+          }
+        } else if (lastSpeaker && !_conflictsWithAddressee(lastSpeaker, addressee)) {
+          chosen = lastSpeaker;
+        } else if (activeNonPro && !_conflictsWithAddressee(activeNonPro, addressee)) {
+          chosen = activeNonPro;
+        } else if (addressee && !addressee.isProtagonist) {
+          chosen = protagonistSp;
+        } else {
+          chosen = { actor: null, label: "对话", isProtagonist: false };
+        }
+      }
+
+      pg.speaker = chosen.actor || null;
+      pg.speakerLabel = chosen.label || "对话";
+      pg.isProtagonist = !!chosen.isProtagonist;
+      if (chosen.actor || chosen.isProtagonist) {
+        lastSpeaker = chosen;
+        if (!chosen.isProtagonist && chosen.actor) activeNonPro = chosen;
+      }
+    }
+
+    // Strip internal parser scratch fields before returning pages
+    for (var ci = 0; ci < pages.length; ci++) {
+      delete pages[ci]._raw;
+      delete pages[ci]._inner;
+      delete pages[ci]._locked;
+      delete pages[ci]._inlinePre;
+      delete pages[ci]._inlinePost;
+      delete pages[ci]._inlineAdhoc;
+      delete pages[ci]._unknownVoice;
+      delete pages[ci]._thirdPronoun;
+      delete pages[ci]._hasInlinePreNarr;
     }
 
     return pages.length ? pages : [{ kind: "narration", speaker: null, speakerLabel: "旁白", mood: "normal", text: cleaned }];
@@ -980,9 +1409,19 @@
       var moodZh = page.kind === "dialogue" ? U._moodZhLabel(page.mood) : "";
       var moodTag = moodZh ? '<span class="vn-mood-chip">' + U._esc(moodZh) + "</span>" : "";
       var voiceQuickHtml = "";
-      if (
+      var hasExplicitVoiceBind = !!(
+        VN.voiceManifest &&
+        VN.voiceManifest.actor_bindings &&
+        page.speakerLabel &&
+        VN.voiceManifest.actor_bindings[page.speakerLabel]
+      );
+      var voiceEligible = !!(
         page.kind === "dialogue" &&
         !page.isProtagonist &&
+        ((page.speaker && !page.speaker.isWorldCard) || hasExplicitVoiceBind)
+      );
+      if (
+        voiceEligible &&
         VN.voiceMode !== "off" &&
         typeof U._describeSpeakerVoice === "function"
       ) {
@@ -2622,6 +3061,16 @@
       return;
     }
     if (page.isProtagonist) {
+      _playPageFlipSfx("narr");
+      return;
+    }
+    var hasBoundVoice = !!(
+      VN.voiceManifest &&
+      VN.voiceManifest.actor_bindings &&
+      page.speakerLabel &&
+      VN.voiceManifest.actor_bindings[page.speakerLabel]
+    );
+    if ((!page.speaker || page.speaker.isWorldCard) && !hasBoundVoice) {
       _playPageFlipSfx("narr");
       return;
     }

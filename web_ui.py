@@ -44,7 +44,11 @@ def _compute_instance_id() -> str:
 
 INSTANCE_ID = _compute_instance_id()
 
-from core.agy_transcript import recover_antigravity_prose_cached
+from core.agy_transcript import (
+    locate_agy_brain_dir,
+    needs_prose_recovery,
+    recover_antigravity_prose_cached,
+)
 from core.auto_sprite import (
     ALLOWED_IMAGE_EXTS as SPRITE_IMAGE_EXTS,
     auto_fetch_character_avatar,
@@ -288,6 +292,57 @@ def _extract_host_without_port(host_header: str) -> str:
     return h.split(":", 1)[0]
 
 
+_TRANSCRIPT_WATCH_CACHE: dict[str, Any] = {"key": None, "paths": []}
+
+
+def _get_watched_transcript_paths(store: TavernStore) -> list[Path]:
+    """Return bound Antigravity transcript log files to stat in compute_data_etag (O(1) cached)."""
+    try:
+        cfg_st = store.config_path.stat()
+        cache_key = (str(store.root), cfg_st.st_mtime_ns, cfg_st.st_size)
+    except OSError:
+        cache_key = (str(store.root), 0, 0)
+    if _TRANSCRIPT_WATCH_CACHE.get("key") == cache_key:
+        return list(_TRANSCRIPT_WATCH_CACHE.get("paths") or [])
+
+    paths: list[Path] = []
+    try:
+        brain_root = locate_agy_brain_dir(store)
+        if brain_root is not None:
+            cfg = store.get_config()
+            cids: list[str] = []
+            bindings = cfg.get("bindings") if isinstance(cfg.get("bindings"), dict) else {}
+            active_sid = str(cfg.get("active_session") or "").strip()
+            for cid, info in bindings.items():
+                scid = str(cid or "").strip()
+                if not scid:
+                    continue
+                if isinstance(info, dict) and (not active_sid or str(info.get("session_id") or "") == active_sid):
+                    if scid not in cids:
+                        cids.append(scid)
+            if not cids and active_sid:
+                try:
+                    s = store.get_session(active_sid)
+                    bcid = str(s.get("bound_conv_id") or "").strip()
+                    if bcid:
+                        cids.append(bcid)
+                except Exception:
+                    pass
+            for cid in cids[:4]:
+                logs = brain_root / cid / ".system_generated" / "logs"
+                for fname in ("transcript_full.jsonl", "transcript.jsonl"):
+                    lp = logs / fname
+                    if lp.exists() and lp.is_file():
+                        paths.append(lp)
+                        break
+    except Exception:
+        paths = []
+
+    _TRANSCRIPT_WATCH_CACHE["key"] = cache_key
+    _TRANSCRIPT_WATCH_CACHE["paths"] = paths
+    return list(paths)
+
+
 def compute_data_etag(store: TavernStore) -> str:
     """Fast O(files) metadata fingerprint (mtime_ns + size) to power HTTP 304 without parsing JSON."""
     h = hashlib.sha1()
@@ -296,6 +351,7 @@ def compute_data_etag(store: TavernStore) -> str:
         store.directives_path,
         store.data_dir / "api_config.json",
     ]
+    watched_files.extend(_get_watched_transcript_paths(store))
     for folder in (
         store.chars_dir,
         store.lore_dir,
@@ -470,7 +526,7 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
             head = chain[-1]
 
             recovered_prose_map: dict[int, str] = {}
-            if any(n.get("role") == "assistant" and bool(n.get("summary_only", False)) for n in chain):
+            if any(needs_prose_recovery(n) for n in chain):
                 try:
                     rec = recover_antigravity_prose_cached(store, s, chain)
                     recovered_prose_map = rec.get("prose_by_floor") or {}
@@ -484,12 +540,9 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                 aidx = min(max(0, int(n.get("active_swipe", 0))), len(swipes) - 1)
                 raw_content = swipes[aidx]
                 is_summary = bool(n.get("summary_only", False))
+                needs_rec = needs_prose_recovery(n)
                 fl_num = int(n.get("floor", 0))
-                recovered_text = (
-                    recovered_prose_map.get(fl_num)
-                    if (is_summary and n.get("role") == "assistant")
-                    else None
-                )
+                recovered_text = recovered_prose_map.get(fl_num) if needs_rec else None
                 messages.append(
                     {
                         "id": n["id"],
@@ -498,7 +551,7 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                         "speaker": char["name"] if n["role"] == "assistant" else persona["name"],
                         "title": n.get("title") or f"F{n['floor']}",
                         "content": recovered_text if recovered_text else raw_content,
-                        "summary_only": is_summary,
+                        "summary_only": is_summary or (needs_rec and bool(recovered_text)),
                         "recovered_prose": bool(recovered_text),
                         "brief_summary": raw_content if recovered_text else "",
                         "choices": n.get("choices") or [],

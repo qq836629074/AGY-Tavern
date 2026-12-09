@@ -1431,13 +1431,32 @@ class TavernStore:
                 aligned_start += 1
             sliced_chain = chain[aligned_start:]
 
+        recovered_recent: dict[int, str] = {}
+        if (conv_id or session.get("bound_conv_id")) and any(
+            n.get("role") == "assistant" and not self.node_text(n).strip()
+            for n in sliced_chain
+        ):
+            try:
+                from .agy_transcript import recover_antigravity_prose_cached
+
+                rec_win = recover_antigravity_prose_cached(self, session, sliced_chain)
+                recovered_recent = rec_win.get("prose_by_floor") or {}
+            except Exception:
+                recovered_recent = {}
+
+        def _effective_text(node: dict[str, Any]) -> str:
+            raw = self.node_text(node)
+            if raw.strip():
+                return raw
+            return recovered_recent.get(int(node.get("floor", 0)), "")
+
         recent_window = [
             {
                 "floor": n["floor"],
                 "role": n["role"],
                 "speaker": char["name"] if n["role"] == "assistant" else persona["name"],
-                "content": self.node_text(n),
-                "api_content": n.get("api_content") or self.node_text(n),
+                "content": _effective_text(n),
+                "api_content": n.get("api_content") or _effective_text(n),
             }
             for n in sliced_chain
         ]
@@ -1447,7 +1466,7 @@ class TavernStore:
 
         # Tier-2/3: Split importance/pinned facts & match dynamic Entity Memory Cards
         pinned_facts, recalled_cold_facts = split_facts_by_tier(raw_facts, query_text=user_input, max_pinned=20)
-        entity_scan = user_input + "\n" + (self.node_text(head) if head else "")
+        entity_scan = user_input + "\n" + (_effective_text(head) if head else "")
         triggered_entities = match_entities(entities, entity_scan)
 
         # Tier-3 Memory Recall (alias-aware BM25 over older floors outside recent window)
