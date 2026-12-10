@@ -15,7 +15,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Sequence
 
-APP_VERSION = "0.4.2"
+APP_VERSION = "0.5.0"
 GITHUB_REPO = "qq836629074/AGY-Tavern"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 MAX_UPDATE_ZIP_BYTES = 80 * 1024 * 1024
@@ -46,6 +46,7 @@ PROTECTED_EXACT_FILES: frozenset[str] = frozenset(
         "data/image_api_config.json",
         "data/image_sources.json",
         "data/voice_pack.json",
+        "data/ext_engines.json",
         ".env",
     }
 )
@@ -56,6 +57,8 @@ PROTECTED_DIR_PREFIXES: tuple[str, ...] = (
     "data/backgrounds/",
     "data/novels/",
     "data/sfx/",
+    "data/cg/",
+    "data/voice_cache_ext/",
     "runtime/",
     ".git/",
     "__pycache__/",

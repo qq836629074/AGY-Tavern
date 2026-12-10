@@ -10,8 +10,351 @@ from typing import Any, Iterator
 
 from .llm_api import stream_llm_events
 from .models import normalize_character_card, normalize_lorebook, safe_id_path, slugify
-from .novel import NovelWorkshop
+from .novel import CHAPTER_RE, NovelWorkshop, split_chapters
 from .session import TavernStore
+
+
+_SPEECH_QUOTE_RE = re.compile(r"“[^”\n]{2,}”|「[^」\n]{2,}」|『[^』\n]{2,}』|\"[^\"\n]{2,}\"")
+_FINAL_SPOILER_TITLE_RE = re.compile(r"(?:终章|大结局|尾声|结局篇|后记|完本感言|番外)")
+_FINAL_SPOILER_TEXT_RE = re.compile(r"(?:全书完|【完】|（完）|大结局|终章)")
+_NON_CHAR_LORE_TITLE_RE = re.compile(
+    r"(?:核心法则|世界观|力量体系|修炼体系|境界|等级|法则|规则|系统|设定|地点|地图|疆域|"
+    r"势力|宗门|组织|家族|帝国|王朝|门派|学院|物品|道具|法宝|神器|功法|技能|历史|时间线|编年)"
+)
+_CHAR_HINT_RE = re.compile(
+    r"(?:人物|角色|性格|外貌|衣着|态度|好感|关系|身份|少女|少年|青年|女子|男子|老者|"
+    r"师尊|师姐|师妹|学姐|学妹|女主|女配|男主|男配|反派|同伴|挚友|宿敌|她|他)"
+)
+_ACTION_SPEECH_CUE_RE = re.compile(
+    r"(?:道|说|笑|叹|哼|问|答|睨|瞥|挑眉|微怔|轻声|冷声|低声|缓声|沉声|开口|摇头|点头|"
+    r"抬眼|垂眸|蹙眉|勾唇|转身|迈步|握|看|望|抿|顿了顿|沉默)"
+)
+
+
+def _clean_distilled_char_name(raw_comment: str, keys: list[str] | None = None) -> tuple[str, list[str]]:
+    """Extract canonical character name + aliases from a lorebook entry comment & keys."""
+    cmt = str(raw_comment or "").strip()
+    cmt = re.sub(r"^(?:核心人物|主要人物|登场人物|人物档案|人物词条|角色档案|角色|人物)\s*[:：·\-—]\s*", "", cmt)
+    cmt = re.split(r"[\(（【\[·\-—:：/｜|]", cmt, maxsplit=1)[0].strip()
+
+    clean_keys = [str(k).strip() for k in (keys or []) if 2 <= len(str(k).strip()) <= 12]
+    primary = cmt if (2 <= len(cmt) <= 12 and not _NON_CHAR_LORE_TITLE_RE.search(cmt)) else ""
+    if not primary and clean_keys:
+        primary = clean_keys[0]
+    aliases = [k for k in clean_keys if k != primary]
+    return primary, aliases
+
+
+def _discover_distilled_characters(
+    entries: list[dict[str, Any]],
+    explicit_cards: list[dict[str, Any]] | None = None,
+    exclude_names: set[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Identify distilled characters (name + aliases) from lore entries and optional character cards."""
+    excluded = {n.strip() for n in (exclude_names or set()) if n and n.strip()}
+    discovered: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for card in explicit_cards or []:
+        if not isinstance(card, dict):
+            continue
+        nm = str(card.get("name") or "").strip()
+        nm = re.split(r"[\(（【\[·]", nm, maxsplit=1)[0].strip()
+        if not nm or len(nm) < 2 or nm in excluded or nm in seen:
+            continue
+        aliases = [str(a).strip() for a in (card.get("aliases") or card.get("keys") or []) if 2 <= len(str(a).strip()) <= 12 and str(a).strip() != nm]
+        seen.add(nm)
+        discovered.append({"name": nm, "aliases": aliases})
+
+    for entry in entries or []:
+        if not isinstance(entry, dict) or bool(entry.get("constant", False)):
+            continue
+        cmt_raw = str(entry.get("comment") or "").strip()
+        content_raw = str(entry.get("content") or "").strip()
+        keys_raw = [str(k).strip() for k in (entry.get("keys") or []) if str(k).strip()]
+
+        if _NON_CHAR_LORE_TITLE_RE.search(cmt_raw) and not re.search(r"(?:人物|角色)", cmt_raw):
+            continue
+        primary, aliases = _clean_distilled_char_name(cmt_raw, keys_raw)
+        if not primary or primary in excluded or primary in seen:
+            continue
+        if _NON_CHAR_LORE_TITLE_RE.search(primary):
+            continue
+        if content_raw and not _CHAR_HINT_RE.search(cmt_raw + " " + content_raw):
+            continue
+        seen.add(primary)
+        discovered.append({"name": primary, "aliases": aliases})
+
+    return discovered
+
+
+def _split_paragraph_keep_quotes(para: str) -> list[str]:
+    """Split a long paragraph into sentence units without ever slicing inside quoted dialogue."""
+    units: list[str] = []
+    buf: list[str] = []
+    close_expected = ""
+    quote_pairs = {"“": "”", "「": "」", "『": "』", '"': '"'}
+
+    for ch in para:
+        buf.append(ch)
+        if close_expected:
+            if ch == close_expected:
+                close_expected = ""
+            continue
+        if ch in quote_pairs:
+            close_expected = quote_pairs[ch]
+            continue
+        if ch in "。！？!?；;":
+            seg = "".join(buf).strip()
+            if seg:
+                units.append(seg)
+            buf = []
+    tail = "".join(buf).strip()
+    if tail:
+        units.append(tail)
+    return units
+
+
+def _is_only_object_target(narr_text: str, names: list[str]) -> bool:
+    """Return True if every mention of the character in narration is an object addressed by someone else."""
+    found_any = False
+    for nm in names:
+        for m in re.finditer(re.escape(nm), narr_text):
+            found_any = True
+            prefix = narr_text[max(0, m.start() - 6) : m.start()]
+            # If preceded by prepositions like 对/向/朝/冲/问/看着/望着 + name, this occurrence is an object target
+            if re.search(r"(?:对|向|朝|冲|问|看着|望着|盯着|看向|扶起|拉住|喊|叫)着?$", prefix):
+                continue
+            return False
+    return found_any
+
+
+def _extract_safe_chapter_texts(
+    source: str | list[Any],
+    avoid_final_chapter: bool = True,
+    total_chapters: int | None = None,
+) -> list[str]:
+    """Normalize raw text or chapter list into safe chapter texts (excluding final chapter spoilers)."""
+    chapters: list[dict[str, Any]] = []
+    if isinstance(source, list):
+        for idx, item in enumerate(source, start=1):
+            if isinstance(item, dict):
+                chapters.append(
+                    {
+                        "index": int(item.get("index", idx)),
+                        "title": str(item.get("title") or ""),
+                        "content": str(item.get("content") or ""),
+                    }
+                )
+            elif isinstance(item, str) and item.strip():
+                first_ln = item.strip().splitlines()[0][:60]
+                chapters.append({"index": idx, "title": first_ln, "content": item})
+    else:
+        raw = str(source or "").strip()
+        if not raw:
+            return []
+        bundle_parts = re.split(r"(?:^|\n)={3,}\s*第\s*\d+\s*章[^\n]*={3,}\s*\n", raw)
+        if len(bundle_parts) > 2:
+            for idx, part in enumerate([p for p in bundle_parts if p.strip()], start=1):
+                first_ln = part.strip().splitlines()[0][:60]
+                chapters.append({"index": idx, "title": first_ln, "content": part})
+        elif len(list(CHAPTER_RE.finditer(raw))) >= 2:
+            chapters = split_chapters(raw)
+        else:
+            chapters = [{"index": 1, "title": "", "content": raw}]
+
+    if not chapters:
+        return []
+
+    if avoid_final_chapter:
+        if len(chapters) >= 2:
+            eff_total = int(total_chapters) if (total_chapters and int(total_chapters) >= 2) else None
+            filtered: list[dict[str, Any]] = []
+            for i, ch in enumerate(chapters):
+                if eff_total is not None and int(ch.get("index", i + 1)) >= eff_total:
+                    continue
+                if eff_total is None and i == len(chapters) - 1:
+                    continue
+                if _FINAL_SPOILER_TITLE_RE.search(str(ch.get("title") or "")):
+                    continue
+                filtered.append(ch)
+            if filtered:
+                return [c["content"] for c in filtered if str(c.get("content") or "").strip()]
+        else:
+            # Single-chapter text: trim obvious ending spoiler paragraphs & last 15% tail if multi-paragraph
+            paras = [p.strip() for p in str(chapters[0]["content"]).splitlines() if p.strip()]
+            paras = [p for p in paras if not _FINAL_SPOILER_TEXT_RE.search(p)]
+            if len(paras) >= 7:
+                cutoff = max(1, int(len(paras) * 0.85))
+                return ["\n".join(paras[:cutoff])]
+            return ["\n".join(paras)]
+
+    return [str(c.get("content") or "") for c in chapters if str(c.get("content") or "").strip()]
+
+
+def extract_character_dialogue_quotes(
+    source: str | list[Any],
+    char_name: str,
+    aliases: list[str] | None = None,
+    max_quotes: int = 5,
+    min_len: int = 25,
+    max_len: int = 120,
+    avoid_final_chapter: bool = True,
+    total_chapters: int | None = None,
+) -> list[str]:
+    """Extract up to `max_quotes` (default 5) authentic original dialogue passages for `char_name`.
+
+    Prefers 25-120 char passages containing BOTH character action/expression AND quoted speech
+    spoken by that character, avoiding pure narration and final-chapter spoilers.
+    """
+    primary = str(char_name or "").strip()
+    names = [n for n in [primary, *[str(a).strip() for a in (aliases or [])]] if len(n) >= 2]
+    # Deduplicate names longest-first
+    names = sorted(set(names), key=len, reverse=True)
+    if not names or max_quotes <= 0:
+        return []
+
+    chapter_texts = _extract_safe_chapter_texts(
+        source, avoid_final_chapter=avoid_final_chapter, total_chapters=total_chapters
+    )
+    if not chapter_texts:
+        return []
+
+    candidates: list[tuple[float, int, str, str]] = []  # (score, order, passage, quote_sig)
+    order_counter = 0
+
+    def _evaluate_passage(raw_cand: str) -> None:
+        nonlocal order_counter
+        cand = re.sub(r"\s+", " ", raw_cand).strip()
+        c_len = len(cand)
+        if c_len < 18 or c_len > max_len:
+            return
+        if _FINAL_SPOILER_TEXT_RE.search(cand):
+            return
+
+        quotes = _SPEECH_QUOTE_RE.findall(cand)
+        if not quotes:
+            return
+
+        narr_part = _SPEECH_QUOTE_RE.sub(" ", cand)
+        if not any(nm in narr_part for nm in names):
+            return
+        if _is_only_object_target(narr_part, names):
+            return
+
+        narr_clean = re.sub(r"[\s，,。！？!?：:；;——…\-—（）()《》〈〉·]+", "", narr_part)
+        # Ensure real action/description exists alongside the character's name (never bare "Name：“...”")
+        longest_hit = max((len(nm) for nm in names if nm in narr_part), default=0)
+        if len(narr_clean) < longest_hit + 3:
+            return
+
+        score = 0.0
+        if min_len <= c_len <= max_len:
+            score += 100.0
+            # Gentle preference for rich mid-range 35..105 char beats
+            if 32 <= c_len <= 108:
+                score += 15.0
+        else:
+            score += 20.0  # 18..24 fallback only when strict 25..120 passages are scarce
+
+        if primary and primary in narr_part:
+            score += 12.0
+        if _ACTION_SPEECH_CUE_RE.search(narr_part):
+            score += 18.0
+        # Reward when character name appears directly in the clause adjacent to the quote
+        for nm in names:
+            if re.search(rf"{re.escape(nm)}[^。！？!?\n]{{0,28}}[：:，“「『\"]", cand):
+                score += 20.0
+                break
+            if re.search(rf"[”」』\"][^。！？!?\n]{{0,14}}{re.escape(nm)}", cand):
+                score += 14.0
+                break
+
+        quote_sig = "".join(q.strip("“”「」『』\" ") for q in quotes)
+        if len(quote_sig) < 2:
+            return
+        order_counter += 1
+        candidates.append((score, order_counter, cand, quote_sig))
+
+    for ch_text in chapter_texts:
+        paras = [ln.strip() for ln in ch_text.splitlines() if ln.strip() and not CHAPTER_RE.match(ln.strip())]
+        for p_idx, para in enumerate(paras):
+            has_q = bool(_SPEECH_QUOTE_RE.search(para))
+            if has_q:
+                if len(para) <= max_len:
+                    _evaluate_passage(para)
+                    if len(para) < min_len and p_idx > 0 and not _SPEECH_QUOTE_RE.search(paras[p_idx - 1]):
+                        joined_prev = f"{paras[p_idx - 1]} {para}".strip()
+                        if len(joined_prev) <= max_len:
+                            _evaluate_passage(joined_prev)
+                else:
+                    units = _split_paragraph_keep_quotes(para)
+                    for i in range(len(units)):
+                        acc = ""
+                        for j in range(i, min(len(units), i + 4)):
+                            acc = f"{acc}{units[j]}" if acc else units[j]
+                            if len(acc) > max_len:
+                                break
+                            if len(acc) >= min_len:
+                                _evaluate_passage(acc)
+
+    if not candidates:
+        return []
+
+    # Sort best score first, preserving narrative order on ties
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    selected: list[tuple[int, str]] = []
+    seen_sigs: set[str] = set()
+    for _sc, ord_idx, passage, q_sig in candidates:
+        if q_sig in seen_sigs or any(q_sig in prev or prev in q_sig for prev in seen_sigs if len(prev) >= 6):
+            continue
+        seen_sigs.add(q_sig)
+        selected.append((ord_idx, passage))
+        if len(selected) >= max_quotes:
+            break
+
+    # Emit selected quotes in natural story chronology
+    selected.sort(key=lambda item: item[0])
+    return [p for _, p in selected]
+
+
+def format_mes_example_blocks(quotes: list[str]) -> str:
+    """Format extracted authentic dialogue passages as SillyTavern `<START>` example blocks."""
+    blocks = [f"<START>\n{str(q).strip()}" for q in (quotes or []) if str(q).strip()]
+    return "\n".join(blocks)
+
+
+def _load_novel_chapters_for_distill_quotes(
+    nw: NovelWorkshop,
+    manifest: dict[str, Any],
+    end_ch: int,
+) -> list[dict[str, Any]]:
+    """Load imported novel chapters up to `end_ch` for authentic quote extraction (excluding final chapter)."""
+    novel_id = str(manifest.get("id") or "")
+    ch_meta_list = list(manifest.get("chapters") or [])
+    if not novel_id or not ch_meta_list:
+        return []
+    ch_dir = nw._novel_dir(novel_id) / "chapters"
+    loaded: list[dict[str, Any]] = []
+    max_idx = max(1, int(end_ch))
+    for cm in ch_meta_list:
+        idx = int(cm.get("index", 0))
+        if idx <= 0 or idx > max_idx:
+            continue
+        fp = ch_dir / str(cm.get("file") or f"ch_{idx:04d}.txt")
+        if not fp.exists():
+            continue
+        try:
+            loaded.append(
+                {
+                    "index": idx,
+                    "title": str(cm.get("title") or ""),
+                    "content": fp.read_text(encoding="utf-8"),
+                }
+            )
+        except OSError:
+            continue
+    return loaded
 
 
 def _loads_tolerant_json(candidate: str) -> Any:
@@ -308,6 +651,38 @@ def _apply_distilled_result(
                 sc["summary"] = (str(sc.get("summary") or "") + "；" + extra_sum).strip("；")
             store._write_json(safe_id_path(store.scenarios_dir, scen_id, ".json"), sc)
 
+            # 3. Extract up to 5 authentic <START> dialogue quotes for newly distilled characters
+            appended_quote_counts: dict[str, int] = {}
+            ch_docs = _load_novel_chapters_for_distill_quotes(nw, manifest, end_ch)
+            total_ch = int(manifest.get("chapter_count") or len(manifest.get("chapters") or []))
+            if ch_docs:
+                new_chars = _discover_distilled_characters(list(data.get("new_lore_entries") or []))
+                if new_chars:
+                    try:
+                        wcard = store.get_character(world_id)
+                    except Exception:
+                        wcard = None
+                    if isinstance(wcard, dict):
+                        existing_ex = str(wcard.get("mes_example") or "").strip()
+                        extra_blocks: list[str] = []
+                        for ch_info in new_chars:
+                            qs = extract_character_dialogue_quotes(
+                                ch_docs,
+                                ch_info["name"],
+                                aliases=ch_info.get("aliases"),
+                                max_quotes=5,
+                                avoid_final_chapter=True,
+                                total_chapters=total_ch,
+                            )
+                            fresh_qs = [q for q in qs if q not in existing_ex]
+                            if fresh_qs:
+                                appended_quote_counts[ch_info["name"]] = len(fresh_qs)
+                                extra_blocks.append(format_mes_example_blocks(fresh_qs))
+                        if extra_blocks:
+                            merged_ex = "\n".join([b for b in [existing_ex, *extra_blocks] if b]).strip()
+                            wcard["mes_example"] = merged_ex
+                            store._write_json(safe_id_path(store.chars_dir, world_id, ".json"), wcard)
+
         nw.mark_distilled(novel_id, f"{start_ch}-{end_ch}", world_id=world_id, scenario_id=scen_id, lorebook_id=lore_id)
         return {
             "mode": "append",
@@ -316,6 +691,7 @@ def _apply_distilled_result(
             "scenario_id": scen_id,
             "added_lore": added_lore,
             "added_acts": added_acts,
+            "character_quotes": appended_quote_counts,
         }
 
     # Full 4-piece creation
@@ -411,8 +787,67 @@ def _apply_distilled_result(
         "tags": list(p_raw.get("tags") or ["原著主角", title]),
     }
 
+    # Auto-extract up to 5 authentic original dialogue quotes (<START> blocks) per distilled character
+    ch_docs = _load_novel_chapters_for_distill_quotes(nw, manifest, end_ch)
+    total_ch = int(manifest.get("chapter_count") or len(manifest.get("chapters") or []))
+    explicit_char_cards_raw = list(data.get("characters") or data.get("character_cards") or [])
+    extra_norm_char_cards: list[dict[str, Any]] = []
+    character_quotes: dict[str, int] = {}
+
+    if ch_docs:
+        distilled_chars = _discover_distilled_characters(
+            list(data.get("lore_entries") or []),
+            explicit_cards=explicit_char_cards_raw,
+            exclude_names={persona_obj["name"]} if persona_obj["name"] != "主角" else set(),
+        )
+        quotes_map: dict[str, list[str]] = {}
+        world_ex_blocks: list[str] = []
+        for ch_info in distilled_chars:
+            cname = ch_info["name"]
+            qs = extract_character_dialogue_quotes(
+                ch_docs,
+                cname,
+                aliases=ch_info.get("aliases"),
+                max_quotes=5,
+                avoid_final_chapter=True,
+                total_chapters=total_ch,
+            )
+            if qs:
+                quotes_map[cname] = qs
+                character_quotes[cname] = len(qs)
+                world_ex_blocks.append(format_mes_example_blocks(qs))
+
+        if world_ex_blocks:
+            existing_wc_ex = str(norm_card.get("mes_example") or "").strip()
+            norm_card["mes_example"] = (
+                f"{existing_wc_ex}\n" + "\n".join(world_ex_blocks)
+                if (existing_wc_ex and "<START>" in existing_wc_ex)
+                else "\n".join(world_ex_blocks)
+            ).strip()
+
+        for idx, raw_cc in enumerate(explicit_char_cards_raw, start=1):
+            if not isinstance(raw_cc, dict) or not str(raw_cc.get("name") or "").strip():
+                continue
+            cc_id = str(raw_cc.get("id") or f"{novel_id}_char_{slugify(str(raw_cc['name'])) or idx}").strip()
+            cc_norm = normalize_character_card(raw_cc, card_id=cc_id)
+            cc_short = re.split(r"[\(（【\[·]", cc_norm["name"], maxsplit=1)[0].strip()
+            qs_cc = quotes_map.get(cc_short) or extract_character_dialogue_quotes(
+                ch_docs,
+                cc_short,
+                aliases=raw_cc.get("aliases") if isinstance(raw_cc.get("aliases"), list) else None,
+                max_quotes=5,
+                avoid_final_chapter=True,
+                total_chapters=total_ch,
+            )
+            if qs_cc:
+                cc_norm["mes_example"] = format_mes_example_blocks(qs_cc)
+                character_quotes[cc_short] = len(qs_cc)
+            extra_norm_char_cards.append(cc_norm)
+
     with store._store_lock():
         store._write_json(safe_id_path(store.chars_dir, world_id, ".json"), norm_card)
+        for cc_norm in extra_norm_char_cards:
+            store._write_json(safe_id_path(store.chars_dir, cc_norm["id"], ".json"), cc_norm)
         store._write_json(safe_id_path(store.lore_dir, lore_id, ".json"), norm_lore)
         store._write_json(safe_id_path(store.scenarios_dir, scen_id, ".json"), scenario_obj)
         store._write_json(safe_id_path(store.personas_dir, persona_id, ".json"), persona_obj)
@@ -440,6 +875,7 @@ def _apply_distilled_result(
         "persona_id": persona_id,
         "lore_count": len(norm_lore["entries"]),
         "act_count": len(acts),
+        "character_quotes": character_quotes,
     }
 
 

@@ -9,6 +9,8 @@ import hashlib
 import json
 import mimetypes
 import re
+import ipaddress
+import secrets
 import socket
 import sys
 import tempfile
@@ -127,6 +129,50 @@ from core.llm_api import (
     test_api_connection,
 )
 from core.lorebook import evaluate_lorebooks
+from core.lore_manager import (
+    analyze_lorebook_conflicts,
+    batch_toggle_lorebook,
+    create_lorebook,
+    extract_embedded_character_book,
+    get_lore_manager_overview,
+    rename_lorebook,
+    search_lore_entries,
+    update_lore_entry,
+)
+from core.ext_config import (
+    load_ext_config,
+    probe_all_engines,
+    redact_ext_config,
+    save_ext_config,
+)
+from core.ext_image import (
+    ExtEngineDisabledError,
+    cancel_image_job,
+    fetch_checkpoints,
+    get_default_workflow_templates,
+    get_image_job_status,
+    list_floor_cgs,
+    list_image_jobs,
+    resolve_cg_file,
+    start_floor_cg_job,
+    start_sprite_forge_job,
+    start_sprite_slot_reroll,
+)
+from core.ext_voice import (
+    clear_voice_cache,
+    get_voice_cache_stats,
+    resolve_cached_voice_file,
+    synthesize_speech,
+)
+from core.tree_scenario_ops import (
+    handle_branch_delete_post,
+    handle_branch_rename_post,
+    handle_scenario_acts_post,
+    handle_scenario_detail_get,
+    handle_scenario_update_post,
+    handle_tree_node_edit_post,
+    handle_tree_node_get,
+)
 from core.memory import merge_summary_safely, prune_key_facts
 from core.models import normalize_character_card, normalize_lorebook, safe_id_path, slugify
 from core.novel import NovelWorkshop
@@ -212,6 +258,52 @@ def _clear_custom_bg(store: TavernStore) -> None:
     for ext, _ in _BG_FORMATS:
         (bg_dir / f"custom_bg{ext}").unlink(missing_ok=True)
 ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+LAN_MODE_ENABLED: bool = False
+LAN_PIN_CODE: str = ""
+LAN_AUTH_TOKEN: str = ""
+
+
+def _is_private_lan_host(hostname: str) -> bool:
+    """Return True if hostname is a private RFC1918 LAN IPv4 address (never public internet)."""
+    h = str(hostname or "").strip().lower()
+    if h in ALLOWED_LOCAL_HOSTS:
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return bool(ip.is_private and not ip.is_loopback and not ip.is_link_local)
+    except ValueError:
+        return False
+
+
+def _detect_lan_ipv4() -> str:
+    """Best-effort local LAN IPv4 detection (no outbound traffic sent)."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))
+        ip = s.getsockname()[0]
+        if ip and not ip.startswith("127."):
+            return ip
+    except Exception:
+        pass
+    finally:
+        s.close()
+    return "127.0.0.1"
+
+
+def _lan_pin_login_html(error_msg: str = "") -> bytes:
+    err_html = f'<div style="color:#ff7b7b;font-size:13px;margin-bottom:10px;">{error_msg}</div>' if error_msg else ""
+    html = f"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>AGY-Tavern 局域网安全验证</title>
+<style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#111420;color:#eef2ff;font-family:system-ui,-apple-system,sans-serif;}}
+.card{{width:min(360px,90vw);background:#1b2033;border:1px solid rgba(255,255,255,.12);border-radius:16px;padding:24px;box-shadow:0 16px 40px rgba(0,0,0,.45);text-align:center;}}
+input{{width:100%;box-sizing:border-box;padding:12px;font-size:20px;letter-spacing:6px;text-align:center;border-radius:10px;border:1px solid rgba(255,255,255,.2);background:#0f1320;color:#fff;margin:12px 0;}}
+button{{width:100%;padding:11px;border:none;border-radius:10px;background:#6d5dfc;color:#fff;font-size:15px;font-weight:600;cursor:pointer;}}</style>
+</head><body><div class="card"><h2 style="margin:0 0 8px;">📱 AGY-Tavern 局域网访问</h2>
+<p style="font-size:13px;color:#9aa4b5;margin:0 0 12px;">请输入电脑端终端显示的 6 位安全口令（PIN）</p>{err_html}
+<form method="POST" action="/api/lan/auth"><input name="pin" type="password" inputmode="numeric" maxlength="12" placeholder="••••••" autofocus required/>
+<button type="submit">验证并进入酒馆</button></form></div></body></html>"""
+    return html.encode("utf-8")
 _SESSION_LIST_CACHE: dict[str, tuple[int, int, dict[str, Any]]] = {}
 _SESSION_LIST_CACHE_LOCK = threading.Lock()
 CSP_HEADER = (
@@ -802,12 +894,32 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _is_host_allowed(self, hostname: str) -> bool:
+        if hostname in ALLOWED_LOCAL_HOSTS:
+            return True
+        if LAN_MODE_ENABLED and _is_private_lan_host(hostname):
+            return True
+        return False
+
+    def _is_lan_authenticated(self) -> bool:
+        if not LAN_MODE_ENABLED or not LAN_AUTH_TOKEN:
+            return True
+        client_ip = str((self.client_address or ("", 0))[0] or "")
+        if client_ip in ("127.0.0.1", "::1", "localhost"):
+            return True
+        cookie_hdr = self.headers.get("Cookie") or ""
+        for part in cookie_hdr.split(";"):
+            k, _, v = part.strip().partition("=")
+            if k.strip() == "agy_lan_token" and secrets.compare_digest(v.strip(), LAN_AUTH_TOKEN):
+                return True
+        return False
+
     def _check_local_request(self, require_same_origin: bool = False) -> tuple[bool, str]:
-        """Validate Host and browser Origin/Referer against localhost to block cross-site CSRF."""
+        """Validate Host and browser Origin/Referer against localhost (or private LAN when --lan is enabled)."""
         host_hdr = self.headers.get("Host", "")
         if host_hdr:
             hostname = _extract_host_without_port(host_hdr)
-            if hostname not in ALLOWED_LOCAL_HOSTS:
+            if not self._is_host_allowed(hostname):
                 return False, "Forbidden Host header"
         if require_same_origin:
             origin = (self.headers.get("Origin") or "").strip()
@@ -815,13 +927,13 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 if origin.lower() == "null":
                     return False, "Blocked null Origin"
                 ohost = (urlparse(origin).hostname or "").lower()
-                if ohost not in ALLOWED_LOCAL_HOSTS:
+                if not self._is_host_allowed(ohost):
                     return False, "Blocked cross-origin request"
             else:
                 referer = (self.headers.get("Referer") or "").strip()
                 if referer:
                     rhost = (urlparse(referer).hostname or "").lower()
-                    if rhost not in ALLOWED_LOCAL_HOSTS:
+                    if not self._is_host_allowed(rhost):
                         return False, "Blocked cross-origin referer"
         return True, ""
 
@@ -865,6 +977,13 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
 
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
+
+        if LAN_MODE_ENABLED and not self._is_lan_authenticated():
+            if path.startswith("/api/"):
+                self._send_json({"error": "需要局域网 PIN 口令验证", "lan_auth_required": True}, 401)
+            else:
+                self._send_bytes(_lan_pin_login_html(), "text/html; charset=utf-8", status=401)
+            return
 
         try:
             if path == "/api/ping":
@@ -1020,6 +1139,107 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(get_offline_download_status(self.store))
                 return
 
+            # ---- v0.5.0 Lorebook Manager, Scenario/Tree & External Engine GET Routes ----
+            if path == "/api/lorebook/manager/overview":
+                qs = parse_qs(parsed.query)
+                sid = str((qs.get("session_id") or [""])[0]).strip() or None
+                self._send_json(get_lore_manager_overview(self.store, session_id=sid))
+                return
+
+            if path == "/api/lorebook/search":
+                qs = parse_qs(parsed.query)
+                q = str((qs.get("q") or qs.get("query") or [""])[0])
+                bid = str((qs.get("book_id") or [""])[0]).strip() or None
+                en_only = str((qs.get("enabled_only") or [""])[0]).strip().lower() in ("1", "true", "yes")
+                self._send_json(search_lore_entries(self.store, query=q, book_id=bid, enabled_only=en_only))
+                return
+
+            if path == "/api/lorebook/conflicts":
+                qs = parse_qs(parsed.query)
+                sid = str((qs.get("session_id") or [""])[0]).strip() or None
+                inc_emb = str((qs.get("include_embedded") or ["1"])[0]).strip().lower() not in ("0", "false", "no")
+                bids = [str(x).strip() for x in (qs.get("book_id") or []) if str(x).strip()] or None
+                self._send_json(
+                    analyze_lorebook_conflicts(
+                        self.store,
+                        book_ids=bids,
+                        include_embedded=inc_emb,
+                        session_id=sid,
+                    )
+                )
+                return
+
+            if path == "/api/scenario/detail":
+                qs = parse_qs(parsed.query)
+                sc_id = str((qs.get("id") or qs.get("scenario_id") or [""])[0]).strip()
+                self._send_json(handle_scenario_detail_get(self.store, sc_id))
+                return
+
+            if path == "/api/session/tree/node":
+                qs = parse_qs(parsed.query)
+                nid = str((qs.get("node_id") or qs.get("id") or [""])[0]).strip()
+                sid = str((qs.get("session_id") or [""])[0]).strip() or None
+                self._send_json(handle_tree_node_get(self.store, nid, session_id=sid))
+                return
+
+            if path == "/api/ext/config":
+                self._send_json(
+                    {
+                        "ok": True,
+                        "config": redact_ext_config(load_ext_config(self.store)),
+                        "templates": get_default_workflow_templates(),
+                        "voice_cache_stats": get_voice_cache_stats(self.store),
+                    }
+                )
+                return
+
+            if path == "/api/ext/image/checkpoints":
+                self._send_json(fetch_checkpoints(self.store))
+                return
+
+            if path == "/api/ext/image/jobs":
+                self._send_json({"ok": True, "jobs": list_image_jobs()})
+                return
+
+            if path.startswith("/api/ext/image/jobs/"):
+                job_id = path[len("/api/ext/image/jobs/"):].strip("/")
+                self._send_json(get_image_job_status(job_id))
+                return
+
+            if path == "/api/ext/cg":
+                qs = parse_qs(parsed.query)
+                sid = str((qs.get("session_id") or [""])[0]).strip()
+                self._send_json({"ok": True, "items": list_floor_cgs(self.store, session_id=sid)})
+                return
+
+            if path.startswith("/api/ext/cg/"):
+                fname = path[len("/api/ext/cg/"):].strip("/")
+                cg_path = resolve_cg_file(self.store, fname)
+                if not cg_path:
+                    self._send_json({"error": "CG image not found"}, 404)
+                    return
+                cmime, _ = mimetypes.guess_type(str(cg_path))
+                self._send_bytes(
+                    cg_path.read_bytes(),
+                    cmime or "image/png",
+                    extra_headers={"Cache-Control": "no-cache"},
+                )
+                return
+
+            if path.startswith("/api/ext/voice/cache/"):
+                fname = path[len("/api/ext/voice/cache/"):].strip("/")
+                found_voice = resolve_cached_voice_file(self.store, fname)
+                if not found_voice:
+                    self._send_json({"error": "Cached voice clip not found"}, 404)
+                    return
+                vp, vmime = found_voice
+                self._send_bytes(
+                    vp.read_bytes(),
+                    vmime or "audio/wav",
+                    extra_headers={"Cache-Control": "public, max-age=86400"},
+                )
+                return
+
             if path == "/api/media/proxy":
                 qs = parse_qs(parsed.query)
                 img_url = str((qs.get("url") or [""])[0]).strip()
@@ -1158,6 +1378,8 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 ctype += "; charset=utf-8"
             extra = {"Content-Security-Policy": CSP_HEADER} if target.suffix.lower() == ".html" else None
             self._send_bytes(target.read_bytes(), ctype, extra_headers=extra)
+        except ExtEngineDisabledError as exc:
+            self._send_json({"ok": False, "disabled": True, "error": _sanitize_error_msg(exc)}, 400)
         except ValueError as exc:
             self._send_json({"error": _sanitize_error_msg(exc)}, 400)
         except Exception as exc:
@@ -1637,6 +1859,40 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
         try:
             store = self.store
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if path == "/api/lan/auth":
+                raw = self._read_raw_body(4096, label="PIN验证")
+                pin_val = ""
+                if ctype == "application/json":
+                    try:
+                        pin_val = str(json.loads(raw.decode("utf-8")).get("pin") or "").strip()
+                    except Exception:
+                        pin_val = ""
+                else:
+                    qs_form = parse_qs(raw.decode("utf-8", errors="replace"))
+                    pin_val = str((qs_form.get("pin") or [""])[0]).strip()
+                if LAN_MODE_ENABLED and LAN_PIN_CODE and secrets.compare_digest(pin_val, LAN_PIN_CODE):
+                    if ctype == "application/json":
+                        self._send_bytes(
+                            json.dumps({"ok": True}).encode("utf-8"),
+                            "application/json; charset=utf-8",
+                            extra_headers={"Set-Cookie": f"agy_lan_token={LAN_AUTH_TOKEN}; Path=/; HttpOnly; SameSite=Lax"},
+                        )
+                    else:
+                        self.send_response(302)
+                        self.send_header("Location", "/")
+                        self.send_header("Set-Cookie", f"agy_lan_token={LAN_AUTH_TOKEN}; Path=/; HttpOnly; SameSite=Lax")
+                        self.end_headers()
+                else:
+                    if ctype == "application/json":
+                        self._send_json({"ok": False, "error": "口令错误"}, 401)
+                    else:
+                        self._send_bytes(_lan_pin_login_html("口令错误，请核对电脑端显示的 6 位 PIN"), "text/html; charset=utf-8", status=401)
+                return
+
+            if LAN_MODE_ENABLED and not self._is_lan_authenticated():
+                self._send_json({"error": "需要局域网 PIN 口令验证", "lan_auth_required": True}, 401)
+                return
+
             if path == "/api/import/novel" and ctype != "application/json":
                 qs = parse_qs(parsed.query)
                 raw_name = (qs.get("filename") or [None])[0] or self.headers.get("X-Filename") or "novel.txt"
@@ -2118,7 +2374,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/session/checkout":
-                res = store.checkout_branch(body["name"])
+                res = store.checkout_branch(str(body.get("name") or body.get("branch") or ""))
                 self._send_json({"ok": True, **res})
                 return
 
@@ -2161,6 +2417,18 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/session/tree/delete":
                 res = store.delete_tree_node(str(body["node_id"]))
                 self._send_json({"ok": True, **res})
+                return
+
+            if path == "/api/session/tree/edit":
+                self._send_json(handle_tree_node_edit_post(store, body))
+                return
+
+            if path == "/api/session/branch/rename":
+                self._send_json(handle_branch_rename_post(store, body))
+                return
+
+            if path == "/api/session/branch/delete":
+                self._send_json(handle_branch_delete_post(store, body))
                 return
 
             if path == "/api/session/entity/promote":
@@ -2212,6 +2480,14 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/scenario/save":
                 sc = store.save_scenario(body)
                 self._send_json({"ok": True, "scenario": sc})
+                return
+
+            if path == "/api/scenario/update":
+                self._send_json(handle_scenario_update_post(store, body))
+                return
+
+            if path == "/api/scenario/acts":
+                self._send_json(handle_scenario_acts_post(store, body))
                 return
 
             if path == "/api/scenario/delete":
@@ -2401,6 +2677,49 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": ok})
                 return
 
+            if path == "/api/lorebook/batch_toggle":
+                res = batch_toggle_lorebook(
+                    store,
+                    book_id=str(body["book_id"]),
+                    enabled=bool(body["enabled"]),
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/lorebook/search":
+                res = search_lore_entries(
+                    store,
+                    query=str(body.get("query") or body.get("q") or ""),
+                    book_id=body.get("book_id") or None,
+                    enabled_only=bool(body.get("enabled_only", False)),
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/lorebook/conflicts":
+                res = analyze_lorebook_conflicts(
+                    store,
+                    book_ids=body.get("book_ids") or None,
+                    include_embedded=bool(body.get("include_embedded", True)),
+                    session_id=body.get("session_id") or None,
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/lorebook/extract_embedded":
+                res = extract_embedded_character_book(
+                    store,
+                    char_id=str(body["char_id"]),
+                    new_book_id=body.get("new_book_id") or None,
+                    new_book_name=body.get("new_book_name") or None,
+                    disable_embedded=bool(body.get("disable_embedded", True)),
+                    clear_embedded=bool(body.get("clear_embedded", False)),
+                    mount_to_session=bool(body.get("mount_to_session", True)),
+                    session_id=body.get("session_id") or None,
+                )
+                self._send_json(res)
+                return
+
             if path == "/api/preset/save":
                 pr = store.save_preset(body)
                 self._send_json({"ok": True, "preset": pr})
@@ -2449,6 +2768,47 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                         self._send_json({"ok": True, "scope": "global", "preload_all_lore": saved_val})
                 return
 
+            if path == "/api/config/lore_budget":
+                raw_b = int(body.get("lore_budget_chars") or 12000)
+                clamped_b = max(2000, min(40000, raw_b))
+                with store._store_lock():
+                    cfg = store.get_config()
+                    cfg["lore_budget_chars"] = clamped_b
+                    store.save_config(cfg)
+                self._send_json({"ok": True, "lore_budget_chars": clamped_b})
+                return
+
+            if path == "/api/lorebook/create":
+                res = create_lorebook(
+                    store,
+                    name=str(body.get("name") or ""),
+                    description=str(body.get("description") or ""),
+                    mount_to_session=bool(body.get("mount_to_session", False)),
+                    session_id=str(body.get("session_id") or "").strip() or None,
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/lorebook/rename":
+                res = rename_lorebook(
+                    store,
+                    str(body.get("book_id") or ""),
+                    name=str(body.get("name") or ""),
+                    description=body.get("description") if "description" in body else None,
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/lorebook/update_entry":
+                res = update_lore_entry(
+                    store,
+                    str(body.get("book_id") or ""),
+                    str(body.get("uid") or ""),
+                    body,
+                )
+                self._send_json(res)
+                return
+
             if path == "/api/lorebook/add_entry":
                 book_id = str(body["book_id"])
                 with store._store_lock():
@@ -2459,6 +2819,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                         "uid": new_uid,
                         "comment": body.get("comment") or "新词条",
                         "content": body.get("content") or "",
+                        "state_condition": str(body.get("state_condition") or "").strip(),
                         "keys": body.get("keys") or [],
                         "secondary_keys": body.get("secondary_keys") or [],
                         "selective": bool(body.get("secondary_keys")),
@@ -2656,7 +3017,19 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 # Security: ONLY inherit saved api_key when testing an explicitly saved profile ID;
                 # never leak active profile's key to a brand-new unsaved base_url!
                 merged = dict(existing) if existing else {"provider": "openai_compat", "base_url": "", "api_key": "", "model": ""}
-                for k in ("provider", "base_url", "model", "temperature", "max_tokens", "timeout", "reasoning_effort"):
+                for k in (
+                    "provider",
+                    "base_url",
+                    "model",
+                    "temperature",
+                    "max_tokens",
+                    "timeout",
+                    "reasoning_effort",
+                    "min_p",
+                    "force_min_p",
+                    "frequency_penalty",
+                    "presence_penalty",
+                ):
                     if body.get(k) not in (None, ""):
                         merged[k] = body[k]
                 if body.get("api_key") and str(body["api_key"]).strip():
@@ -2692,7 +3065,94 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 self._handle_llm_agent_stream(body)
                 return
 
+            # ---- v0.5.0 Optional External Engine Extension Center POST Routes ----
+            if path == "/api/ext/config":
+                saved = save_ext_config(store, body)
+                self._send_json(
+                    {
+                        "ok": True,
+                        "config": redact_ext_config(saved),
+                        "voice_cache_stats": get_voice_cache_stats(store),
+                    }
+                )
+                return
+
+            if path == "/api/ext/probe":
+                self._send_json(probe_all_engines(store))
+                return
+
+            if path == "/api/ext/image/forge_sprites":
+                raw_seed = body.get("base_seed")
+                base_seed = None if raw_seed in (None, "") else int(raw_seed)
+                res = start_sprite_forge_job(
+                    store,
+                    avatar_key=str(body.get("avatar_key") or ""),
+                    character_prompt=str(body.get("character_prompt") or ""),
+                    slots=body.get("slots"),
+                    base_seed=base_seed,
+                    negative_prompt=str(body.get("negative_prompt") or ""),
+                    width=int(body.get("width") or 768),
+                    height=int(body.get("height") or 1152),
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/ext/image/reroll_slot":
+                raw_seed = body.get("seed")
+                seed_val = None if raw_seed in (None, "") else int(raw_seed)
+                res = start_sprite_slot_reroll(
+                    store,
+                    avatar_key=str(body.get("avatar_key") or ""),
+                    slot=str(body.get("slot") or "normal"),
+                    character_prompt=str(body.get("character_prompt") or ""),
+                    seed=seed_val,
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/ext/image/floor_cg":
+                raw_seed = body.get("seed")
+                seed_val = None if raw_seed in (None, "") else int(raw_seed)
+                res = start_floor_cg_job(
+                    store,
+                    session_id=str(body.get("session_id") or ""),
+                    floor=body.get("floor", 1),
+                    scene_prompt=str(body.get("scene_prompt") or ""),
+                    negative_prompt=str(body.get("negative_prompt") or ""),
+                    width=int(body.get("width") or 1280),
+                    height=int(body.get("height") or 720),
+                    seed=seed_val,
+                )
+                self._send_json(res)
+                return
+
+            if path.startswith("/api/ext/image/jobs/") and path.endswith("/cancel"):
+                job_id = path[len("/api/ext/image/jobs/") : -len("/cancel")].strip("/")
+                self._send_json(cancel_image_job(job_id))
+                return
+
+            if path == "/api/ext/voice/speak":
+                res = synthesize_speech(
+                    store,
+                    text=str(body.get("text") or ""),
+                    actor=str(body.get("actor") or ""),
+                    mood=str(body.get("mood") or "normal"),
+                    speaker_override=str(body.get("speaker") or ""),
+                    ref_audio_override=str(body.get("ref_audio") or ""),
+                    prompt_text_override=str(body.get("prompt_text") or ""),
+                    text_lang=str(body.get("text_lang") or ""),
+                    bypass_quotes_filter=bool(body.get("bypass_quotes_filter", False)),
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/ext/voice/cache/clear":
+                self._send_json(clear_voice_cache(store))
+                return
+
             self._send_json({"error": f"Unknown endpoint: {path}"}, 404)
+        except ExtEngineDisabledError as exc:
+            self._send_json({"ok": False, "disabled": True, "error": _sanitize_error_msg(exc)}, 400)
         except _PayloadTooLargeError as exc:
             self._send_json({"error": _sanitize_error_msg(exc)}, 413)
         except Exception as exc:
@@ -2720,7 +3180,23 @@ def _probe_instance_id(host: str, port: int) -> str | None:
     return None
 
 
-def run_server(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = False) -> None:
+def run_server(
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    open_browser: bool = False,
+    lan_mode: bool = False,
+    lan_pin: str = "",
+) -> None:
+    global LAN_MODE_ENABLED, LAN_PIN_CODE, LAN_AUTH_TOKEN
+    if lan_mode or host == "0.0.0.0":
+        host = "0.0.0.0"
+        LAN_MODE_ENABLED = True
+        LAN_PIN_CODE = str(lan_pin or "").strip() or f"{secrets.randbelow(900000) + 100000}"
+        LAN_AUTH_TOKEN = secrets.token_hex(24)
+    else:
+        LAN_MODE_ENABLED = False
+        LAN_PIN_CODE = ""
+        LAN_AUTH_TOKEN = ""
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
@@ -2740,11 +3216,16 @@ def run_server(host: str = "127.0.0.1", port: int = 8765, open_browser: bool = F
     if chosen_port is None:
         raise RuntimeError(f"Ports {port}-{port + 19} are all occupied.")
 
-    url = f"http://{host}:{chosen_port}"
+    local_url = f"http://127.0.0.1:{chosen_port}"
+    url = local_url if host == "0.0.0.0" else f"http://{host}:{chosen_port}"
     server = ThreadingHTTPServer((host, chosen_port), TavernRequestHandler)
     server.daemon_threads = True
     print("==================================================", flush=True)
     print(f"  AGY-Tavern Web UI running at {url}", flush=True)
+    if LAN_MODE_ENABLED:
+        lan_ip = _detect_lan_ipv4()
+        print(f"  [LAN 手机访问] http://{lan_ip}:{chosen_port}", flush=True)
+        print(f"  [LAN 安全口令 PIN] {LAN_PIN_CODE}  (仅限自家局域网使用！)", flush=True)
     if chosen_port != port:
         print(f"  (Port {port} is used by another instance; auto-switched to {chosen_port})", flush=True)
     print("  Close this window (or press Ctrl+C) to stop.", flush=True)
@@ -2764,5 +3245,7 @@ if __name__ == "__main__":
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--open", action="store_true", help="Automatically open the Web UI in default browser")
+    parser.add_argument("--lan", action="store_true", help="Enable PIN-protected LAN phone access (binds 0.0.0.0)")
+    parser.add_argument("--pin", default="", help="Optional custom PIN code when --lan is enabled")
     args = parser.parse_args()
-    run_server(args.host, args.port, open_browser=args.open)
+    run_server(args.host, args.port, open_browser=args.open, lan_mode=args.lan, lan_pin=args.pin)

@@ -28,7 +28,7 @@
           <h1>AGY-Tavern</h1>
           <div class="brand-sub-row">
             <span>本机酒馆</span>
-            <button id="brandVerBadge" class="brand-ver-badge" type="button" title="点击检查 GitHub 新版本 / 一键无损热更新" onclick="if(typeof openUpdateModal==='function') openUpdateModal(false)">v0.4.2<span id="brandUpdateDot" class="update-dot" style="display:none;"></span></button>
+            <button id="brandVerBadge" class="brand-ver-badge" type="button" title="点击检查 GitHub 新版本 / 一键无损热更新" onclick="if(typeof openUpdateModal==='function') openUpdateModal(false)">v0.5.0<span id="brandUpdateDot" class="update-dot" style="display:none;"></span></button>
           </div>
         </div>
         <div class="brand-actions" style="gap:4px;flex-shrink:0;">
@@ -62,6 +62,7 @@
         <button class="nav-btn" data-tab="api">🔌 API 接入</button>
         <button class="nav-btn" data-tab="settings">⚙️ 预设与人设</button>
       </nav>
+      <button id="extCenterEntryBtn" class="btn sm" type="button" style="width:100%;justify-content:flex-start;margin-top:4px;" title="可选外部图像 / 语音扩展引擎（默认关闭 · 随插随用）" onclick="window.ExtCenterUI && window.ExtCenterUI.open()">🧩 扩展引擎</button>
 
       <div class="section-title">剧场存档列表</div>
       <div id="sessionList" class="session-list"></div>
@@ -318,6 +319,7 @@
         <div class="form-row"><label>协议类型</label>
           <select id="apProvider" onchange="onApiProviderChange()">
             <option value="openai_compat">OpenAI 兼容（通用/DeepSeek/中转/Ollama）</option>
+            <option value="koboldcpp">KoboldCpp (本地 :5001)</option>
             <option value="gemini">Google Gemini 原生</option>
             <option value="anthropic">Claude / Anthropic 原生</option>
           </select>
@@ -348,6 +350,14 @@
           </select>
         </div>
       </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:4px;">
+        <div class="form-row"><label title="可选反重复采样参数（0~1，建议 0.05~0.10；官方 OpenAI/Claude/Gemini 自动忽略，除非强制发送）">Min-P (0~1)</label><input id="apMinP" type="number" min="0" max="1" step="0.01" placeholder="默认留空不传" /></div>
+        <div class="form-row"><label title="可选频率惩罚（-2~2，正值降低高频词重复）">频率惩罚 (Freq)</label><input id="apFreqPen" type="number" min="-2" max="2" step="0.05" placeholder="默认留空不传" /></div>
+        <div class="form-row"><label title="可选话题/存在惩罚（-2~2，正值鼓励新表达）">存在惩罚 (Pres)</label><input id="apPresPen" type="number" min="-2" max="2" step="0.05" placeholder="默认留空不传" /></div>
+      </div>
+      <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
+        <input id="apForceMinP" type="checkbox" /> 强制向中转/自定义接口发送 min_p（仅中转支持该参数时勾选）
+      </label>
       <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
         <input id="apMetaSync" type="checkbox" checked /> 启用后台自动状态/图鉴/选项同步（模型输出末尾隐形附带 &lt;tavern_meta&gt;）
       </label>
@@ -799,14 +809,17 @@
   <script src="/pack_export_ui.js?v=4"></script>
   <script src="/media_picker_ui.js?v=10"></script>
   <script src="/avatar_ui.js?v=5"></script>
-  <script src="/graph_ui.js?v=6"></script>
+  <script src="/graph_ui.js?v=7"></script>
+  <script src="/lore_manager_ui.js?v=3"></script>
+  <script src="/scenario_editor_ui.js?v=1"></script>
+  <script src="/ext_center_ui.js?v=2"></script>
   <script src="/ambiance_tts.js?v=6"></script>
-  <script src="/vn_stage_ui.js?v=11"></script>
-  <script src="/api_chat.js?v=20"></script>
+  <script src="/vn_stage_ui.js?v=12"></script>
+  <script src="/api_chat.js?v=21"></script>
   <script src="/novel_api.js?v=4"></script>
   <script src="/copilot_ui.js?v=11"></script>
   <script src="/inspector_custom.js?v=2"></script>
   <script src="/onboarding.js?v=2"></script>
-  <script src="/app.js?v=48"></script>
+  <script src="/app.js?v=50"></script>
 </body>
 </html>

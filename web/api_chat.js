@@ -77,7 +77,7 @@ async function sendApiTurn(text) {
 
 function isLocalNoKeyProfile(prof) {
   if (!prof) return false;
-  if (prof.id === "ollama_local") return true;
+  if (prof.id === "ollama_local" || prof.provider === "koboldcpp") return true;
   const u = String(prof.base_url || "").toLowerCase();
   return u.includes("127.0.0.1") || u.includes("localhost") || u.includes("[::1]");
 }
@@ -827,6 +827,7 @@ function renderApiSettings() {
   const profiles = cfg.profiles || [];
   const provLabels = {
     openai_compat: "OpenAI 兼容（DeepSeek / 中转 / Ollama / OpenRouter）",
+    koboldcpp: "KoboldCpp (本地 :5001)",
     gemini: "Google Gemini 原生 REST",
     anthropic: "Claude / Anthropic 原生",
   };
@@ -887,7 +888,7 @@ function renderApiSettings() {
                   <div><span style="color:var(--text-muted);">接口地址：</span><code style="font-size:11.5px;color:var(--text-code);word-break:break-all;">${esc(p.base_url)}</code></div>
                   <div><span style="color:var(--text-muted);">模型名称：</span><strong style="color:var(--text-strong);">${esc(p.model)}</strong></div>
                   <div><span style="color:var(--text-muted);">API Key：</span>${p.has_key ? `<span class="tag green">✓ ${esc(p.api_key_masked)}</span>` : `<span class="tag gold">未填写</span>`}</div>
-                  <div style="color:var(--text-muted);font-size:11.5px;">Temp ${p.temperature} · MaxTokens ${p.max_tokens} · 上下文 ${p.context_turns} 轮${p.reasoning_effort ? ` · 思考:${esc(p.reasoning_effort)}` : ""} · ${p.enable_meta_sync ? "自动状态同步✓" : "纯文本模式"}</div>
+                  <div style="color:var(--text-muted);font-size:11.5px;">Temp ${p.temperature}${p.min_p != null ? ` · MinP ${p.min_p}` : ""}${p.frequency_penalty != null ? ` · Freq ${p.frequency_penalty}` : ""}${p.presence_penalty != null ? ` · Pres ${p.presence_penalty}` : ""} · MaxTokens ${p.max_tokens} · 上下文 ${p.context_turns} 轮${p.reasoning_effort ? ` · 思考:${esc(p.reasoning_effort)}` : ""} · ${p.enable_meta_sync ? "自动状态同步✓" : "纯文本模式"}</div>
                 </div>
                 <div style="display:flex;gap:6px;margin-top:auto;padding-top:6px;flex-wrap:wrap;">
                   ${isAct
@@ -920,6 +921,12 @@ function openApiProfileModal(pid) {
   document.getElementById("apMaxTokens").value = p ? String(p.max_tokens ?? 6144) : "6144";
   document.getElementById("apCtxTurns").value = p ? String(p.context_turns ?? 16) : "16";
   document.getElementById("apEffort").value = p ? String(p.reasoning_effort || "") : "";
+  if (document.getElementById("apMinP")) {
+    document.getElementById("apMinP").value = p && p.min_p != null ? String(p.min_p) : "";
+    document.getElementById("apForceMinP").checked = Boolean(p && p.force_min_p);
+    document.getElementById("apFreqPen").value = p && p.frequency_penalty != null ? String(p.frequency_penalty) : "";
+    document.getElementById("apPresPen").value = p && p.presence_penalty != null ? String(p.presence_penalty) : "";
+  }
   document.getElementById("apMetaSync").checked = p ? Boolean(p.enable_meta_sync ?? true) : true;
   if (document.getElementById("apPriceIn")) {
     document.getElementById("apPriceIn").value = p && Number(p.input_price_per_m || 0) > 0 ? String(p.input_price_per_m) : "";
@@ -937,12 +944,22 @@ function onApiProviderChange() {
   const cur = urlEl.value.trim();
   const defaults = {
     openai_compat: "https://api.openai.com/v1",
+    koboldcpp: "http://127.0.0.1:5001/v1",
     gemini: "https://generativelanguage.googleapis.com/v1beta",
     anthropic: "https://api.anthropic.com/v1",
   };
   if (!cur || Object.values(defaults).includes(cur)) {
     urlEl.value = defaults[prov] || defaults.openai_compat;
   }
+}
+
+function _parseOptionalNum(elId) {
+  const el = document.getElementById(elId);
+  if (!el) return null;
+  const raw = String(el.value || "").trim();
+  if (!raw) return null;
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : null;
 }
 
 function _collectApiModalPayload() {
@@ -954,6 +971,10 @@ function _collectApiModalPayload() {
     api_key: document.getElementById("apKey").value.trim(),
     model: document.getElementById("apModel").value.trim(),
     temperature: Number(document.getElementById("apTemp").value || 0.8),
+    min_p: _parseOptionalNum("apMinP"),
+    force_min_p: Boolean(document.getElementById("apForceMinP")?.checked),
+    frequency_penalty: _parseOptionalNum("apFreqPen"),
+    presence_penalty: _parseOptionalNum("apPresPen"),
     max_tokens: Number(document.getElementById("apMaxTokens").value || 6144),
     context_turns: Number(document.getElementById("apCtxTurns").value || 16),
     reasoning_effort: document.getElementById("apEffort").value || "",

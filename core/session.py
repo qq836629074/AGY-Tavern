@@ -1331,12 +1331,23 @@ class TavernStore:
                 continue
 
         history_texts = [self.node_text(n) for n in chain] + [user_input]
+        cfg_lore_budget = None
+        try:
+            raw_lb = self.get_config().get("lore_budget_chars")
+            if raw_lb is not None and int(raw_lb) >= 400:
+                cfg_lore_budget = int(raw_lb)
+        except Exception:
+            cfg_lore_budget = None
+        lore_diag: dict[str, Any] = {}
         triggered, updated_effects = evaluate_lorebooks(
             lorebooks=books,
             recent_messages=history_texts,
             current_floor=next_floor,
             timed_effects=head.get("timed_effects") or {},
+            budget_chars=cfg_lore_budget,
             freeze_probability=freeze_probability,
+            state=current_state,
+            diagnostics=lore_diag,
         )
 
         # Expand macros across lorebook hits (constant entries stay static for Prefix Caching)
@@ -1656,6 +1667,7 @@ class TavernStore:
                 session.get("author_note", ""), char["name"], persona["name"], current_state
             ),
             "author_note_depth": session.get("author_note_depth", 2),
+            "lore_diagnostics": lore_diag,
             "triggered_lore": triggered,
             "static_lore": static_lore,
             "overflow_dyn_lore": overflow_dyn_lore,

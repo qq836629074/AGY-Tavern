@@ -33,6 +33,9 @@ DEFAULT_API_CONFIG: dict[str, Any] = {
             "temperature": 0.8,
             "max_tokens": 6144,
             "top_p": 0.95,
+            "min_p": None,
+            "frequency_penalty": None,
+            "presence_penalty": None,
             "context_turns": 16,
             "timeout": 120,
             "enable_meta_sync": True,
@@ -47,6 +50,9 @@ DEFAULT_API_CONFIG: dict[str, Any] = {
             "temperature": 0.8,
             "max_tokens": 6144,
             "top_p": 0.95,
+            "min_p": None,
+            "frequency_penalty": None,
+            "presence_penalty": None,
             "context_turns": 16,
             "timeout": 120,
             "enable_meta_sync": True,
@@ -62,6 +68,9 @@ DEFAULT_API_CONFIG: dict[str, Any] = {
             "temperature": 0.8,
             "max_tokens": 6144,
             "top_p": 0.95,
+            "min_p": None,
+            "frequency_penalty": None,
+            "presence_penalty": None,
             "context_turns": 16,
             "timeout": 120,
             "reasoning_effort": "low",
@@ -77,6 +86,9 @@ DEFAULT_API_CONFIG: dict[str, Any] = {
             "temperature": 0.85,
             "max_tokens": 6144,
             "top_p": 0.95,
+            "min_p": None,
+            "frequency_penalty": None,
+            "presence_penalty": None,
             "context_turns": 20,
             "timeout": 120,
             "enable_meta_sync": True,
@@ -91,6 +103,9 @@ DEFAULT_API_CONFIG: dict[str, Any] = {
             "temperature": 0.85,
             "max_tokens": 6144,
             "top_p": 0.95,
+            "min_p": None,
+            "frequency_penalty": None,
+            "presence_penalty": None,
             "context_turns": 16,
             "timeout": 120,
             "enable_meta_sync": True,
@@ -105,6 +120,9 @@ DEFAULT_API_CONFIG: dict[str, Any] = {
             "temperature": 0.8,
             "max_tokens": 6144,
             "top_p": 0.95,
+            "min_p": None,
+            "frequency_penalty": None,
+            "presence_penalty": None,
             "context_turns": 16,
             "timeout": 180,
             "enable_meta_sync": True,
@@ -146,6 +164,125 @@ def mask_api_key(key: str) -> str:
     if len(k) <= 8:
         return "*" * len(k)
     return f"{k[:4]}****{k[-4:]}"
+
+
+def _parse_optional_float(val: Any, lo: float, hi: float) -> float | None:
+    """Parse an optional numeric sampling parameter; None / empty string -> None (omitted)."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return None
+        val = s
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return max(lo, min(hi, num))
+
+
+_PRIVATE_LAN_HOST_RE = re.compile(
+    r"^(?:localhost|127\.\d+\.\d+\.\d+|0\.0\.0\.0|::1|\[::1\]|host\.docker\.internal|"
+    r"10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(?:1[6-9]|2\d|3[01])\.\d+\.\d+|.+\.local)$",
+    re.IGNORECASE,
+)
+
+
+def _extract_url_host_port(base_url: str) -> tuple[str, int | None]:
+    raw = str(base_url or "").strip()
+    if not raw:
+        return "", None
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        return (parsed.hostname or "").lower(), parsed.port
+    except ValueError:
+        return "", None
+
+
+def is_koboldcpp_endpoint(profile: dict[str, Any]) -> bool:
+    """Detect KoboldCpp provider or endpoint URL (e.g. provider='koboldcpp', :5001, /api/extra/)."""
+    provider = str(profile.get("provider") or "openai_compat").strip().lower()
+    if provider == "koboldcpp":
+        return True
+    base_low = str(profile.get("base_url") or "").strip().lower()
+    model_low = str(profile.get("model") or "").strip().lower()
+    name_low = str(profile.get("name") or "").strip().lower()
+    _, port = _extract_url_host_port(base_low)
+    if "kobold" in base_low or "kobold" in model_low or "kobold" in name_low:
+        return True
+    if port == 5001 or "/api/extra/" in base_low or "/api/v1/generate" in base_low:
+        return True
+    return False
+
+
+def _normalize_koboldcpp_v1_base(base_url: str) -> str:
+    """Normalize a KoboldCpp root or /api/v1 URL onto its OpenAI-compatible /v1 root."""
+    b = str(base_url or "").strip().rstrip("/")
+    if not b or b.endswith("/chat/completions") or b.endswith("/v1"):
+        return b
+    for tail in ("/api/v1/generate", "/api/extra/generate/stream", "/api/v1", "/api/extra", "/api"):
+        if b.lower().endswith(tail):
+            b = b[: len(b) - len(tail)].rstrip("/")
+            break
+    return f"{b}/v1"
+
+
+def supports_min_p(profile: dict[str, Any]) -> bool:
+    """Return True ONLY when `min_p` is safe to include in the outgoing JSON payload.
+
+    Official OpenAI, Anthropic Claude, and Google Gemini native endpoints strictly reject
+    `min_p` with HTTP 400. Compatible backends include KoboldCpp, llama.cpp, vLLM, OpenRouter,
+    DeepSeek, Ollama, local/LAN OpenAI-compatible servers, or explicit `force_min_p=True`
+    on non-native (`openai_compat` / `koboldcpp`) endpoints.
+    """
+    provider = str(profile.get("provider") or "openai_compat").strip().lower()
+    if provider in ("gemini", "anthropic"):
+        return False
+    if bool(profile.get("force_min_p")):
+        return True
+    if is_koboldcpp_endpoint(profile):
+        return True
+
+    base_low = str(profile.get("base_url") or "").strip().lower()
+    model_low = str(profile.get("model") or "").strip().lower()
+    host, _ = _extract_url_host_port(base_low)
+
+    # Hard block official endpoints known to reject `min_p` with HTTP 400
+    if any(
+        blocked in base_low
+        for blocked in (
+            "api.openai.com",
+            "api.anthropic.com",
+            "generativelanguage.googleapis.com",
+            "api.deepseek.com",
+        )
+    ):
+        return False
+
+    if host and _PRIVATE_LAN_HOST_RE.match(host):
+        return True
+
+    compat_tokens = (
+        "kobold",
+        "llama.cpp",
+        "llamacpp",
+        "vllm",
+        "openrouter.ai",
+        "openrouter",
+        "ollama",
+        "lmstudio",
+        "sglang",
+        "aphrodite",
+        "tabby",
+        "oobabooga",
+        "featherless",
+    )
+    if any(tok in base_low for tok in compat_tokens):
+        return True
+    if model_low.startswith("deepseek") and "deepseek" in base_low:
+        return True
+    return False
 
 
 class LLMApiManager:
@@ -230,7 +367,7 @@ class LLMApiManager:
         if not name:
             raise ValueError("配置名称不能为空")
         provider = str(data.get("provider") or "openai_compat").strip().lower()
-        if provider not in ("openai_compat", "gemini", "anthropic"):
+        if provider not in ("openai_compat", "gemini", "anthropic", "koboldcpp"):
             provider = "openai_compat"
         base_url = str(data.get("base_url") or "").strip().rstrip("/")
         if not base_url:
@@ -253,6 +390,27 @@ class LLMApiManager:
             else:
                 api_key = str(existing.get("api_key") or "") if existing else ""
 
+            min_p_val = (
+                _parse_optional_float(data.get("min_p"), 0.0, 1.0)
+                if "min_p" in data
+                else (_parse_optional_float(existing.get("min_p"), 0.0, 1.0) if existing else None)
+            )
+            fp_val = (
+                _parse_optional_float(data.get("frequency_penalty"), -2.0, 2.0)
+                if "frequency_penalty" in data
+                else (_parse_optional_float(existing.get("frequency_penalty"), -2.0, 2.0) if existing else None)
+            )
+            pp_val = (
+                _parse_optional_float(data.get("presence_penalty"), -2.0, 2.0)
+                if "presence_penalty" in data
+                else (_parse_optional_float(existing.get("presence_penalty"), -2.0, 2.0) if existing else None)
+            )
+            force_min_p = (
+                bool(data.get("force_min_p"))
+                if "force_min_p" in data
+                else (bool(existing.get("force_min_p", False)) if existing else False)
+            )
+
             rec = {
                 "id": pid,
                 "name": name,
@@ -263,6 +421,10 @@ class LLMApiManager:
                 "temperature": max(0.0, min(2.0, float(data.get("temperature", 0.8)))),
                 "max_tokens": max(128, min(65536, int(data.get("max_tokens", 6144)))),
                 "top_p": max(0.05, min(1.0, float(data.get("top_p", 0.95)))),
+                "min_p": min_p_val,
+                "frequency_penalty": fp_val,
+                "presence_penalty": pp_val,
+                "force_min_p": force_min_p,
                 "context_turns": max(6, min(80, int(data.get("context_turns", 16)))),
                 "timeout": max(15, min(600, int(data.get("timeout", 120)))),
                 "reasoning_effort": str(data.get("reasoning_effort") or "").strip().lower(),
@@ -1067,7 +1229,9 @@ def _build_stream_request(
         elif effort in ("none", "minimal"):
             payload["thinking"] = {"type": "disabled"}
     else:
-        url = base if base.endswith("/chat/completions") else f"{base}/chat/completions"
+        is_kobold = is_koboldcpp_endpoint(profile)
+        eff_base = _normalize_koboldcpp_v1_base(base) if is_kobold else base
+        url = eff_base if eff_base.endswith("/chat/completions") else f"{eff_base}/chat/completions"
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         base_low = base.lower()
@@ -1113,16 +1277,39 @@ def _build_stream_request(
             "max_tokens": eff_max_tokens,
             "stream": True,
         }
-        if not profile.get("_no_stream_options"):
+        if not profile.get("_no_stream_options") and not is_kobold:
             payload["stream_options"] = {"include_usage": True}
-        if is_deepseek and not is_reasoning_model and not profile.get("_max_tokens_clamped"):
-            # DeepSeek V3/Chat anti-cliche sampling: mild repetition penalties break "鱼八股" loops without harming Prefix Caching
-            fp = float(profile.get("frequency_penalty", 0.35))
-            pp = float(profile.get("presence_penalty", 0.25))
-            if fp > 0:
-                payload["frequency_penalty"] = fp
-            if pp > 0:
-                payload["presence_penalty"] = pp
+
+        # Safe min_p injection (ONLY when explicitly non-null AND backend supports min_p or force_min_p=True)
+        min_p_val = _parse_optional_float(profile.get("min_p"), 0.0, 1.0)
+        if min_p_val is not None and supports_min_p(profile):
+            payload["min_p"] = min_p_val
+
+        # Optional anti-repetition penalties (default None = omitted; preserves legacy unconfigured DeepSeek fallback)
+        has_explicit_fp = "frequency_penalty" in profile
+        has_explicit_pp = "presence_penalty" in profile
+        fp_val = _parse_optional_float(profile.get("frequency_penalty"), -2.0, 2.0)
+        pp_val = _parse_optional_float(profile.get("presence_penalty"), -2.0, 2.0)
+
+        if fp_val is not None:
+            if fp_val != 0.0:
+                payload["frequency_penalty"] = fp_val
+        elif not has_explicit_fp and is_deepseek and not is_reasoning_model and not profile.get("_max_tokens_clamped"):
+            payload["frequency_penalty"] = 0.35
+
+        if pp_val is not None:
+            if pp_val != 0.0:
+                payload["presence_penalty"] = pp_val
+        elif not has_explicit_pp and is_deepseek and not is_reasoning_model and not profile.get("_max_tokens_clamped"):
+            payload["presence_penalty"] = 0.25
+
+        # KoboldCpp compatibility: forward/map rep_pen sensibly alongside min_p & OpenAI penalties
+        if is_kobold:
+            rep_pen_val = _parse_optional_float(profile.get("rep_pen"), 1.0, 3.0)
+            if rep_pen_val is not None:
+                payload["rep_pen"] = rep_pen_val
+            elif fp_val is not None and fp_val > 0.0:
+                payload["rep_pen"] = round(1.0 + min(0.5, fp_val * 0.25), 4)
         if is_glm and effort in ("none", "minimal", "low", "medium", "high", "max"):
             if model_low.startswith("glm-5.3"):
                 # GLM-5.3 / GLM-5.3-Flash officially enforces thinking=enabled and only accepts low/high/max
@@ -1742,7 +1929,8 @@ def fetch_available_models(profile: dict[str, Any]) -> list[str]:
             headers["x-api-key"] = api_key
         headers["anthropic-version"] = "2023-06-01"
     else:
-        url = f"{base}/models"
+        eff_base = _normalize_koboldcpp_v1_base(base) if is_koboldcpp_endpoint(profile) else base
+        url = f"{eff_base}/models"
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
@@ -1778,6 +1966,7 @@ def _make_fast_aux_profile(profile: dict[str, Any], max_tokens: int = 512, tempe
     fast_prof = copy.deepcopy(profile)
     fast_prof["max_tokens"] = max_tokens
     fast_prof["temperature"] = temperature
+    fast_prof["min_p"] = None
     fast_prof["timeout"] = min(timeout, int(profile.get("timeout", timeout)))
     if str(fast_prof.get("provider") or "openai_compat").lower() == "openai_compat":
         m_low = str(fast_prof.get("model") or "").lower()

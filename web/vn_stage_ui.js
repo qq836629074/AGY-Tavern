@@ -5,10 +5,12 @@
   var LS_MODE_KEY = "agy_tavern_stage_mode";
   var LS_ONLINE_KEY = "agy_tavern_vn_online_fetch";
   var LS_VOICE_KEY = "agy_tavern_vn_voice_mode";
+  var LS_SPLIT_QUOTES_KEY = "agy_tavern_vn_split_quotes";
 
   var VN = {
     mode: localStorage.getItem(LS_MODE_KEY) === "vn" ? "vn" : "scroll",
     allowOnline: localStorage.getItem(LS_ONLINE_KEY) !== "0",
+    splitQuotes: localStorage.getItem(LS_SPLIT_QUOTES_KEY) !== "0",
     voiceMode: (function () {
       var saved = localStorage.getItem(LS_VOICE_KEY) || "sfx";
       return (saved === "off" || saved === "neural" || saved === "sfx") ? saved : "sfx";
@@ -81,6 +83,9 @@
       localStorage.setItem(LS_MODE_KEY, next);
     } catch (e) {}
     _stopAutoPlay();
+    if (next !== "vn" && window.ExtCenterUI && typeof window.ExtCenterUI.stopVoice === "function") {
+      window.ExtCenterUI.stopVoice();
+    }
     VN.uiHidden = false;
     if (next !== "vn" && VN.fullscreen) {
       VN.fullscreen = false;
@@ -94,6 +99,28 @@
 
   function toggleStageDisplayMode() {
     setStageDisplayMode(VN.mode === "vn" ? "scroll" : "vn");
+  }
+
+  function isVnQuoteSplitMode() {
+    return VN.splitQuotes !== false;
+  }
+
+  function setVnQuoteSplitMode(enabled) {
+    var next = Boolean(enabled);
+    if (VN.splitQuotes === next) return VN.splitQuotes;
+    VN.splitQuotes = next;
+    try {
+      localStorage.setItem(LS_SPLIT_QUOTES_KEY, next ? "1" : "0");
+    } catch (e) {}
+    _stopAutoPlay();
+    VN.turnKey = "";
+    if (typeof renderStage === "function") renderStage({ force: true });
+    _notify(next ? "💬 已切换为「按引号拆分台词页」模式" : "📄 已切换为「整段合并显示」模式");
+    return VN.splitQuotes;
+  }
+
+  function toggleVnQuoteSplitMode() {
+    return setVnQuoteSplitMode(!isVnQuoteSplitMode());
   }
 
   function _matchEmotionSlot(label) {
@@ -292,6 +319,9 @@
   window.isVnStageMode = isVnStageMode;
   window.setStageDisplayMode = setStageDisplayMode;
   window.toggleStageDisplayMode = toggleStageDisplayMode;
+  window.isVnQuoteSplitMode = isVnQuoteSplitMode;
+  window.setVnQuoteSplitMode = setVnQuoteSplitMode;
+  window.toggleVnQuoteSplitMode = toggleVnQuoteSplitMode;
 })();
 
 (function () {
@@ -608,10 +638,13 @@
     var curMood = U._matchEmotionSlot(defaultMood);
     var inSystemBlock = false;
     var spriteTagRe = /[〈<]\s*(?:立绘|表情|sprite)\s*[:：]\s*([^〉>]+)[〉>]/gi;
+    var paraEntries = [];
 
     // Pass 1: segment paragraphs into narration / system / dialogue pages with local attribution hints
     for (var li = 0; li < rawLines.length; li++) {
       var line = rawLines[li];
+      var pEntry = { start: pages.length, text: "" };
+      paraEntries.push(pEntry);
       var tagSpeaker = null;
       line = line.replace(spriteTagRe, function (_all, inner) {
         var parts = String(inner || "").split(/[:：|]/).map(function (x) { return x.trim(); }).filter(Boolean);
@@ -624,6 +657,7 @@
         }
         return "";
       }).trim();
+      pEntry.text = line;
       if (!line) continue;
 
       // Detect system notification intro or lines
@@ -944,6 +978,31 @@
       delete pages[ci]._hasInlinePreNarr;
     }
 
+    if (U.VN.splitQuotes === false && pages.length > 1) {
+      var mergedPages = [];
+      for (var mi = 0; mi < paraEntries.length; mi++) {
+        var pStart = paraEntries[mi].start;
+        var pEnd = (mi + 1 < paraEntries.length) ? paraEntries[mi + 1].start : pages.length;
+        if (pEnd <= pStart) continue;
+        if (pEnd - pStart === 1) {
+          mergedPages.push(pages[pStart]);
+          continue;
+        }
+        var subSlice = pages.slice(pStart, pEnd);
+        var dlgHits = subSlice.filter(function (x) { return x.kind === "dialogue"; });
+        var primary = dlgHits.find(function (x) { return x.speaker && !x.isProtagonist; }) || dlgHits[0] || subSlice[0];
+        mergedPages.push({
+          kind: primary.kind,
+          speaker: primary.speaker || null,
+          speakerLabel: primary.speakerLabel || "旁白",
+          isProtagonist: !!primary.isProtagonist,
+          mood: primary.mood || "normal",
+          text: _stripDanglingMdStars(paraEntries[mi].text || primary.text),
+        });
+      }
+      if (mergedPages.length) pages = mergedPages;
+    }
+
     return pages.length ? pages : [{ kind: "narration", speaker: null, speakerLabel: "旁白", mood: "normal", text: cleaned }];
   }
 
@@ -1123,6 +1182,10 @@
   function _maybeAutoSpeakPage(page) {
     if (!page || !page.text) return;
     try {
+      if (window.ExtCenterUI && typeof window.ExtCenterUI.isVoiceEnabled === "function" && window.ExtCenterUI.isVoiceEnabled()) {
+        window.ExtCenterUI.speakDialogueIfEnabled(page, page && page.speaker);
+        return;
+      }
       if (typeof isTtsAutoReadEnabled === "function" && isTtsAutoReadEnabled() && typeof speakText === "function") {
         speakText(page.text, "vn_p_" + VN.pageIndex);
       }
@@ -1487,6 +1550,8 @@
     if (exitModeBtn) exitModeBtn.style.display = VN.fullscreen ? "inline-flex" : "none";
     var onlineBtn = document.getElementById("vnOnlineBtn");
     if (onlineBtn) onlineBtn.textContent = VN.allowOnline ? "🌐 自动寻图：开" : "📴 自动寻图：关";
+    var qSplitBtn = document.getElementById("vnQuoteSplitBtn");
+    if (qSplitBtn) qSplitBtn.textContent = VN.splitQuotes !== false ? "💬 台词拆页：按引号拆句" : "📄 台词拆页：整段显示";
     var voiceBtn = document.getElementById("vnVoiceBtn");
     if (voiceBtn) {
       var hasPack = !!(VN.voiceManifest && (VN.voiceManifest.has_any_voice || VN.voiceManifest.online_ready || VN.voiceManifest.installed));
@@ -1514,7 +1579,7 @@
       }
     }
     var st = sess.state || {};
-    var turnKey = sess.id + ":" + sess.active_branch + ":" + (lastAsst ? (lastAsst.id + ":" + (lastAsst.active_swipe || 0) + ":" + String(lastAsst.content || "").length) : "empty");
+    var turnKey = sess.id + ":" + sess.active_branch + ":" + (VN.splitQuotes !== false ? "sq1:" : "sq0:") + (lastAsst ? (lastAsst.id + ":" + (lastAsst.active_swipe || 0) + ":" + String(lastAsst.content || "").length) : "empty");
     if (VN.sessionKey !== sess.id) {
       VN.sessionKey = sess.id;
       VN.lastSpeakers = [];
@@ -1566,6 +1631,7 @@
         '          <button class="vn-menu-item" type="button" onclick="vnCloseStageMenu();if(typeof openImageSourcesModal===\'function\') openImageSourcesModal()">🌐 图源测速与自定义添加</button>' +
         '          <button class="vn-menu-item" type="button" onclick="vnCloseStageMenu();if(typeof openVoicePackModal===\'function\') openVoicePackModal()">🎧 通用语音包（兼容 BA / 自备包）</button>' +
         '          <button id="vnVoiceBtn" class="vn-menu-item" type="button" onclick="vnCycleVoiceMode()">🔔 音效：清脆翻页（方案B）</button>' +
+        '          <button id="vnQuoteSplitBtn" class="vn-menu-item" type="button" onclick="toggleVnQuoteSplitMode()">💬 台词拆页：按引号拆句</button>' +
         '          <button id="vnOnlineBtn" class="vn-menu-item" type="button" onclick="vnToggleOnlineFetch()">🌐 自动寻图：开</button>' +
         '        </div>' +
         '      </div>' +
@@ -1694,6 +1760,9 @@
       return;
     }
     if (VN.pageIndex < VN.pages.length - 1) {
+      if (window.ExtCenterUI && typeof window.ExtCenterUI.stopVoice === "function") {
+        window.ExtCenterUI.stopVoice();
+      }
       VN.pageIndex += 1;
       U._renderVnView();
       var nextPage = VN.pages[VN.pageIndex];
@@ -1706,6 +1775,9 @@
 
   function vnPrevPage() {
     if (VN.pageIndex > 0) {
+      if (window.ExtCenterUI && typeof window.ExtCenterUI.stopVoice === "function") {
+        window.ExtCenterUI.stopVoice();
+      }
       if (typeof U._stopTypewriter === "function") U._stopTypewriter();
       VN.pageIndex -= 1;
       U._renderVnView({ skipTyping: true });
@@ -3052,6 +3124,15 @@
 
   function _playDialoguePageAudio(page, forcePlay) {
     if (!page || VN.voiceMode === "off") return;
+    if (
+      !forcePlay &&
+      page.kind === "dialogue" &&
+      window.ExtCenterUI &&
+      typeof window.ExtCenterUI.isVoiceEnabled === "function" &&
+      window.ExtCenterUI.isVoiceEnabled()
+    ) {
+      return;
+    }
     if (page.kind === "system") {
       _playPageFlipSfx("system");
       return;

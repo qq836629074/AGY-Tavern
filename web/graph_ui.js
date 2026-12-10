@@ -643,3 +643,569 @@ async function exportStarGraphPng() {
     toast("导出星图失败：" + e.message);
   }
 }
+
+
+/* ==========================================================================
+ * AGY-Tavern v0.5.0 — World Tree Node Title/Prose Editor & Safe Branch Ops
+ * Exposes `window.WorldTreeUI` + global callbacks for `app.js` integration.
+ * ========================================================================== */
+(function () {
+  "use strict";
+
+  var WT_STYLE_ID = "agyWorldTreeEditStyles";
+  var WT_MODAL_ID = "worldTreeActionModal";
+
+  var WT_STATE = {
+    inlineNodeId: null,
+    inlineLoading: false,
+    inlineSaving: false,
+    inlineData: null,
+    modalOpen: false,
+    modalKind: "", // "edit_node" | "rename_branch" | "delete_branch"
+    modalSaving: false,
+    modalPayload: null,
+  };
+
+  function _wtEsc(s) {
+    if (typeof esc === "function") return esc(String(s == null ? "" : s));
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function _wtEscJs(s) {
+    if (typeof escJs === "function") return escJs(String(s == null ? "" : s));
+    return String(s == null ? "" : s).replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+  }
+
+  function _wtToast(msg) {
+    if (typeof toast === "function") toast(msg);
+  }
+
+  function _injectWtStyles() {
+    if (typeof document === "undefined" || document.getElementById(WT_STYLE_ID)) return;
+    var st = document.createElement("style");
+    st.id = WT_STYLE_ID;
+    st.textContent = [
+      ".wt-branch-bar{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin-bottom:10px;padding:8px 10px;background:var(--bg-sub,rgba(0,0,0,0.16));border:1px solid var(--border,rgba(255,255,255,0.08));border-radius:10px;}",
+      ".wt-bchip{display:inline-flex;align-items:center;gap:5px;padding:4px 8px;border-radius:8px;font-size:12px;background:var(--bg-elev,#181c30);border:1px solid var(--border,rgba(255,255,255,0.12));color:var(--text,#ececf6);}",
+      ".wt-bchip.active{border-color:var(--accent,#9b87f5);background:var(--accent-soft,rgba(155,135,245,0.18));font-weight:700;}",
+      ".wt-bchip-name{cursor:pointer;background:none;border:none;color:inherit;font:inherit;padding:0;}",
+      ".wt-bchip-btn{cursor:pointer;background:none;border:none;color:var(--text-muted,#989cb8);font-size:11.5px;padding:1px 3px;border-radius:4px;}",
+      ".wt-bchip-btn:hover{color:var(--text,#fff);background:rgba(255,255,255,0.08);}",
+      ".wt-bchip-btn.danger:hover{color:#ff7b8a;background:rgba(242,109,125,0.15);}",
+      ".wt-rec-banner{font-size:11.5px;line-height:1.5;padding:7px 9px;border-radius:8px;background:rgba(90,210,157,0.12);border:1px solid rgba(90,210,157,0.35);color:var(--green,#5ad29d);}",
+      ".wt-inline-box{display:flex;flex-direction:column;gap:8px;padding:9px;border-radius:10px;background:var(--bg-sub,rgba(0,0,0,0.18));border:1px solid var(--border-strong,rgba(154,146,224,0.28));}",
+      ".wt-inline-box input,.wt-inline-box textarea,.wt-modal-dialog input[type='text'],.wt-modal-dialog textarea{width:100%;box-sizing:border-box;background:var(--bg-elev,#181c30);color:var(--text,#ececf6);border:1px solid var(--border,rgba(255,255,255,0.14));border-radius:8px;padding:7px 9px;font-size:12.5px;font-family:inherit;}",
+      ".wt-inline-box textarea,.wt-modal-dialog textarea{resize:vertical;line-height:1.6;}",
+      ".wt-modal-backdrop{position:fixed;inset:0;z-index:1190;background:rgba(7,9,19,0.74);backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;padding:18px;}",
+      ".wt-modal-backdrop.open{display:flex;}",
+      ".wt-modal-dialog{width:min(780px,95vw);max-height:88vh;display:flex;flex-direction:column;background:var(--bg-elev,#181c30);color:var(--text,#ececf6);border:1px solid var(--border-strong,rgba(154,146,224,0.3));border-radius:15px;box-shadow:0 22px 60px rgba(0,0,0,0.52);overflow:hidden;}",
+      ".wt-modal-dialog.compact{width:min(460px,94vw);}",
+      ".wt-modal-head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:13px 16px;border-bottom:1px solid var(--border,rgba(255,255,255,0.08));background:var(--bg-sub,rgba(0,0,0,0.16));font-weight:700;font-size:15px;}",
+      ".wt-modal-body{padding:15px 16px;overflow-y:auto;display:flex;flex-direction:column;gap:11px;font-size:13px;line-height:1.6;}",
+      ".wt-modal-foot{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:11px 16px;border-top:1px solid var(--border,rgba(255,255,255,0.08));background:var(--bg-sub,rgba(0,0,0,0.16));}",
+      ".wt-warn-box{padding:9px 11px;border-radius:9px;background:rgba(234,185,109,0.12);border:1px solid rgba(234,185,109,0.38);color:var(--gold,#eab96d);font-size:12px;line-height:1.55;}",
+      ".wt-safe-box{padding:8px 11px;border-radius:9px;background:rgba(155,135,245,0.1);border:1px solid rgba(155,135,245,0.28);color:var(--text-muted,#b8bce0);font-size:12px;line-height:1.55;}",
+    ].join("\n");
+    document.head.appendChild(st);
+  }
+
+  function _ensureWtModal() {
+    _injectWtStyles();
+    var el = document.getElementById(WT_MODAL_ID);
+    if (el) return el;
+    el = document.createElement("div");
+    el.id = WT_MODAL_ID;
+    el.className = "wt-modal-backdrop";
+    el.addEventListener("mousedown", function (ev) {
+      if (ev.target === el) closeWtModal();
+    });
+    document.body.appendChild(el);
+    return el;
+  }
+
+  async function _wtApiPost(url, body) {
+    if (typeof api === "function") return await api(url, body);
+    var r = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    var data = await r.json();
+    if (!r.ok || (data && data.error)) throw new Error((data && data.error) || ("HTTP " + r.status));
+    return data;
+  }
+
+  async function _fetchTreeNodeForEdit(nodeId) {
+    try {
+      var r = await fetch("/api/session/tree/node?node_id=" + encodeURIComponent(nodeId), { cache: "no-store" });
+      if (r.ok) {
+        var data = await r.json();
+        if (data && data.node) return data.node;
+      }
+    } catch (_e) {}
+    var sess = (typeof DATA !== "undefined" && DATA && DATA.active_session) ? DATA.active_session : null;
+    if (sess) {
+      var msgHit = (sess.messages || []).find(function (m) { return m.id === nodeId; });
+      var tHit = (sess.tree_nodes || []).find(function (n) { return n.id === nodeId; });
+      if (tHit || msgHit) {
+        return {
+          node_id: nodeId,
+          floor: (tHit && tHit.floor) || (msgHit && msgHit.floor) || 0,
+          role: (tHit && tHit.role) || (msgHit && msgHit.role) || "assistant",
+          speaker: (tHit && tHit.speaker) || (msgHit && msgHit.speaker) || "",
+          title: (tHit && tHit.title) || (msgHit && msgHit.title) || "",
+          content: (msgHit && msgHit.content) || (tHit && tHit.snippet) || "",
+          recovered_from_transcript: Boolean(msgHit && msgHit.recovered_prose),
+          summary_only: Boolean(msgHit && msgHit.summary_only),
+        };
+      }
+    }
+    throw new Error("无法读取节点详情：" + nodeId);
+  }
+
+  function closeWtModal() {
+    WT_STATE.modalOpen = false;
+    WT_STATE.modalKind = "";
+    WT_STATE.modalPayload = null;
+    WT_STATE.modalSaving = false;
+    var el = document.getElementById(WT_MODAL_ID);
+    if (el) {
+      el.classList.remove("open");
+      el.innerHTML = "";
+    }
+  }
+
+  async function openNodeEditModal(nodeId) {
+    var modal = _ensureWtModal();
+    var nodeData = await _fetchTreeNodeForEdit(nodeId);
+    WT_STATE.modalOpen = true;
+    WT_STATE.modalKind = "edit_node";
+    WT_STATE.modalPayload = nodeData;
+    WT_STATE.modalSaving = false;
+    modal.classList.add("open");
+    _renderWtModal();
+  }
+
+  function openBranchRenameModal(branchName) {
+    var b = String(branchName || "").trim();
+    if (!b) return;
+    if (b === "main") {
+      _wtToast("主世界线 (main) 为系统保留根分支，不可重命名");
+      return;
+    }
+    var modal = _ensureWtModal();
+    WT_STATE.modalOpen = true;
+    WT_STATE.modalKind = "rename_branch";
+    WT_STATE.modalPayload = { old_name: b, new_name: b };
+    WT_STATE.modalSaving = false;
+    modal.classList.add("open");
+    _renderWtModal();
+    setTimeout(function () {
+      var inp = document.getElementById("wtBranchRenameInput");
+      if (inp) { inp.focus(); inp.select(); }
+    }, 30);
+  }
+
+  function openBranchDeleteModal(branchName) {
+    var b = String(branchName || "").trim();
+    if (!b) return;
+    if (b === "main") {
+      _wtToast("主世界线 (main) 不可删除");
+      return;
+    }
+    var sess = (typeof DATA !== "undefined" && DATA && DATA.active_session) ? DATA.active_session : null;
+    var isActive = Boolean(sess && sess.active_branch === b);
+    var modal = _ensureWtModal();
+    WT_STATE.modalOpen = true;
+    WT_STATE.modalKind = "delete_branch";
+    WT_STATE.modalPayload = { branch: b, is_active: isActive, switch_to_main: false };
+    WT_STATE.modalSaving = false;
+    modal.classList.add("open");
+    _renderWtModal();
+  }
+
+  async function submitNodeEditModal() {
+    if (WT_STATE.modalSaving || !WT_STATE.modalPayload) return;
+    var nid = WT_STATE.modalPayload.node_id;
+    var tEl = document.getElementById("wtModalNodeTitle");
+    var cEl = document.getElementById("wtModalNodeContent");
+    var nextTitle = tEl ? tEl.value.trim() : "";
+    var nextContent = cEl ? cEl.value : "";
+    WT_STATE.modalSaving = true;
+    _renderWtModal();
+    try {
+      await _wtApiPost("/api/session/tree/edit", {
+        node_id: nid,
+        title: nextTitle,
+        content: nextContent,
+      });
+      if (WT_STATE.inlineNodeId === nid) {
+        WT_STATE.inlineNodeId = null;
+        WT_STATE.inlineData = null;
+      }
+      closeWtModal();
+      _wtToast("💾 节点标题与正文已永久保存！");
+      if (typeof refresh === "function") await refresh(true);
+    } catch (err) {
+      WT_STATE.modalSaving = false;
+      _renderWtModal();
+      _wtToast("❌ 保存节点失败：" + (err && err.message ? err.message : err));
+    }
+  }
+
+  async function submitBranchRenameModal() {
+    if (WT_STATE.modalSaving || !WT_STATE.modalPayload) return;
+    var oldName = WT_STATE.modalPayload.old_name;
+    var inp = document.getElementById("wtBranchRenameInput");
+    var newName = inp ? inp.value.trim() : "";
+    if (!newName) {
+      _wtToast("请输入新的分支名称");
+      return;
+    }
+    WT_STATE.modalSaving = true;
+    _renderWtModal();
+    try {
+      var res = await _wtApiPost("/api/session/branch/rename", {
+        old_name: oldName,
+        new_name: newName,
+      });
+      closeWtModal();
+      _wtToast("🌿 分支已重命名为：" + (res.branch || newName));
+      if (typeof refresh === "function") await refresh(true);
+    } catch (err) {
+      WT_STATE.modalSaving = false;
+      _renderWtModal();
+      _wtToast("❌ 重命名分支失败：" + (err && err.message ? err.message : err));
+    }
+  }
+
+  function toggleDeleteSwitchMain(checked) {
+    if (!WT_STATE.modalPayload) return;
+    WT_STATE.modalPayload.switch_to_main = Boolean(checked);
+    var btn = document.getElementById("wtConfirmDeleteBranchBtn");
+    if (btn && WT_STATE.modalPayload.is_active) {
+      btn.disabled = !WT_STATE.modalPayload.switch_to_main;
+    }
+  }
+
+  async function submitBranchDeleteModal() {
+    if (WT_STATE.modalSaving || !WT_STATE.modalPayload) return;
+    var p = WT_STATE.modalPayload;
+    if (p.is_active && !p.switch_to_main) {
+      _wtToast("请先勾选「自动切回主世界线 (main)」或先切换到其他分支后再删除");
+      return;
+    }
+    WT_STATE.modalSaving = true;
+    _renderWtModal();
+    try {
+      var res = await _wtApiPost("/api/session/branch/delete", {
+        branch: p.branch,
+        switch_to_main: Boolean(p.switch_to_main),
+      });
+      if (typeof SELECTED_TREE_NODE !== "undefined" && res && res.head_id) {
+        SELECTED_TREE_NODE = res.head_id;
+      }
+      closeWtModal();
+      _wtToast("🌿 已安全删除分支「" + p.branch + "」（清理独有节点 " + (res.pruned_count || 0) + " 个，共享祖先已完整保留）");
+      if (typeof refresh === "function") await refresh(true);
+    } catch (err) {
+      WT_STATE.modalSaving = false;
+      _renderWtModal();
+      _wtToast("❌ 删除分支失败：" + (err && err.message ? err.message : err));
+    }
+  }
+
+  function _renderWtModal() {
+    var modal = document.getElementById(WT_MODAL_ID);
+    if (!modal || !WT_STATE.modalOpen) return;
+
+    if (WT_STATE.modalKind === "edit_node") {
+      var nd = WT_STATE.modalPayload || {};
+      var recBanner = nd.recovered_from_transcript
+        ? '<div class="wt-rec-banner">✨ 已自动从 Antigravity 对话日志恢复完整长文正文（原节点为摘要/空置快玩模式）。点击保存后将永久固化至当前存档节点并解除 summary_only 占位！</div>'
+        : "";
+      modal.innerHTML =
+        '<div class="wt-modal-dialog" onmousedown="event.stopPropagation()">' +
+        '  <div class="wt-modal-head"><span>✏️ 编辑世界树节点 · F' + Number(nd.floor || 0) + " (" + _wtEsc(nd.speaker || nd.role || "") + ')</span><button class="btn sm" type="button" onclick="WorldTreeUI.closeModal()">✕</button></div>' +
+        '  <div class="wt-modal-body">' +
+        recBanner +
+        '    <div style="display:flex;flex-direction:column;gap:4px;">' +
+        '      <label style="font-size:11.5px;font-weight:600;color:var(--text-muted);">节点标题（显示在世界树图谱卡片上）</label>' +
+        '      <input id="wtModalNodeTitle" type="text" value="' + _wtEsc(nd.title || "") + '" placeholder="输入 4~14 字本楼章节短标题…" />' +
+        "    </div>" +
+        '    <div style="display:flex;flex-direction:column;gap:4px;">' +
+        '      <div style="display:flex;justify-content:space-between;align-items:center;">' +
+        '        <label style="font-size:11.5px;font-weight:600;color:var(--text-muted);">完整剧情正文（Active Swipe #' + (Number(nd.active_swipe || 0) + 1) + "/" + Number(nd.swipe_count || 1) + "）</label>" +
+        '        <span style="font-size:11px;color:var(--text-muted);">节点 ID: ' + _wtEsc(nd.node_id || "") + "</span>" +
+        "      </div>" +
+        '      <textarea id="wtModalNodeContent" rows="15" placeholder="输入或修订本楼完整剧情正文…">' + _wtEsc(nd.content || "") + "</textarea>" +
+        "    </div>" +
+        "  </div>" +
+        '  <div class="wt-modal-foot">' +
+        '    <button class="btn" type="button" onclick="WorldTreeUI.closeModal()" ' + (WT_STATE.modalSaving ? "disabled" : "") + ">取消</button>" +
+        '    <button class="btn primary" type="button" onclick="WorldTreeUI.submitNodeEdit()" ' + (WT_STATE.modalSaving ? "disabled" : "") + ">" + (WT_STATE.modalSaving ? "⏳ 保存中…" : "💾 永久保存修改") + "</button>" +
+        "  </div>" +
+        "</div>";
+      return;
+    }
+
+    if (WT_STATE.modalKind === "rename_branch") {
+      var rp = WT_STATE.modalPayload || {};
+      modal.innerHTML =
+        '<div class="wt-modal-dialog compact" onmousedown="event.stopPropagation()">' +
+        '  <div class="wt-modal-head"><span>🌿 重命名世界线分支</span><button class="btn sm" type="button" onclick="WorldTreeUI.closeModal()">✕</button></div>' +
+        '  <div class="wt-modal-body">' +
+        '    <div style="font-size:12px;color:var(--text-muted);">原分支名：<strong>' + _wtEsc(rp.old_name) + "</strong></div>" +
+        '    <input id="wtBranchRenameInput" type="text" value="' + _wtEsc(rp.new_name) + '" placeholder="输入新分支名称（支持中文、字母、数字与下划线）…" onkeydown="if(event.key===\'Enter\'){event.preventDefault();WorldTreeUI.submitBranchRename();}" />' +
+        "  </div>" +
+        '  <div class="wt-modal-foot">' +
+        '    <button class="btn" type="button" onclick="WorldTreeUI.closeModal()" ' + (WT_STATE.modalSaving ? "disabled" : "") + ">取消</button>" +
+        '    <button class="btn primary" type="button" onclick="WorldTreeUI.submitBranchRename()" ' + (WT_STATE.modalSaving ? "disabled" : "") + ">" + (WT_STATE.modalSaving ? "⏳ 提交中…" : "确认重命名") + "</button>" +
+        "  </div>" +
+        "</div>";
+      return;
+    }
+
+    if (WT_STATE.modalKind === "delete_branch") {
+      var dp = WT_STATE.modalPayload || {};
+      var activeWarn = dp.is_active
+        ? '<div class="wt-warn-box">⚠️ <strong>「' + _wtEsc(dp.branch) + '」是当前正在游玩的激活分支！</strong><br/>为防止当前时间线悬空，系统默认拒绝直接删除激活分支。请勾选下方安全切换确认项后继续：' +
+          '<label style="display:flex;align-items:center;gap:6px;margin-top:7px;cursor:pointer;color:var(--text);font-weight:600;">' +
+          '<input type="checkbox" ' + (dp.switch_to_main ? "checked" : "") + ' onchange="WorldTreeUI.toggleDeleteSwitchMain(this.checked)" /> ☑️ 先自动切回主世界线 (main)，再安全删除此分支</label></div>'
+        : "";
+      var disableConfirm = WT_STATE.modalSaving || (dp.is_active && !dp.switch_to_main);
+      modal.innerHTML =
+        '<div class="wt-modal-dialog compact" onmousedown="event.stopPropagation()">' +
+        '  <div class="wt-modal-head"><span>🗑️ 安全删除世界线分支</span><button class="btn sm" type="button" onclick="WorldTreeUI.closeModal()">✕</button></div>' +
+        '  <div class="wt-modal-body">' +
+        '    <div>确定要删除分支 <strong>「' + _wtEsc(dp.branch) + "」</strong> 吗？</div>" +
+        '    <div class="wt-safe-box">🔒 <strong>共享祖先无损保护：</strong>仅清理专属于「' + _wtEsc(dp.branch) + '」的独有分叉节点；与 <code>main</code> 主线或任何其他分支共享的公共历史节点绝不会被删除。</div>' +
+        activeWarn +
+        "  </div>" +
+        '  <div class="wt-modal-foot">' +
+        '    <button class="btn" type="button" onclick="WorldTreeUI.closeModal()" ' + (WT_STATE.modalSaving ? "disabled" : "") + ">取消</button>" +
+        '    <button id="wtConfirmDeleteBranchBtn" class="btn danger" type="button" onclick="WorldTreeUI.submitBranchDelete()" ' + (disableConfirm ? "disabled" : "") + ">" + (WT_STATE.modalSaving ? "⏳ 删除中…" : "🗑️ 确认安全删除") + "</button>" +
+        "  </div>" +
+        "</div>";
+    }
+  }
+
+  async function startInlineNodeEdit(nodeId) {
+    _injectWtStyles();
+    WT_STATE.inlineNodeId = nodeId;
+    WT_STATE.inlineLoading = true;
+    WT_STATE.inlineData = null;
+    if (typeof renderWorldTree === "function") renderWorldTree();
+    try {
+      WT_STATE.inlineData = await _fetchTreeNodeForEdit(nodeId);
+    } catch (err) {
+      WT_STATE.inlineNodeId = null;
+      _wtToast("❌ 读取节点内容失败：" + (err && err.message ? err.message : err));
+    } finally {
+      WT_STATE.inlineLoading = false;
+      if (typeof renderWorldTree === "function") renderWorldTree();
+    }
+  }
+
+  function cancelInlineNodeEdit() {
+    WT_STATE.inlineNodeId = null;
+    WT_STATE.inlineData = null;
+    WT_STATE.inlineSaving = false;
+    if (typeof renderWorldTree === "function") renderWorldTree();
+  }
+
+  async function saveInlineNodeEdit(nodeId) {
+    if (WT_STATE.inlineSaving) return;
+    var tEl = document.getElementById("wtInlineTitle");
+    var cEl = document.getElementById("wtInlineContent");
+    var nextTitle = tEl ? tEl.value.trim() : "";
+    var nextContent = cEl ? cEl.value : "";
+    WT_STATE.inlineSaving = true;
+    try {
+      await _wtApiPost("/api/session/tree/edit", {
+        node_id: nodeId,
+        title: nextTitle,
+        content: nextContent,
+      });
+      WT_STATE.inlineNodeId = null;
+      WT_STATE.inlineData = null;
+      WT_STATE.inlineSaving = false;
+      _wtToast("💾 已保存节点修改！");
+      if (typeof refresh === "function") await refresh(true);
+    } catch (err) {
+      WT_STATE.inlineSaving = false;
+      _wtToast("❌ 保存失败：" + (err && err.message ? err.message : err));
+    }
+  }
+
+  async function checkoutTreeBranch(branchName) {
+    var b = String(branchName || "").trim();
+    if (!b) return;
+    await _wtApiPost("/api/session/checkout", { branch: b });
+    _wtToast("🌿 已切换至世界线：" + b);
+    if (typeof refresh === "function") await refresh(true);
+  }
+
+  function renderBranchBarHtml(sess) {
+    _injectWtStyles();
+    var branches = (sess && sess.branches) ? sess.branches : {};
+    var names = Object.keys(branches);
+    if (!names.length) return "";
+    var active = sess.active_branch || "main";
+    var chips = names.map(function (bname) {
+      var isAct = bname === active;
+      var safeJs = _wtEscJs(bname);
+      var editBtns = bname !== "main"
+        ? '<button class="wt-bchip-btn" type="button" title="重命名此分支" onclick="event.stopPropagation();WorldTreeUI.openBranchRenameModal(\'' + safeJs + '\')">✏️</button>' +
+          '<button class="wt-bchip-btn danger" type="button" title="安全删除此分支（保留共享祖先）" onclick="event.stopPropagation();WorldTreeUI.openBranchDeleteModal(\'' + safeJs + '\')">🗑️</button>'
+        : "";
+      return (
+        '<span class="wt-bchip' + (isAct ? " active" : "") + '">' +
+        '  <button class="wt-bchip-name" type="button" title="' + (isAct ? "当前激活世界线" : "点击切换到此世界线") + '" onclick="WorldTreeUI.checkoutBranch(\'' + safeJs + '\')">🌿 ' + _wtEsc(bname) + (isAct ? " · 当前" : "") + "</button>" +
+        editBtns +
+        "</span>"
+      );
+    }).join("");
+    return '<div class="wt-branch-bar"><span style="font-size:11.5px;color:var(--text-muted);font-weight:600;">时间线分支：</span>' + chips + "</div>";
+  }
+
+  function renderDetailCardInnerHtml(sel, sess) {
+    _injectWtStyles();
+    if (!sel) return "";
+    var selIdJs = _wtEscJs(sel.id);
+    var selCheck = sel.check_result
+      ? '<div class="dice-banner">🎲 ' + _wtEsc(sel.check_result.emoji) + " " + _wtEsc(sel.check_result.label) + " (" + sel.check_result.total + "/" + sel.check_result.difficulty + ")</div>"
+      : "";
+    var bHeads = Array.isArray(sel.branch_heads) ? sel.branch_heads : [];
+    var bHeadsHtml = bHeads.length
+      ? '<div style="display:flex;flex-wrap:wrap;gap:5px;">' + bHeads.map(function (b) {
+          var bJs = _wtEscJs(b);
+          var actMark = (sess && sess.active_branch === b) ? " (当前)" : "";
+          var ops = b !== "main"
+            ? ' <button class="wt-bchip-btn" type="button" title="重命名分支" onclick="WorldTreeUI.openBranchRenameModal(\'' + bJs + '\')">✏️</button>' +
+              '<button class="wt-bchip-btn danger" type="button" title="安全删除分支" onclick="WorldTreeUI.openBranchDeleteModal(\'' + bJs + '\')">🗑️</button>'
+            : "";
+          return '<span class="wt-bchip' + ((sess && sess.active_branch === b) ? " active" : "") + '">🌿 ' + _wtEsc(b + actMark) + ops + "</span>";
+        }).join("") + "</div>"
+      : "";
+
+    var isInline = WT_STATE.inlineNodeId === sel.id;
+    var contentBlock = "";
+    if (isInline) {
+      if (WT_STATE.inlineLoading) {
+        contentBlock = '<div class="wt-inline-box"><div style="font-size:12px;color:var(--text-muted);">⏳ 正在读取完整正文（含 Antigravity 日志恢复检查）…</div></div>';
+      } else {
+        var nd = WT_STATE.inlineData || { title: sel.title || "", content: sel.snippet || "" };
+        contentBlock =
+          '<div class="wt-inline-box">' +
+          (nd.recovered_from_transcript ? '<div class="wt-rec-banner">✨ 已预填 Antigravity 恢复的完整正文，保存后将永久写入节点！</div>' : "") +
+          '  <input id="wtInlineTitle" type="text" value="' + _wtEsc(nd.title || "") + '" placeholder="节点短标题…" />' +
+          '  <textarea id="wtInlineContent" rows="8" placeholder="节点完整正文…">' + _wtEsc(nd.content || "") + "</textarea>" +
+          '  <div style="display:flex;gap:6px;justify-content:flex-end;">' +
+          '    <button class="btn sm" type="button" onclick="WorldTreeUI.cancelInlineEdit()">取消</button>' +
+          '    <button class="btn sm" type="button" onclick="WorldTreeUI.openNodeEditModal(\'' + selIdJs + '\')">⛶ 大窗编辑</button>' +
+          '    <button class="btn sm primary" type="button" onclick="WorldTreeUI.saveInlineEdit(\'' + selIdJs + '\')">💾 保存</button>' +
+          "  </div>" +
+          "</div>";
+      }
+    } else {
+      contentBlock =
+        (sel.title ? '<div style="font-size:12.5px;font-weight:600;color:var(--gold,#eab96d);">📖 ' + _wtEsc(sel.title) + "</div>" : "") +
+        '<div class="tree-snippet">' + _wtEsc(sel.snippet || "（点击「编辑标题与正文」可查看或恢复完整段落）") + "</div>";
+    }
+
+    return (
+      "<div>" +
+      '  <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:6px;">' +
+      '    <div style="font-size:15px;font-weight:700;overflow-wrap:anywhere;word-break:break-word;">F' + sel.floor + " · " + _wtEsc(sel.speaker) + "</div>" +
+      '    <div style="display:flex;gap:4px;flex-shrink:0;">' +
+      '      <button class="btn sm" type="button" title="内联快速编辑标题与正文" onclick="WorldTreeUI.startInlineEdit(\'' + selIdJs + '\')">✏️ 快编</button>' +
+      '      <button class="btn sm" type="button" title="打开宽屏弹窗编辑完整长文（自动预填 Antigravity 恢复正文）" onclick="WorldTreeUI.openNodeEditModal(\'' + selIdJs + '\')">📝 全文编辑</button>' +
+      "    </div>" +
+      "  </div>" +
+      '  <div style="font-size:11.5px;color:var(--text-muted);overflow-wrap:anywhere;margin-top:2px;">节点 ID: ' + _wtEsc(sel.id) + " · 好感 " + sel.affection + "/100</div>" +
+      "</div>" +
+      bHeadsHtml +
+      selCheck +
+      (sel.location ? '<div class="tag">📍 ' + _wtEsc(sel.location) + "</div>" : "") +
+      contentBlock +
+      '<div style="display:flex;flex-direction:column;gap:7px;margin-top:auto;">' +
+      '  <button class="btn primary" type="button" onclick="jumpTreeNode(\'' + selIdJs + '\')">⚡ 跳跃到此节点继续游玩</button>' +
+      '  <button class="btn" type="button" onclick="forkTreeNode(\'' + selIdJs + '\', ' + Number(sel.floor) + ')">🌿 从此节点分叉新世界线</button>' +
+      (sel.parent ? '  <button class="btn danger" type="button" onclick="deleteTreeNodeItem(\'' + selIdJs + '\', ' + Number(sel.floor) + ')">🗑️ 删除此节点及后续分支</button>' : "") +
+      "</div>"
+    );
+  }
+
+  function enhanceMountedTree() {
+    if (typeof document === "undefined" || typeof DATA === "undefined" || !DATA || !DATA.active_session) return;
+    var body = document.getElementById("viewBody");
+    if (!body) return;
+    var layoutEl = body.querySelector(".tree-layout");
+    if (!layoutEl) return;
+    var sess = DATA.active_session;
+    var nodes = sess.tree_nodes || [];
+    if (!nodes.length) return;
+
+    var canvasWrap = layoutEl.querySelector(".tree-canvas-wrap");
+    if (canvasWrap && !canvasWrap.querySelector(".wt-branch-bar")) {
+      var barHtml = renderBranchBarHtml(sess);
+      if (barHtml) canvasWrap.insertAdjacentHTML("afterbegin", barHtml);
+    }
+
+    var detailEl = layoutEl.querySelector(".tree-detail");
+    if (detailEl && detailEl.getAttribute("data-wt-enhanced") !== "1") {
+      var selId = (typeof SELECTED_TREE_NODE !== "undefined" && SELECTED_TREE_NODE) ? SELECTED_TREE_NODE : null;
+      var sel = nodes.find(function (n) { return n.id === selId; }) || nodes.find(function (n) { return n.is_head; }) || nodes[0];
+      if (sel) {
+        detailEl.setAttribute("data-wt-enhanced", "1");
+        detailEl.innerHTML = renderDetailCardInnerHtml(sel, sess);
+      }
+    }
+  }
+
+  if (typeof document !== "undefined" && typeof MutationObserver !== "undefined") {
+    var _bindObserver = function () {
+      var target = document.getElementById("viewBody");
+      if (!target || target.dataset.wtObserved) return;
+      target.dataset.wtObserved = "1";
+      var obs = new MutationObserver(function () {
+        if (typeof ACTIVE_TAB !== "undefined" && ACTIVE_TAB !== "worldtree") return;
+        enhanceMountedTree();
+      });
+      obs.observe(target, { childList: true });
+    };
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", _bindObserver);
+    } else {
+      _bindObserver();
+    }
+  }
+
+  var WorldTreeUI = {
+    openNodeEditModal: openNodeEditModal,
+    submitNodeEdit: submitNodeEditModal,
+    startInlineEdit: startInlineNodeEdit,
+    cancelInlineEdit: cancelInlineNodeEdit,
+    saveInlineEdit: saveInlineNodeEdit,
+    openBranchRenameModal: openBranchRenameModal,
+    submitBranchRename: submitBranchRenameModal,
+    openBranchDeleteModal: openBranchDeleteModal,
+    toggleDeleteSwitchMain: toggleDeleteSwitchMain,
+    submitBranchDelete: submitBranchDeleteModal,
+    checkoutBranch: checkoutTreeBranch,
+    closeModal: closeWtModal,
+    renderBranchBarHtml: renderBranchBarHtml,
+    renderDetailCardInnerHtml: renderDetailCardInnerHtml,
+    enhanceMountedTree: enhanceMountedTree,
+  };
+
+  window.WorldTreeUI = WorldTreeUI;
+  window.openTreeNodeEditModal = openNodeEditModal;
+  window.openTreeBranchRenameModal = openBranchRenameModal;
+  window.openTreeBranchDeleteModal = openBranchDeleteModal;
+})();

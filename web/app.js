@@ -298,7 +298,7 @@ function renderTopbar() {
     const rightBtn = ACTIVE_TAB === "codex" && sess
       ? `<button class="btn" onclick="openPlayerEditModal()">✏️ 编辑玩家栏</button> <button class="btn primary" onclick="openEntityEditModal(null)">＋ 手动收录人物</button>`
       : ACTIVE_TAB === "scenarios"
-      ? `<button class="btn primary" onclick="openScenarioModal()">＋ 创建自定义剧本</button>`
+      ? `<button class="btn primary" onclick="window.ScenarioEditorUI ? ScenarioEditorUI.openCreate() : openScenarioModal()">＋ 创建自定义剧本</button>`
       : ACTIVE_TAB === "novels"
       ? `<button class="btn primary" onclick="document.getElementById('fileInput').click()">📥 导入 .txt 小说</button>`
       : ACTIVE_TAB === "characters"
@@ -310,7 +310,7 @@ function renderTopbar() {
       : ACTIVE_TAB === "api"
       ? `<button class="btn primary" onclick="openApiProfileModal(null)">＋ 新增 API 方案</button>`
       : ACTIVE_TAB === "settings"
-      ? `<button class="btn primary" onclick="openPersonaModal(null)">＋ 新建人设卡</button>`
+      ? `<button class="btn" onclick="window.ExtCenterUI && window.ExtCenterUI.open()">🧩 扩展引擎</button> <button class="btn primary" onclick="openPersonaModal(null)">＋ 新建人设卡</button>`
       : "";
     bar.innerHTML = `<div class="topbar-left"><strong>${titles[ACTIVE_TAB]}</strong></div><div class="topbar-right">${rightBtn}</div>`;
   }
@@ -379,7 +379,16 @@ function renderStage(opts = {}) {
               : ""}${apiOnNow && m.floor > 0 ? `<button class="btn sm" title="使用 API 重新生成本楼（新增 Swipe 版本）" onclick="regenerateLastSwipeApi()">🔄 重生成</button>` : ""}`
           : "";
         const loreTags = (m.triggered_lore && m.triggered_lore.length)
-          ? `<div class="lore-tags">${m.triggered_lore.map(l => `<span class="tag accent">📖 ${esc(l)}</span>`).join("")}</div>`
+          ? (() => {
+              const allL = m.triggered_lore;
+              const MAX_SHOW = 6;
+              if (allL.length <= MAX_SHOW) {
+                return `<div class="lore-tags">${allL.map(l => `<span class="tag accent">📖 ${esc(l)}</span>`).join("")}</div>`;
+              }
+              const vis = allL.slice(0, MAX_SHOW).map(l => `<span class="tag accent">📖 ${esc(l)}</span>`).join("");
+              const hid = allL.slice(MAX_SHOW).map(l => `<span class="tag accent">📖 ${esc(l)}</span>`).join("");
+              return `<div class="lore-tags">${vis}<span class="lore-tags-extra" style="display:none;gap:4px;flex-wrap:wrap;">${hid}</span><button type="button" class="tag" style="cursor:pointer;" onclick="const ex=this.previousElementSibling;const open=ex.style.display!=='none';ex.style.display=open?'none':'inline-flex';this.textContent=open?'＋${allL.length - MAX_SHOW} 条已触发':'▲ 收起';">＋${allL.length - MAX_SHOW} 条已触发</button></div>`;
+            })()
           : "";
         const u = m.usage && Number(m.usage.prompt_tokens || 0) > 0 ? m.usage : null;
         let usageFooterHtml = "";
@@ -458,6 +467,7 @@ function renderStage(opts = {}) {
               </div>
               <div class="msg-actions">
                 ${swipeCtrl}
+                ${m.role === "assistant" && window.ExtCenterUI && typeof window.ExtCenterUI.isImageEnabled === "function" && window.ExtCenterUI.isImageEnabled() ? `<button class="btn sm" title="使用外部图像引擎为本楼绘制 16:9 剧情 CG" onclick="triggerFloorCgFromStage(${Number(m.floor)})">🖼️ CG</button>` : ""}
                 ${m.role === "assistant" && typeof speakFloor === "function" ? `<button class="btn sm ${typeof TTS_SPEAKING_FLOOR !== "undefined" && TTS_SPEAKING_FLOOR === m.floor ? "primary" : ""}" data-tts-floor="${m.floor}" title="使用浏览器原生语音分句朗读本楼剧情" onclick="speakFloor(${m.floor})">${typeof TTS_SPEAKING_FLOOR !== "undefined" && TTS_SPEAKING_FLOOR === m.floor ? "⏹ 停止" : "🔊 朗读"}</button>` : ""}
                 <button class="btn sm" onclick="startEditFloor(${m.floor})">✏️ 编辑</button>
                 <button class="btn sm" onclick="forkFromFloor(${m.floor})">🌿 分支</button>
@@ -706,6 +716,9 @@ function renderWorldTree() {
       </div>
     </div>
   `;
+  if (window.WorldTreeUI && typeof window.WorldTreeUI.enhanceMountedTree === "function") {
+    window.WorldTreeUI.enhanceMountedTree();
+  }
 }
 
 function selectTreeNode(nid) {
@@ -1748,6 +1761,7 @@ function renderScenarios() {
             <div style="display:flex;gap:8px;margin-top:auto;padding-top:6px;align-items:center;">
               <select id="scStartAct_${esc(sc.id)}" style="flex:1;min-width:0;" title="选择起始章节">${actOpts}</select>
               <button class="btn primary" style="flex-shrink:0;" onclick="startScenario('${escJs(sc.id)}')">▶ 开始主线</button>
+              ${window.ScenarioEditorUI && typeof window.ScenarioEditorUI.renderCardActionsHtml === "function" ? window.ScenarioEditorUI.renderCardActionsHtml(sc) : ""}
               <button class="btn sm" style="flex-shrink:0;" title="一键打包导出为 .agypack.zip 世界线整合包（含关联角色/世界书/人设/规则）" onclick="exportWorldPack('${escJs(sc.id)}')">📦</button>
               <button class="btn sm danger" style="flex-shrink:0;" title="删除剧本" onclick="deleteScenarioItem('${escJs(sc.id)}','${escJs(sc.name)}')">🗑️</button>
             </div>
@@ -1940,7 +1954,8 @@ function renderLorebooks() {
       </div>
       <div id="loreTestResult" style="margin-top:10px;"></div>
     </div>
-    ${books.map(b => `
+    <div id="loreManagerMount"></div>
+    ${window.LoreManagerUI ? "" : books.map(b => `
       <div style="margin-bottom:20px;">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;">
           <h3 style="margin:0;font-size:14px;">📚 ${esc(b.name)} <span class="tag">${esc(b.id)}</span></h3>
@@ -1970,6 +1985,11 @@ function renderLorebooks() {
       </div>
     `).join("")}
   `;
+  if (window.LoreManagerUI && typeof window.LoreManagerUI.mount === "function") {
+    window.LoreManagerUI.mount(document.getElementById("loreManagerMount"), {
+      onMutated: () => refresh(true),
+    });
+  }
 }
 
 function renderSettings() {
@@ -2207,8 +2227,26 @@ async function forkFromFloor(floor) {
   await refresh(true);
 }
 
+async function triggerFloorCgFromStage(floor) {
+  if (!window.ExtCenterUI || !window.ExtCenterUI.isImageEnabled()) return;
+  const sess = DATA && DATA.active_session;
+  if (!sess) return;
+  const msg = (sess.messages || []).find(m => Number(m.floor) === Number(floor));
+  const loc = (sess.state && sess.state.location) ? String(sess.state.location) : "";
+  const snippet = msg ? String(msg.content || "").replace(/\s+/g, " ").trim().slice(0, 260) : "";
+  const scenePrompt = [sess.character_name || "", loc, snippet].filter(Boolean).join(", ");
+  await window.ExtCenterUI.startFloorCg({
+    session_id: sess.id || "",
+    floor: Number(floor),
+    scene_prompt: scenePrompt,
+  });
+}
+
 async function rewindToFloor(floor) {
   if (!confirm(`确定回溯当前分支到 F${floor} 吗？（旧分支节点仍保留在树中）`)) return;
+  if (window.ExtCenterUI && typeof window.ExtCenterUI.stopVoice === "function") {
+    window.ExtCenterUI.stopVoice();
+  }
   await api("/api/session/rewind", { floor });
   toast(`已回溯到 F${floor}`);
   await refresh(true);
@@ -2729,6 +2767,20 @@ dz.addEventListener("drop", e => {
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") refresh(false);
 });
+
+if (window.ExtCenterUI && typeof window.ExtCenterUI.setHooks === "function") {
+  window.ExtCenterUI.setHooks({
+    onSpritesUpdated: () => refresh(true),
+    onFloorCgReady: () => refresh(true),
+  });
+  if (typeof window.ExtCenterUI.refreshConfig === "function") {
+    window.ExtCenterUI.refreshConfig().then(() => {
+      if (window.ExtCenterUI.isImageEnabled() && ACTIVE_TAB === "stage") {
+        renderStage({ preserveScroll: true });
+      }
+    }).catch(() => {});
+  }
+}
 
 refresh(true);
 setInterval(() => refresh(false), 1800);

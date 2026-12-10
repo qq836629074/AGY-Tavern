@@ -48,6 +48,12 @@ TOOL_CN_LABELS = {
     "save_preset": "创建/更新文风预设",
     "delete_preset": "删除文风预设",
     "distill_novel": "API 蒸馏小说章节",
+    "auto_populate_visuals": "自动搜寻立绘与场景配图",
+    "customize_inspector": "自定义右栏布局与快捷按钮",
+    "grep_assets": "高速检索资产关键词/正则",
+    "extract_asset_image_urls": "提取资产图片链接与上下文",
+    "apply_media_from_url": "安全下载并绑定立绘/头像/背景",
+    "inspect_card_internals": "剖析大型角色卡内部结构",
 }
 
 
@@ -66,6 +72,10 @@ def _build_agent_system_prompt(store: TavernStore | None = None) -> str:
    - 必须用清晰的中文向玩家汇报：你具体查看/修改了什么内容、改动在哪里生效、如果玩家想继续调整可以怎么做。
 5. **严谨原则**：
    - 修改已有世界书/剧本/角色卡前，如果不确定内容或 ID，先用 `read_item` 查看再改。
+   - **大型角色卡与复杂 ST 卡处理规范（极重要）**：
+     * 遇到大型角色卡、多词条内嵌世界书、MVU/状态栏/正则脚本卡时，**优先使用 `inspect_card_internals` 获取结构化摘要，并用 `grep_assets` 精准定位字段**，切勿直接盲目整卡倾倒。
+     * 若卡片内含立绘/头像/背景外链，先调用 `extract_asset_image_urls` 读取每条 URL 及其前后上下文以分辨角色与情绪，再调用 `apply_media_from_url` 将图片安全下载到本地 `data/avatars/` 或 `data/scenes/` 后绑定（绝不直接硬编码脆弱外链）。
+     * 若 `inspect_card_internals` 检测到状态栏模板、MVU 变量或正则脚本，主动引导并用 `customize_inspector` + `update_session_state` + `save_directive` 转换为 AGY 原生右栏面板与导演规则。
    - 写角色卡/剧本/世界书时，内容要丰满、精致、有沉浸感，不要敷衍留空。
    - 绝对不要假装执行了操作——必须真正输出 `<agent_action>` 让系统落盘。
 
@@ -265,6 +275,15 @@ def _summarize_tool_item(rec: dict[str, Any]) -> str:
         detail = f"角色「{ent_res.get('name') or args.get('name') or ''}」{aff_s}"
     elif tname == "edit_floor":
         detail = f"已更新 F{args.get('floor')} 正文"
+    elif tname == "grep_assets":
+        detail = f"检索 `{args.get('query') or ''}` 命中 {res.get('total_matches', 0)} 处"
+    elif tname == "extract_asset_image_urls":
+        detail = f"提取到 {res.get('count', 0)} 条图片链接"
+    elif tname == "apply_media_from_url":
+        detail = f"已本地落盘并绑定 `{res.get('media_type') or 'sprite'}` -> `{res.get('local_url') or ''}`"
+    elif tname == "inspect_card_internals":
+        cb_n = ((res.get("character_book") or {}).get("total_entries")) or 0
+        detail = f"剖析角色卡「{res.get('name') or args.get('id') or ''}」（内嵌世界书 {cb_n} 条）"
     return f"- ✅ **{lbl}**{('：' + detail) if detail else ''}"
 
 
@@ -480,7 +499,13 @@ def run_tavern_agent_stream(
             yield {"type": "tool_start", "tool": tname, "args": targs, "step": step}
             try:
                 res = execute_agent_tool(store, tname, targs, profile=agent_prof)
-                if tname not in ("get_overview", "read_item") and res.get("ok"):
+                if tname not in (
+                    "get_overview",
+                    "read_item",
+                    "grep_assets",
+                    "extract_asset_image_urls",
+                    "inspect_card_internals",
+                ) and res.get("ok"):
                     any_mutated = True
             except Exception as exc:
                 res = {"ok": False, "error": str(exc)}

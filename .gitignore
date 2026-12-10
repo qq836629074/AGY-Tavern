@@ -5,7 +5,10 @@ data/directives.json
 data/image_api_config.json
 data/image_sources.json
 data/voice_pack.json
+data/ext_engines.json
 data/sfx/
+data/cg/
+data/voice_cache_ext/
 data/drafts/
 data/logs/
 data/sessions/*
