@@ -24,6 +24,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import java.net.HttpURLConnection
+import java.net.Proxy
 import java.net.URL
 import java.util.concurrent.Executors
 
@@ -31,6 +32,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private lateinit var splashContainer: FrameLayout
+    private lateinit var splashLabel: TextView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var lastBackPressAt: Long = 0L
     private val pollExecutor = Executors.newSingleThreadExecutor()
@@ -90,7 +92,6 @@ class MainActivity : AppCompatActivity() {
                     if (host == "127.0.0.1" || host == "localhost") {
                         return false
                     }
-                    // Open external links (e.g. GitHub / Bilibili) in system browser
                     try {
                         startActivity(Intent(Intent.ACTION_VIEW, uri))
                     } catch (_: Exception) {
@@ -130,22 +131,25 @@ class MainActivity : AppCompatActivity() {
         splashContainer = FrameLayout(this).apply {
             setBackgroundColor(0xFF0E1018.toInt())
             val bar = ProgressBar(this@MainActivity)
-            val lpBar = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER
+            addView(
+                bar,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER
+                )
             )
-            addView(bar, lpBar)
-            val label = TextView(this@MainActivity).apply {
+            splashLabel = TextView(this@MainActivity).apply {
                 text = "AGY-Tavern 正在唤醒本地 Python 引擎..."
                 setTextColor(0xFFCFD8FF.toInt())
                 textSize = 14f
-                setPadding(0, 140, 0, 0)
+                setPadding(48, 160, 48, 0)
+                gravity = Gravity.CENTER_HORIZONTAL
             }
             addView(
-                label,
+                splashLabel,
                 FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT,
                     FrameLayout.LayoutParams.WRAP_CONTENT,
                     Gravity.CENTER
                 )
@@ -197,26 +201,39 @@ class MainActivity : AppCompatActivity() {
 
         pollExecutor.execute {
             var loadedUrl: String? = null
-            for (attempt in 1..120) {
-                val port = TavernService.activePort.takeIf { it > 0 } ?: 8765
-                try {
-                    val conn = URL("http://127.0.0.1:$port/api/ping").openConnection() as HttpURLConnection
-                    conn.connectTimeout = 500
-                    conn.readTimeout = 500
-                    if (conn.responseCode == 200) {
-                        loadedUrl = "http://127.0.0.1:$port/"
+            var fatalErr: String? = null
+            for (attempt in 1..160) {
+                val err = TavernService.lastError
+                if (err != null) {
+                    fatalErr = err
+                    break
+                }
+                val port = TavernService.activePort
+                if (port > 0) {
+                    try {
+                        val conn = URL("http://127.0.0.1:$port/api/ping")
+                            .openConnection(Proxy.NO_PROXY) as HttpURLConnection
+                        conn.connectTimeout = 500
+                        conn.readTimeout = 500
+                        if (conn.responseCode == 200) {
+                            loadedUrl = "http://127.0.0.1:$port/"
+                            conn.disconnect()
+                            break
+                        }
                         conn.disconnect()
-                        break
+                    } catch (_: Exception) {
                     }
-                    conn.disconnect()
-                } catch (_: Exception) {
                 }
                 Thread.sleep(250)
             }
             mainHandler.post {
                 if (loadedUrl != null) {
                     webView.loadUrl(loadedUrl)
+                } else if (fatalErr != null) {
+                    splashLabel.text = "引擎启动失败：$fatalErr"
+                    Toast.makeText(this, "启动失败：$fatalErr", Toast.LENGTH_LONG).show()
                 } else {
+                    splashLabel.text = "本地 Python 引擎启动超时，请重启应用"
                     Toast.makeText(this, "本地 Python 引擎启动超时，请重启应用", Toast.LENGTH_LONG).show()
                 }
             }

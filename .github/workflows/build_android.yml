@@ -36,26 +36,40 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Stage AGY-Tavern Python & Web assets into Android bundle
+      - name: Stage AGY-Tavern Python modules & Android assets
         run: |
           python3 - << 'PY'
           import pathlib, shutil
 
           repo = pathlib.Path(".").resolve()
-          dst = repo / "android" / "app" / "src" / "main" / "python" / "agy_tavern"
-          if dst.exists():
-              shutil.rmtree(dst)
-          dst.mkdir(parents=True, exist_ok=True)
+          py_dst = repo / "android" / "app" / "src" / "main" / "python"
+          assets_dst = repo / "android" / "app" / "src" / "main" / "assets" / "agy_tavern"
 
+          # Clean previous staged artifacts (keep android_entry.py!)
+          for old_name in ("web_ui.py", "tavern.py", "core", "agy_tavern"):
+              old_p = py_dst / old_name
+              if old_p.is_dir():
+                  shutil.rmtree(old_p)
+              elif old_p.is_file():
+                  old_p.unlink()
+          if assets_dst.exists():
+              shutil.rmtree(assets_dst)
+          assets_dst.mkdir(parents=True, exist_ok=True)
+
+          # 1) Python modules directly in src/main/python/ for native Chaquopy import
           for fname in ("web_ui.py", "tavern.py"):
-              shutil.copy2(repo / fname, dst / fname)
+              shutil.copy2(repo / fname, py_dst / fname)
+          for p in (repo / "core").rglob("*"):
+              if not p.is_file() or "__pycache__" in p.parts or p.suffix.lower() in (".pyc", ".pyo"):
+                  continue
+              out = py_dst / p.relative_to(repo)
+              out.parent.mkdir(parents=True, exist_ok=True)
+              shutil.copy2(p, out)
 
-          for dname in ("core", "web", "data"):
-              src_dir = repo / dname
-              for p in src_dir.rglob("*"):
-                  if not p.is_file():
-                      continue
-                  if "__pycache__" in p.parts or p.suffix.lower() in (".pyc", ".pyo", ".lnk"):
+          # 2) web/ and clean default data/ in src/main/assets/agy_tavern/
+          for dname in ("web", "data"):
+              for p in (repo / dname).rglob("*"):
+                  if not p.is_file() or "__pycache__" in p.parts or p.suffix.lower() in (".pyc", ".pyo", ".lnk"):
                       continue
                   rel = p.relative_to(repo).as_posix()
                   if rel.startswith(("data/sessions/", "data/novels/")) and p.name != ".gitkeep":
@@ -64,10 +78,11 @@ jobs:
                       continue
                   if rel in ("data/config.json", "data/api_config.json", "data/ext_engines.json", "data/directives.json"):
                       continue
-                  out = dst / rel
+                  out = assets_dst / rel
                   out.parent.mkdir(parents=True, exist_ok=True)
                   shutil.copy2(p, out)
-          print("Staged AGY-Tavern assets into:", dst)
+          print("Staged Python modules into:", py_dst)
+          print("Staged web/ & data/ assets into:", assets_dst)
           PY
 
       - name: Set up Gradle 8.7

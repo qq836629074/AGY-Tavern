@@ -6,11 +6,14 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.res.AssetManager
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.chaquo.python.Python
+import com.chaquo.python.android.AndroidPlatform
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.Executors
 
 class TavernService : Service() {
@@ -20,6 +23,8 @@ class TavernService : Service() {
         const val NOTIF_ID = 1001
         @Volatile
         var activePort: Int = 0
+        @Volatile
+        var lastError: String? = null
     }
 
     private val executor = Executors.newSingleThreadExecutor()
@@ -33,24 +38,56 @@ class TavernService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         executor.execute {
             try {
+                lastError = null
+                val writableDir = File(filesDir, "agy_tavern_home").apply { mkdirs() }
+
+                // 1) Always extract fresh web/ static UI assets from APK
+                copyAssetTree(assets, "agy_tavern/web", File(writableDir, "web"), overwrite = true)
+                // 2) Seed default data/ files ONLY if missing (never overwrite user saves/configs!)
+                copyAssetTree(assets, "agy_tavern/data", File(writableDir, "data"), overwrite = false)
+
+                if (!Python.isStarted()) {
+                    Python.start(AndroidPlatform(this))
+                }
                 val py = Python.getInstance()
                 val mod = py.getModule("android_entry")
-                val writableDir = File(filesDir, "agy_tavern_home").apply { mkdirs() }
                 val port = mod.callAttr("start_server", writableDir.absolutePath, 8765).toInt()
                 activePort = port
                 val nm = getSystemService(NotificationManager::class.java)
                 nm.notify(NOTIF_ID, buildNotification("AGY-Tavern 运行中 · 127.0.0.1:$port"))
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 e.printStackTrace()
+                lastError = "${e.javaClass.simpleName}: ${e.message ?: "unknown error"}"
             }
         }
         return START_STICKY
     }
 
+    private fun copyAssetTree(am: AssetManager, assetPath: String, dest: File, overwrite: Boolean) {
+        val children = am.list(assetPath) ?: emptyArray()
+        if (children.isEmpty()) {
+            // Leaf file
+            if (!overwrite && dest.exists()) return
+            dest.parentFile?.mkdirs()
+            am.open(assetPath).use { inp ->
+                FileOutputStream(dest).use { out ->
+                    inp.copyTo(out)
+                }
+            }
+        } else {
+            dest.mkdirs()
+            for (child in children) {
+                copyAssetTree(am, "$assetPath/$child", File(dest, child), overwrite)
+            }
+        }
+    }
+
     override fun onDestroy() {
         executor.execute {
             try {
-                Python.getInstance().getModule("android_entry").callAttr("stop_server")
+                if (Python.isStarted()) {
+                    Python.getInstance().getModule("android_entry").callAttr("stop_server")
+                }
             } catch (_: Exception) {
             }
             activePort = 0
@@ -87,7 +124,7 @@ class TavernService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("AGY-Tavern")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setSmallIcon(R.mipmap.ic_launcher)
             .setOngoing(true)
             .setContentIntent(pi)
             .build()

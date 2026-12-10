@@ -1,49 +1,21 @@
 """Chaquopy Android Entrypoint for AGY-Tavern.
 
-Starts the pure-Python `web_ui.ThreadingHTTPServer` on 127.0.0.1 inside a
-daemon thread while keeping all user saves, configs, characters, lorebooks,
-novels, and sprites inside Android's persistent writable `filesDir`.
+`web_ui.py`, `tavern.py`, and `core/` are bundled directly under Chaquopy's
+`src/main/python/` so they import natively without filesystem path assumptions.
+`web/` and default `data/` are extracted by `TavernService.kt` from Android
+APK assets into `writable_root_str` (`filesDir/agy_tavern_home`).
 """
 
 from __future__ import annotations
 
 import os
-import shutil
 import socket
-import sys
 import threading
 from pathlib import Path
 
 _SERVER_LOCK = threading.Lock()
 _SERVER = None
 _ACTIVE_PORT: int = 0
-
-
-def _locate_bundle_root() -> Path:
-    here = Path(__file__).resolve().parent
-    candidate = here / "agy_tavern"
-    if (candidate / "web_ui.py").is_file():
-        return candidate
-    if (here / "web_ui.py").is_file():
-        return here
-    raise FileNotFoundError(f"AGY-Tavern bundle (web_ui.py) not found under {here}")
-
-
-def _seed_writable_data(bundle_root: Path, writable_root: Path) -> None:
-    """Copy default bundled data/ files into writable_root/data/ WITHOUT overwriting user files."""
-    src_data = bundle_root / "data"
-    dst_data = writable_root / "data"
-    dst_data.mkdir(parents=True, exist_ok=True)
-    if not src_data.is_dir():
-        return
-    for src_file in src_data.rglob("*"):
-        if not src_file.is_file():
-            continue
-        rel = src_file.relative_to(src_data)
-        dst_file = dst_data / rel
-        if not dst_file.exists():
-            dst_file.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_file, dst_file)
 
 
 def _find_free_port(preferred: int = 8765) -> int:
@@ -70,13 +42,8 @@ def start_server(writable_root_str: str, preferred_port: int = 8765) -> int:
         if _SERVER is not None and _ACTIVE_PORT > 0:
             return _ACTIVE_PORT
 
-        bundle_root = _locate_bundle_root()
         writable_root = Path(writable_root_str).resolve()
         writable_root.mkdir(parents=True, exist_ok=True)
-        _seed_writable_data(bundle_root, writable_root)
-
-        if str(bundle_root) not in sys.path:
-            sys.path.insert(0, str(bundle_root))
         os.environ["AGY_TAVERN_DATA_ROOT"] = str(writable_root)
 
         import web_ui
@@ -84,7 +51,7 @@ def start_server(writable_root_str: str, preferred_port: int = 8765) -> int:
 
         store = TavernStore(writable_root)
         web_ui.TavernRequestHandler.store = store
-        web_ui.WEB_DIR = bundle_root / "web"
+        web_ui.WEB_DIR = writable_root / "web"
 
         port = _find_free_port(int(preferred_port or 8765))
         srv = web_ui.ThreadingHTTPServer(("127.0.0.1", port), web_ui.TavernRequestHandler)
