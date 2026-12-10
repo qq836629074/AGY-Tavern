@@ -11,7 +11,7 @@
       if (_t && _t !== "midnight") document.documentElement.dataset.theme = _t;
     } catch (_) {}
   </script>
-  <link rel="stylesheet" href="/styles.css?v=40" />
+  <link rel="stylesheet" href="/styles.css?v=42" />
 </head>
 <body>
   <div id="customBgLayer" class="custom-bg-layer" aria-hidden="true">
@@ -76,6 +76,11 @@
 
     <!-- Center Main Stage -->
     <main class="main-stage">
+      <div id="mobileNavBar" class="mobile-nav-bar">
+        <button id="mobileMenuBtn" class="mobile-nav-btn" type="button" aria-label="打开左侧菜单" onclick="window.MobileNav && window.MobileNav.toggle('left')">☰ 菜单</button>
+        <div id="mobileNavTitle" class="mobile-nav-title">AGY-Tavern</div>
+        <div class="mobile-nav-right"><button id="mobileCopilotBtn" class="mobile-nav-btn mobile-nav-icon-btn" type="button" aria-label="打开 AI 助手" title="AI 助手" onclick="if(typeof toggleCopilotDrawer==='function') toggleCopilotDrawer()">🐱</button><button id="mobileInspBtn" class="mobile-nav-btn" type="button" aria-label="打开右侧状态栏" onclick="window.MobileNav && window.MobileNav.toggle('right')">📊 状态</button></div>
+      </div>
       <header class="topbar" id="topbar"></header>
       <div id="anBar" class="an-bar" style="display:none">
         <label title="Author's Note · API 直连模式下固定挂载于最新轮，确保历史消息前缀缓存 100% 稳定">📝 作者注释</label>
@@ -96,6 +101,7 @@
     <!-- Right Inspector -->
     <aside id="inspector" class="inspector"></aside>
   </div>
+  <div id="mobileDrawerScrim" class="mobile-drawer-scrim" onclick="window.MobileNav && window.MobileNav.close()"></div>
 
   <!-- Create Character Modal -->
   <div id="charModal" class="modal-backdrop">
@@ -814,12 +820,13 @@
   <script src="/scenario_editor_ui.js?v=1"></script>
   <script src="/ext_center_ui.js?v=2"></script>
   <script src="/ambiance_tts.js?v=6"></script>
-  <script src="/vn_stage_ui.js?v=12"></script>
+  <script src="/vn_stage_ui.js?v=13"></script>
   <script src="/api_chat.js?v=21"></script>
   <script src="/novel_api.js?v=4"></script>
   <script src="/copilot_ui.js?v=11"></script>
   <script src="/inspector_custom.js?v=2"></script>
   <script src="/onboarding.js?v=2"></script>
   <script src="/app.js?v=50"></script>
+  <script src="/mobile_nav.js?v=2"></script>
 </body>
 </html>

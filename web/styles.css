@@ -4214,18 +4214,284 @@ html.has-custom-bg .msg-card.user {
 }
 
 
-/* v0.5.0 Mobile Portrait Responsive */
-@media (max-width: 768px) {
-  .layout, .app-shell {
-    grid-template-columns: 1fr !important;
+/* v0.5.0 Mobile & Tablet Slide-Over Drawers + Landscape Fullscreen */
+.mobile-nav-bar {
+  display: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 10px;
+  min-height: 44px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+  z-index: 30;
+}
+.mobile-nav-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+.mobile-nav-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong, var(--border));
+  background: var(--bg-card);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.mobile-nav-icon-btn {
+  padding: 5px 8px;
+}
+.mobile-nav-btn:active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+}
+.mobile-nav-title {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-strong, var(--text));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mobile-drawer-scrim {
+  display: none;
+  position: fixed;
+  inset: 0;
+  z-index: 235;
+  background: rgba(6, 8, 18, 0.62);
+  backdrop-filter: blur(2px);
+}
+.mobile-drawer-scrim.open {
+  display: block;
+}
+
+@media (max-width: 1100px) {
+  .inspector {
+    display: flex !important;
+    position: fixed !important;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(86vw, 330px);
+    max-height: none !important;
+    height: 100dvh;
+    z-index: 240;
+    transform: translateX(106%);
+    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    box-shadow: -10px 0 32px rgba(0, 0, 0, 0.5);
+    border-left: 1px solid var(--border-strong, var(--border)) !important;
   }
-  .sidebar, .inspector {
-    max-height: 44vh;
-    overflow-y: auto;
-    border-right: none !important;
-    border-left: none !important;
+  .inspector.mobile-open {
+    transform: translateX(0);
+  }
+  .mobile-nav-bar {
+    display: flex;
+  }
+  #mobileMenuBtn {
+    visibility: hidden;
+    pointer-events: none;
+  }
+}
+
+@media (max-width: 960px) {
+  .app-shell,
+  .app-shell.no-right {
+    display: block !important;
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
+  }
+  .main-stage {
+    width: 100%;
+    height: 100vh;
+    height: 100dvh;
+  }
+  #mobileMenuBtn {
+    visibility: visible;
+    pointer-events: auto;
+  }
+  .sidebar {
+    position: fixed !important;
+    top: 0;
+    left: 0;
+    bottom: 0;
+    width: min(84vw, 300px);
+    max-height: none !important;
+    height: 100vh;
+    height: 100dvh;
+    z-index: 240;
+    transform: translateX(-106%);
+    transition: transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+    box-shadow: 10px 0 32px rgba(0, 0, 0, 0.5);
+    border-right: 1px solid var(--border-strong, var(--border)) !important;
+  }
+  .sidebar.mobile-open {
+    transform: translateX(0);
+  }
+}
+
+@media (max-width: 768px) {
+  .topbar {
+    padding: 6px 10px;
+    gap: 5px;
+  }
+  .topbar.stage-topbar {
+    padding: 6px 10px;
+    gap: 5px;
+  }
+  .topbar-row,
+  .topbar-row.secondary {
+    flex-wrap: nowrap !important;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    justify-content: flex-start;
+    gap: 6px;
+    padding-bottom: 1px;
+  }
+  .topbar-row::-webkit-scrollbar,
+  .topbar-row.secondary::-webkit-scrollbar,
+  .vn-hud-bar::-webkit-scrollbar {
+    display: none;
+  }
+  .topbar-title-group,
+  .topbar-actions-group,
+  .topbar-selects-group,
+  .topbar-tools-group {
+    flex: 0 0 auto;
+    flex-wrap: nowrap !important;
+    gap: 5px;
+  }
+  .topbar-title {
+    max-width: 118px;
+  }
+  .an-bar {
+    padding: 4px 10px !important;
+    gap: 6px !important;
+    font-size: 11.5px !important;
+  }
+  body.vn-active #anBar {
+    display: none !important;
+  }
+  .view-body {
+    padding: 8px 10px;
+  }
+  .sync-footer {
+    display: none !important;
+  }
+  .copilot-mascot {
+    display: none !important;
+  }
+  .codex-grid {
+    grid-template-columns: 1fr;
+  }
+  .api-composer textarea {
+    min-height: 44px;
+    padding: 7px 10px;
+    font-size: 13px;
+  }
+  .api-model-sel {
+    max-width: 150px;
+  }
+  .vn-top-strip {
+    padding: 6px 8px;
+    gap: 6px;
+    align-items: center;
+  }
+  .vn-location-plate {
+    flex: 0 0 auto;
+    min-width: 72px;
+    max-width: 108px;
+    padding: 4px 8px;
+    font-size: 11px;
+  }
+  .vn-hud-bar {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: none;
+    justify-content: flex-start !important;
+    padding-bottom: 1px;
+  }
+  .vn-hud-btn {
+    padding: 4px 8px;
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+  .vn-stage-menu {
+    position: fixed !important;
+    top: 50px !important;
+    right: 10px !important;
+    z-index: 1080 !important;
+  }
+  .vn-adv-box {
+    left: 10px;
+    right: 10px;
+    bottom: 10px;
+    min-height: 120px;
+    padding: 11px 14px 9px;
+  }
+  .vn-adv-text {
+    font-size: 14px;
+    line-height: 1.65;
   }
   .lore-tags {
     gap: 4px;
+  }
+}
+
+/* Phone Landscape Galgame Fullscreen Proportions */
+@media (orientation: landscape) and (max-height: 540px) {
+  .vn-stage-root.vn-fullscreen .vn-top-strip {
+    padding: 6px 14px;
+  }
+  .vn-stage-root.vn-fullscreen .vn-hud-bar {
+    justify-content: flex-end !important;
+  }
+  .vn-stage-root.vn-fullscreen .vn-sprite-img {
+    height: 92%;
+    max-height: 92vh;
+  }
+  .vn-stage-root.vn-fullscreen .vn-adv-box {
+    width: min(92vw, 860px);
+    min-height: 88px;
+    max-height: 36vh;
+    bottom: 10px;
+    padding: 9px 18px 8px;
+    border-radius: 14px;
+  }
+  .vn-stage-root.vn-fullscreen .vn-adv-header {
+    margin-bottom: 4px;
+  }
+  .vn-stage-root.vn-fullscreen .vn-adv-text {
+    font-size: 14px;
+    line-height: 1.56;
+  }
+  .vn-stage-root.vn-fullscreen .vn-adv-foot {
+    margin-top: 3px;
+  }
+  .vn-stage-root.vn-fullscreen .vn-choices-overlay {
+    top: 42px;
+    bottom: 112px;
+    padding: 6px 14px;
+  }
+  .vn-stage-root.vn-fullscreen .vn-choice-bar {
+    padding: 7px 12px;
+    font-size: 12.5px;
   }
 }

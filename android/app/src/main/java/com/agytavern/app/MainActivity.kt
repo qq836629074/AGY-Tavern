@@ -3,6 +3,8 @@ package com.agytavern.app
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.webkit.JavascriptInterface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -23,6 +25,9 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.URL
@@ -35,6 +40,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var splashLabel: TextView
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var lastBackPressAt: Long = 0L
+    @Volatile private var isVnFullscreen: Boolean = false
     private val pollExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -82,6 +88,7 @@ class MainActivity : AppCompatActivity() {
                 useWideViewPort = true
                 loadWithOverviewMode = true
             }
+            addJavascriptInterface(AndroidBridge(), "AgyAndroid")
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
@@ -174,6 +181,14 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (isVnFullscreen) {
+                    webView.evaluateJavascript(
+                        "if(typeof vnToggleFullscreen==='function') vnToggleFullscreen(false);",
+                        null
+                    )
+                    applyFullscreenLandscape(false)
+                    return
+                }
                 if (webView.canGoBack()) {
                     webView.goBack()
                     return
@@ -237,6 +252,33 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, "本地 Python 引擎启动超时，请重启应用", Toast.LENGTH_LONG).show()
                 }
             }
+        }
+    }
+
+
+    private inner class AndroidBridge {
+        @JavascriptInterface
+        fun setFullscreenLandscape(enabled: Boolean) {
+            mainHandler.post {
+                applyFullscreenLandscape(enabled)
+            }
+        }
+    }
+
+    private fun applyFullscreenLandscape(enabled: Boolean) {
+        isVnFullscreen = enabled
+        requestedOrientation = if (enabled) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        if (enabled) {
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } else {
+            controller.show(WindowInsetsCompat.Type.systemBars())
         }
     }
 

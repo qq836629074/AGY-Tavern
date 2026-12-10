@@ -67,6 +67,22 @@
     }
   }
 
+  function _syncMobileFullscreenOrientation(isFs) {
+    try {
+      if (window.AgyAndroid && typeof window.AgyAndroid.setFullscreenLandscape === "function") {
+        window.AgyAndroid.setFullscreenLandscape(!!isFs);
+        return;
+      }
+      if (window.screen && window.screen.orientation) {
+        if (isFs && typeof window.screen.orientation.lock === "function") {
+          window.screen.orientation.lock("landscape").catch(function () {});
+        } else if (!isFs && typeof window.screen.orientation.unlock === "function") {
+          window.screen.orientation.unlock();
+        }
+      }
+    } catch (e) {}
+  }
+
   function _exitNativeFullscreenIfNeeded() {
     try {
       if (document.fullscreenElement && document.exitFullscreen) {
@@ -79,6 +95,7 @@
     var next = mode === "vn" ? "vn" : "scroll";
     if (VN.mode === next) return;
     VN.mode = next;
+    if (document.body) document.body.classList.toggle("vn-active", next === "vn");
     try {
       localStorage.setItem(LS_MODE_KEY, next);
     } catch (e) {}
@@ -89,6 +106,7 @@
     VN.uiHidden = false;
     if (next !== "vn" && VN.fullscreen) {
       VN.fullscreen = false;
+      _syncMobileFullscreenOrientation(false);
       _exitNativeFullscreenIfNeeded();
     }
     if (typeof renderTopbar === "function") renderTopbar();
@@ -307,6 +325,7 @@
     _notify: _notify,
     _stopAutoPlay: _stopAutoPlay,
     _exitNativeFullscreenIfNeeded: _exitNativeFullscreenIfNeeded,
+    _syncMobileFullscreenOrientation: _syncMobileFullscreenOrientation,
     _matchEmotionSlot: _matchEmotionSlot,
     _inferInlineMood: _inferInlineMood,
     _moodZhLabel: _moodZhLabel,
@@ -1788,10 +1807,13 @@
   function vnToggleFullscreen(forceState) {
     var next = typeof forceState === "boolean" ? forceState : !VN.fullscreen;
     VN.fullscreen = next;
+    if (typeof U._syncMobileFullscreenOrientation === "function") {
+      U._syncMobileFullscreenOrientation(next);
+    }
     try {
       if (next) {
         var el = document.getElementById("vnStageRoot") || document.documentElement;
-        if (el && el.requestFullscreen && !document.fullscreenElement) {
+        if (el && el.requestFullscreen && !document.fullscreenElement && !(window.AgyAndroid)) {
           el.requestFullscreen().catch(function () {});
         }
       } else {
@@ -1799,12 +1821,20 @@
       }
     } catch (e) {}
     U._renderVnView({ skipTyping: true });
-    U._notify(next ? "⛶ 已进入 Galgame 全屏模式（按 Esc 退出）" : "🗗 已退出全屏模式");
+    var isTouch = ("ontouchstart" in window) || !!window.AgyAndroid;
+    U._notify(
+      next
+        ? (isTouch ? "⛶ 已切入横屏全屏（点「退出全屏」或返回键退出）" : "⛶ 已进入 Galgame 全屏模式（按 Esc 退出）")
+        : "🗗 已退出全屏模式"
+    );
   }
 
   document.addEventListener("fullscreenchange", function () {
-    if (!document.fullscreenElement && VN.fullscreen) {
+    if (!document.fullscreenElement && VN.fullscreen && !window.AgyAndroid) {
       VN.fullscreen = false;
+      if (typeof U._syncMobileFullscreenOrientation === "function") {
+        U._syncMobileFullscreenOrientation(false);
+      }
       U._renderVnView({ skipTyping: true });
     }
   });
@@ -3269,3 +3299,5 @@
   window.vnTouchActor = vnTouchActor;
   window.vnCycleVoiceMode = vnCycleVoiceMode;
 })();
+
+document.addEventListener("DOMContentLoaded", function () { if (document.body && typeof isVnStageMode === "function") document.body.classList.toggle("vn-active", isVnStageMode()); });
