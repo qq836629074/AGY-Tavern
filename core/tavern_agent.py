@@ -257,8 +257,10 @@ def _stream_filtered_step(
                             action_confirmed = False
                             action_open_raw = ""
                             action_buf = ""
-                        elif len(action_buf) > close_len:
-                            action_buf = action_buf[-close_len:]
+                        else:
+                            pending = action_buf[-close_len:]
+                            action_buf = ""
+                            break
                     elif verdict == "no":
                         # False positive (e.g. prose mentioning `<agent_action>`); release without truncation
                         yield from _emit_clean(action_open_raw, allow_quoted_tag=True)

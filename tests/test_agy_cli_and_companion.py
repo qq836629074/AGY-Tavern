@@ -513,6 +513,47 @@ class TestAgyCliAndCompanion(unittest.TestCase):
         self.assertEqual(errs4, [])
         self.assertEqual(sanitize_copilot_text("例子：`<agent_action>` 很好用"), "例子：`<agent_action>` 很好用")
 
+        # 5. Regression P1 #6: closing </agent_action> split right across the confirmation chunk boundary
+        split_chunks = [
+            "开场白~<agent_action>",
+            '{"tool":"get_overview","args":{}}</agent_',
+            "action>后续正文完整保留！",
+        ]
+        streamed5, (raw5, clean5) = _run_chunks(split_chunks)
+        self.assertEqual(streamed5, "开场白~后续正文完整保留！")
+        self.assertEqual(clean5, "开场白~后续正文完整保留！")
+        acts5, errs5 = _extract_actions_with_errors(raw5)
+        self.assertEqual(len(acts5), 1)
+        self.assertEqual(errs5, [])
+
+    def test_agy_cli_save_disk_cache_concurrent_atomic(self) -> None:
+        import threading
+        from core.agy_cli import AgyCliManager
+
+        mgr = AgyCliManager(self.store)
+        errors: list[Exception] = []
+
+        def _worker(idx: int) -> None:
+            try:
+                for step in range(8):
+                    mgr._save_disk_cache(
+                        bin_path="/fake/agy",
+                        status={"installed": True, "logged_in": True, "version": f"1.{idx}.{step}"},
+                        models=[{"id": f"m-{idx}-{step}", "label": "M"}],
+                    )
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(6)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=10)
+        self.assertEqual(errors, [])
+        loaded = mgr._load_disk_cache()
+        self.assertEqual(loaded.get("bin"), "/fake/agy")
+        self.assertTrue(loaded.get("status", {}).get("installed"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,6 +8,7 @@ import base64
 import hashlib
 import json
 import mimetypes
+import os
 import re
 import ipaddress
 import secrets
@@ -678,7 +679,7 @@ def _load_reader_meta(store: TavernStore) -> dict[str, dict[str, Any]]:
                     entry["cover_ext"] = ext
                     entry["cover_v"] = ver
                     entry["cover_url"] = f"/api/novel/reader_cover/{quote(nid, safe='')}?v={ver}"
-            except ValueError:
+            except (ValueError, OSError):
                 pass
         if item.get("updated_at"):
             entry["updated_at"] = str(item["updated_at"])
@@ -767,7 +768,16 @@ def _save_reader_cover_bytes(store: TavernStore, novel_id: str, raw_bytes: bytes
             except (ValueError, OSError):
                 pass
         dst = safe_id_path(cdir, nid, ext)
-        dst.write_bytes(raw_bytes)
+        tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(6)}.tmp")
+        try:
+            tmp.write_bytes(raw_bytes)
+            os.replace(tmp, dst)
+        except Exception:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
         data = _load_reader_meta(store)
         rec = dict(data.get(nid) or {})
         rec["cover_ext"] = ext
@@ -1703,8 +1713,13 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 if not found:
                     self._send_json({"error": "Cover not found"}, 404)
                     return
+                try:
+                    raw_cover = found[0].read_bytes()
+                except OSError:
+                    self._send_json({"error": "Cover not found"}, 404)
+                    return
                 self._send_bytes(
-                    found[0].read_bytes(),
+                    raw_cover,
                     found[1],
                     extra_headers={"Cache-Control": "no-cache"},
                 )

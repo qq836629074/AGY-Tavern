@@ -258,7 +258,7 @@ function renderAll(opts = {}) {
     renderStage();
     renderActionDock();
   } else {
-    dock.style.display = "none";
+    renderActionDock();
     const vb = document.getElementById("viewBody");
     if (vb) vb.classList.remove("vn-mode-host");
     if (ACTIVE_TAB === "codex") renderCodex();

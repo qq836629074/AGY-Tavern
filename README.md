@@ -12,7 +12,7 @@
 [![Android](https://img.shields.io/badge/Android-APK%20Ready-3ddc84?style=for-the-badge&logo=android&logoColor=white)](https://github.com/qq836629074/AGY-Tavern/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B%20Stdlib%20Only-3776ab?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero-00c896?style=for-the-badge)](#-为什么选择-agy-tavern)
-[![Tests](https://img.shields.io/badge/Unit%20Tests-167%2F167%20Passing-2ea44f?style=for-the-badge)](#-运行单元测试)
+[![Tests](https://img.shields.io/badge/Unit%20Tests-169%2F169%20Passing-2ea44f?style=for-the-badge)](#-运行单元测试)
 [![License](https://img.shields.io/badge/License-MIT-f5a623?style=for-the-badge)](LICENSE)
 
 [✨ 视觉特性](#-视觉与玩法一览) · [🆕 v0.7.0 更新](#-v070-重磅新特性) · [🚀 30秒开玩](#-快速开始) · [🌌 CLI 协同](#-antigravity-协同-cli) · [🧪 单元测试](#-运行单元测试)
@@ -34,7 +34,7 @@
 | **🪶 极致零依赖** | 纯 Python 标准库 + 原生前端，无需 `pip install` / Node / Docker；Windows 裸机双击 `.bat` 自动拉取绿色便携 Python（SHA-256 校验） |
 | **💰 真·Prefix Caching** | `system_prompt` 永久静态，动态状态 / 世界书 / 记忆严格尾部挂载，实测 DeepSeek / Claude / OpenAI / Gemini 缓存命中率 **97.7%–98.1%** |
 | **🔒 100% 本地隐私** | 所有存档、角色卡、世界书、头像壁纸与 API Key 均留在本地，GitHub 一键热更新严格跳过用户数据零覆盖 |
-| **🛡️ 167 项安全与回归单测** | 覆盖热更新白名单与符号链接拦截、图源代理 SSRF 防护（兼容 TUN/FakeIP）、Zip-Slip/Zip-Bomb 防御、ERA/MVU 大卡净化、极速直读与微蒸馏、极简阅读器 `/m` 与穿书闭环、CLI 直连与 LAN 伴侣防爆破、前缀缓存不变性与全量备份恢复 |
+| **🛡️ 169 项安全与回归单测** | 覆盖热更新白名单与符号链接拦截、图源代理 SSRF 防护（兼容 TUN/FakeIP）、Zip-Slip/Zip-Bomb 防御、ERA/MVU 大卡净化、极速直读与微蒸馏、极简阅读器 `/m` 与穿书闭环、CLI 直连与 LAN 伴侣防爆破、前缀缓存不变性与全量备份恢复 |
 | **📱 全平台多端畅玩** | Windows 绿色免装版 + **Android 原生离线 APK**（内置 Python 引擎，永久固定签名无损覆盖升级 + 客户端自动识别 APK 更新通道 + 手机端专属大白话引导）+ 局域网 6 位 PIN 手机直连 |
 
 ---

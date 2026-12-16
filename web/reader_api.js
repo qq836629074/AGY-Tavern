@@ -125,6 +125,7 @@
       }, "＋ 新建方案"));
 
       // 3. Quick provider presets
+      const normUrl = (u) => String(u || "").trim().replace(/\/+$/, "").toLowerCase();
       const presetGroup = h("div", { cls: "pill-group" });
       QUICK_PRESETS.forEach((pr) => {
         presetGroup.append(h("button", {
@@ -132,6 +133,16 @@
           type: "button",
           on: {
             click: () => {
+              const curUrl = normUrl(urlInp.value);
+              const nextUrl = normUrl(pr.base_url);
+              if (curUrl !== nextUrl) {
+                editId = "";
+                curHasKey = false;
+                keyInp.value = "";
+                keyInp.placeholder = "sk-...（本地 Ollama 可留空）";
+                clearEl(modelChips);
+                syncProfActive();
+              }
               editName = pr.name;
               provSel.value = pr.provider;
               urlInp.value = pr.base_url;

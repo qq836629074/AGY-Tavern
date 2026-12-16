@@ -300,6 +300,37 @@ class ReaderMinimalModeTests(unittest.TestCase):
         code_img2, _, _ = _invoke_handler(self.store, "GET", "/api/novel/reader_cover/demo_book")
         self.assertEqual(code_img2, 404)
 
+    def test_reader_p0_p1_contracts_and_cover_missing_404(self) -> None:
+        repo_root = Path(__file__).resolve().parents[1]
+        reader_js = (repo_root / "web" / "reader.js").read_text(encoding="utf-8")
+        reader_api_js = (repo_root / "web" / "reader_api.js").read_text(encoding="utf-8")
+        reader_html = (repo_root / "web" / "reader.html").read_text(encoding="utf-8")
+        self.assertLess(len(reader_js.splitlines()), 1000)
+        self.assertNotIn("user_input:", reader_js)
+        self.assertIn("message: asSwipe ? \"\" : text", reader_js)
+        self.assertIn("finishStreaming();\n      renderTheaterMessages(true);", reader_js)
+        self.assertIn("if (curUrl !== nextUrl)", reader_api_js)
+        self.assertIn("interactive-widget=resizes-content", reader_html)
+        self.assertIn("--kb-offset", reader_js)
+
+        # Simulate cover vanishing between is_file() and read_bytes() -> must return 404 not 500
+        tiny_png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc`\x00\x00"
+            b"\x00\x02\x00\x01\xe2!\xbc3\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        web_ui._save_reader_cover_bytes(self.store, "demo_book", tiny_png)
+        orig_read_bytes = Path.read_bytes
+
+        def _vanish_cover(p: Path) -> bytes:
+            if p.name.startswith("demo_book."):
+                raise FileNotFoundError("vanished")
+            return orig_read_bytes(p)
+
+        with patch.object(Path, "read_bytes", _vanish_cover):
+            code_404, _, _ = _invoke_handler(self.store, "GET", "/api/novel/reader_cover/demo_book")
+        self.assertEqual(code_404, 404)
+
 
 if __name__ == "__main__":
     unittest.main()

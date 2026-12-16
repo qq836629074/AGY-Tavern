@@ -416,23 +416,23 @@ html, body {
 /* Desktop Collapsible Sidebars */
 @media (min-width: 961px) {
   .app-shell.left-collapsed {
-    grid-template-columns: 1fr 308px;
+    grid-template-columns: 1fr;
   }
   .app-shell.left-collapsed .sidebar {
     display: none !important;
   }
-  .app-shell.left-collapsed.no-right,
-  .app-shell.left-collapsed.right-collapsed {
-    grid-template-columns: 1fr;
-  }
 }
 @media (min-width: 1101px) {
+  .app-shell.left-collapsed {
+    grid-template-columns: 1fr 308px;
+  }
   .app-shell.right-collapsed {
     grid-template-columns: 248px 1fr;
   }
   .app-shell.right-collapsed .inspector {
     display: none !important;
   }
+  .app-shell.left-collapsed.no-right,
   .app-shell.left-collapsed.right-collapsed {
     grid-template-columns: 1fr;
   }
@@ -1122,7 +1122,7 @@ body.vn-active #dockCollapseBar {
   height: 36px !important;
   padding: 7px 11px !important;
   line-height: 1.35 !important;
-  overflow-y: hidden;
+  overflow-y: auto;
   border-radius: 18px;
 }
 .action-dock.dock-compact .dock-collapse-btn {

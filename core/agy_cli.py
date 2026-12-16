@@ -58,6 +58,7 @@ _STATUS_CACHE: dict[str, Any] = {"ts": 0.0, "bin": "", "data": None}
 _MODELS_CACHE_LOCK = threading.Lock()
 _MODELS_CACHE: dict[str, Any] = {"ts": 0.0, "bin": "", "models": []}
 _REFRESH_LOCK = threading.Lock()
+_DISK_CACHE_LOCK = threading.Lock()
 _REFRESH_IN_FLIGHT = False
 _CACHE_GEN = 0
 
@@ -237,25 +238,24 @@ class AgyCliManager:
 
     def _save_disk_cache(self, *, bin_path: str, status: dict[str, Any] | None = None, models: list[dict[str, str]] | None = None) -> None:
         try:
-            cur = self._load_disk_cache()
-            if cur.get("bin") != bin_path:
-                cur = {"bin": bin_path}
-            if isinstance(status, dict):
-                cur["status"] = {
-                    "installed": bool(status.get("installed")),
-                    "bin_path": str(status.get("bin_path") or bin_path),
-                    "version": str(status.get("version") or ""),
-                    "logged_in": bool(status.get("logged_in")),
-                    "account": str(status.get("account") or ""),
-                    "error": str(status.get("error") or ""),
-                }
-            if isinstance(models, list) and models:
-                cur["models"] = models
-            cur["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            self.cache_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.cache_path.with_suffix(".json.tmp")
-            tmp.write_text(json.dumps(cur, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self.cache_path)
+            with _DISK_CACHE_LOCK, self.store._store_lock():
+                cur = self._load_disk_cache()
+                if cur.get("bin") != bin_path:
+                    cur = {"bin": bin_path}
+                if isinstance(status, dict):
+                    cur["status"] = {
+                        "installed": bool(status.get("installed")),
+                        "bin_path": str(status.get("bin_path") or bin_path),
+                        "version": str(status.get("version") or ""),
+                        "logged_in": bool(status.get("logged_in")),
+                        "account": str(status.get("account") or ""),
+                        "error": str(status.get("error") or ""),
+                    }
+                if isinstance(models, list) and models:
+                    cur["models"] = models
+                cur["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                self.cache_path.parent.mkdir(parents=True, exist_ok=True)
+                self.store._write_json(self.cache_path, cur)
         except Exception:
             pass
 

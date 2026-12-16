@@ -14,21 +14,9 @@
   ];
 
   const S = {
-    view: "shelf", // "shelf" | "novel" | "theater"
-    shelfTab: "theaters", // "theaters" | "novels"
-    live: null,
-    progressMap: {},
-    metaMap: {},
-    coverTargetNovelId: "",
-    novel: null,
-    tocCache: {},
-    menuVisible: false,
-    streaming: false,
-    abortCtrl: null,
-    toastTimer: null,
-    saveTimer: null,
-    lastScrollY: 0,
-    isComposing: false,
+    view: "shelf", shelfTab: "theaters", live: null, progressMap: {}, metaMap: {},
+    coverTargetNovelId: "", novel: null, novelReqSeq: 0, tocCache: {}, menuVisible: false,
+    streaming: false, abortCtrl: null, toastTimer: null, saveTimer: null, lastScrollY: 0, isComposing: false,
     prefs: { fontSize: 18, customFontSize: false, lineHeight: 1.75, fontFamily: "sans", moyu: false },
   };
   const defaultFontSize = () => (window.matchMedia && window.matchMedia("(min-width: 900px) and (hover: hover)").matches ? 17 : 18);
@@ -467,7 +455,8 @@
   }
   function flushNovelProgressNow() {
     if (S.saveTimer) { clearTimeout(S.saveTimer); S.saveTimer = null; }
-    if (S.view === "novel" && S.novel) persistNovelProgress(S.novel.novel_id, S.novel.index, getScrollRatio());
+    if (S.view === "novel" && S.novel) return persistNovelProgress(S.novel.novel_id, S.novel.index, getScrollRatio());
+    return Promise.resolve();
   }
 
   function renderReaderBottomBar() {
@@ -481,6 +470,8 @@
 
   async function openNovel(novelId, chapterIndex, restoreScroll) {
     if (!novelId) return;
+    if (S.saveTimer) { clearTimeout(S.saveTimer); S.saveTimer = null; }
+    const reqSeq = ++S.novelReqSeq;
     if (document.activeElement && typeof document.activeElement.blur === "function") document.activeElement.blur();
     const prog = S.progressMap[novelId];
     const targetIdx = chapterIndex || (prog && prog.chapter_index) || 1;
@@ -488,34 +479,26 @@
     showToast("正在加载章节…", 1800);
     try {
       const data = await apiGet("/api/novel/chapter" + qs);
+      if (reqSeq !== S.novelReqSeq) return;
       if (Array.isArray(data.toc)) S.tocCache[novelId] = data.toc;
-      S.novel = data;
-      S.view = "novel";
-      closeSheet();
-      setMenuVisible(false);
-      $("shelfView").classList.add("hidden");
-      $("readerView").classList.remove("hidden");
-      $("novelStatusStrip").classList.remove("hidden");
-      $("novelFooterNav").classList.remove("hidden");
+      S.novel = data; S.view = "novel";
+      closeSheet(); setMenuVisible(false);
+      $("shelfView").classList.add("hidden"); $("readerView").classList.remove("hidden");
+      $("novelStatusStrip").classList.remove("hidden"); $("novelFooterNav").classList.remove("hidden");
       $("theaterDock").classList.add("hidden");
-      $("readerScroll").classList.remove("theater-mode");
-      renderReaderBottomBar();
-      renderNovelChapter();
+      $("readerScroll").classList.remove("theater-mode", "dock-expanded");
+      renderReaderBottomBar(); renderNovelChapter();
       const ratio = restoreScroll && prog && prog.chapter_index === data.index ? Number(prog.scroll_ratio || 0) : 0;
       const applyScroll = () => {
-        if (ratio > 0.01) {
-          const maxScroll = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
-          scrollPageTo(Math.round(maxScroll * ratio));
-        } else {
-          scrollPageTo(0);
-        }
+        if (ratio > 0.01) scrollPageTo(Math.round(Math.max(0, document.documentElement.scrollHeight - window.innerHeight) * ratio));
+        else scrollPageTo(0);
         updateNovelStatusStrip();
       };
       applyScroll();
       requestAnimationFrame(() => requestAnimationFrame(applyScroll));
       persistNovelProgress(data.novel_id, data.index, ratio);
     } catch (err) {
-      showToast("加载章节失败：" + err.message, 3200);
+      if (reqSeq === S.novelReqSeq) showToast("加载章节失败：" + err.message, 3200);
     }
   }
 
@@ -748,7 +731,9 @@
   }
 
   function setDockExpanded(flag) {
-    $("theaterDock").classList.toggle("expanded", Boolean(flag));
+    const exp = Boolean(flag);
+    $("theaterDock").classList.toggle("expanded", exp);
+    $("readerScroll").classList.toggle("dock-expanded", exp && S.view === "theater");
     renderQuickChoices((S.live && S.live.active_session && S.live.active_session.latest_choices) || []);
   }
 
@@ -787,11 +772,12 @@
     window.scrollTo(0, document.documentElement.scrollHeight);
 
     let accText = "";
+    const finishStreaming = () => { S.streaming = false; S.abortCtrl = null; updateSendButton(); };
     try {
       const resp = await fetch(endpoint, {
         method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user_input: asSwipe ? "" : text, session_id: sess.id, as_swipe: Boolean(asSwipe) }),
+        body: JSON.stringify({ message: asSwipe ? "" : text, session_id: sess.id, as_swipe: Boolean(asSwipe) }),
         signal: S.abortCtrl.signal,
       });
       if (!resp.ok || !(resp.headers.get("content-type") || "").toLowerCase().includes("text/event-stream")) {
@@ -801,17 +787,12 @@
       const reader = resp.body.getReader();
       const decoder = new TextDecoder("utf-8");
       let buf = "";
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buf += decoder.decode(value, { stream: true });
-        const parts = buf.split("\n\n");
-        buf = parts.pop() || "";
-        for (const chunk of parts) {
-          const line = chunk.split("\n").find((l) => l.startsWith("data:"));
-          if (!line) continue;
+      const processChunks = (chunks) => {
+        for (const chunk of chunks) {
+          const dataLines = chunk.split("\n").filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim());
+          if (!dataLines.length) continue;
           let ev = null;
-          try { ev = JSON.parse(line.slice(5).trim()); } catch (_) { continue; }
+          try { ev = JSON.parse(dataLines.join("\n")); } catch (_) { continue; }
           if (ev && ev.type === "delta" && ev.text) {
             accText += ev.text;
             renderProseInto(aiBody, accText);
@@ -820,19 +801,29 @@
             throw new Error(ev.error || "流式生成出错");
           }
         }
+      };
+      while (true) {
+        const { value, done } = await reader.read();
+        buf += (done ? decoder.decode() : decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
+        const parts = buf.split("\n\n");
+        buf = done ? "" : (parts.pop() || "");
+        processChunks(parts);
+        if (done) break;
       }
       await refreshLiveState();
+      finishStreaming();
       renderTheaterMessages(true);
     } catch (err) {
+      const isAbort = Boolean(err && err.name === "AbortError");
       const msg = (err && err.message) || String(err);
-      showToast(err && err.name === "AbortError" ? "已停止生成" : ("生成失败：" + msg), 3600);
+      if (!isAbort && !asSwipe && text && $("theaterInput") && !$("theaterInput").value.trim()) $("theaterInput").value = text;
+      showToast(isAbort ? "已停止生成" : ("生成失败：" + msg), 3600);
       await refreshLiveState().catch(() => {});
+      finishStreaming();
       renderTheaterMessages(false);
-      if (err && err.name !== "AbortError" && /api\s*key|密钥|未配置|profile/i.test(msg)) openApiSheet();
+      if (!isAbort && /api\s*key|密钥|未配置|profile/i.test(msg)) openApiSheet();
     } finally {
-      S.streaming = false;
-      S.abortCtrl = null;
-      updateSendButton();
+      if (S.streaming || S.abortCtrl) finishStreaming();
     }
   }
 
@@ -944,18 +935,18 @@
     if (action === "open-novel") { await openNovel(target.dataset.novelId, null, true); return; }
     if (action === "manage-novel") { openManageNovelSheet(target.dataset.novelId); return; }
     if (action === "goto-chapter") { if (S.novel) await openNovel(S.novel.novel_id, Number(target.dataset.chapterIndex || 1), false); return; }
-    if (action === "back-shelf") { flushNovelProgressNow(); await Promise.all([refreshLiveState().catch(() => {}), refreshProgressMap().catch(() => {}), refreshMetaMap().catch(() => {})]); renderShelf(); return; }
+    if (action === "back-shelf") { if (S.abortCtrl) S.abortCtrl.abort(); S.novelReqSeq++; await flushNovelProgressNow(); await Promise.all([refreshLiveState().catch(() => {}), refreshProgressMap().catch(() => {}), refreshMetaMap().catch(() => {})]); renderShelf(); return; }
     if (action === "open-toc") { await openTocSheet(); return; }
     if (action === "open-isekai") { openIsekaiSheet(); return; }
     if (action === "open-settings") { openSettingsSheet(); return; }
     if (action === "open-status") { openStatusSheet(); return; }
     if (action === "close-sheet") { closeSheet(); return; }
     if (action === "pick-choice") { const inp = $("theaterInput"); inp.value = target.dataset.choiceText || ""; inp.focus(); return; }
-    if (action === "send-turn") { const inp = $("theaterInput"); const val = inp.value.trim(); if (!val) return; inp.value = ""; await runStreamTurn(val, false); return; }
+    if (action === "send-turn") { const inp = $("theaterInput"); const val = inp.value.trim(); if (!val || S.streaming) return; inp.value = ""; await runStreamTurn(val, false); return; }
     if (action === "stop-stream") { if (S.abortCtrl) S.abortCtrl.abort(); return; }
     if (action === "regen-turn") { await runStreamTurn("", true); return; }
-    if (action === "select-swipe") { try { await apiPost("/api/session/swipe", { index: Number(target.dataset.swipeIndex || 0) }); await refreshLiveState(); renderTheaterMessages(false); } catch (err) { showToast("切换版本失败：" + err.message); } return; }
-    if (action === "rewind-turn") { const fl = Number(target.dataset.floor || 0); if (!window.confirm("确定撤回本轮并回到第 " + fl + " 楼？")) return; try { await apiPost("/api/session/rewind", { floor: fl }); await refreshLiveState(); renderTheaterMessages(true); showToast("已撤回本轮"); } catch (err) { showToast("撤回失败：" + err.message); } }
+    if (action === "select-swipe") { if (S.streaming) return; try { await apiPost("/api/session/swipe", { index: Number(target.dataset.swipeIndex || 0) }); await refreshLiveState(); renderTheaterMessages(false); } catch (err) { showToast("切换版本失败：" + err.message); } return; }
+    if (action === "rewind-turn") { if (S.streaming) return; const fl = Number(target.dataset.floor || 0); if (!window.confirm("确定撤回本轮并回到第 " + fl + " 楼？")) return; try { await apiPost("/api/session/rewind", { floor: fl }); await refreshLiveState(); renderTheaterMessages(true); showToast("已撤回本轮"); } catch (err) { showToast("撤回失败：" + err.message); } }
   }
 
   function bindEvents() {
@@ -980,6 +971,15 @@
     window.addEventListener("scroll", () => { const y = window.scrollY; if (S.view !== "shelf" && S.menuVisible && Math.abs(y - S.lastScrollY) > 24) setMenuVisible(false); S.lastScrollY = y; if (S.view === "novel") scheduleSaveNovelProgress(); }, { passive: true });
     document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushNovelProgressNow(); });
     window.addEventListener("pagehide", flushNovelProgressNow);
+    const vv = window.visualViewport;
+    if (vv) {
+      const syncKb = () => {
+        const kb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+        document.documentElement.style.setProperty("--kb-offset", (kb > 40 ? kb : 0) + "px");
+      };
+      vv.addEventListener("resize", syncKb);
+      vv.addEventListener("scroll", syncKb);
+    }
   }
 
   async function init() {
