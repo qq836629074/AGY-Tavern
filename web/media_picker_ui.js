@@ -123,30 +123,43 @@
     );
 
     var el = _ensureModalEl("mediaPickerModal", "mp-modal");
+    if (typeof window.mgResetForNewModal === "function") {
+      window.mgResetForNewModal(initQ, MP.pickerCtx.kind);
+    }
+    var magiusTabHtml = (typeof window.mgRenderShellHtml === "function")
+      ? window.mgRenderShellHtml(initQ, MP.pickerCtx.kind)
+      : "";
     el.innerHTML =
       '<div class="av-modal-card mp-card">' +
       '  <div class="av-modal-head">' +
       '    <div>' +
       '      <h3>🔎 多图源候选挑选 · ' + _esc(kindLabel) + '（' + _esc(titleName) + '）</h3>' +
-      '      <div class="meta-text" style="font-size:12px;">聚合 PRTS / 必应图片 / 百度图片 / B站GameWiki / Bangumi / Wallhaven / Safebooru 等多源，原创角色自动按外貌检索</div>' +
+      '      <div class="meta-text" style="font-size:12px;">聚合 PRTS / Pixiv(Magius) / 必应 / 百度 / B站Wiki / Bangumi / Wallhaven / Safebooru 等多源</div>' +
       '    </div>' +
       '    <div style="display:flex;gap:6px;align-items:center;">' +
       '      <button class="btn sm" type="button" onclick="openImageSourcesModal()">🌐 图源测速与添加</button>' +
       '      <button class="btn sm" type="button" onclick="document.getElementById(\'mediaPickerModal\').classList.remove(\'open\')">✕</button>' +
       '    </div>' +
       '  </div>' +
-      '  <div class="mp-search-row">' +
-      '    <input id="mpQueryInput" type="text" value="' + _esc(initQ) + '" placeholder="输入角色名、中文外貌（如 银发 蓝瞳 黑风衣 少年）或英文 Tag…" onkeydown="if(event.key===\'Enter\'){event.preventDefault();MP.pickerPage=0;runMediaCandidateSearch(false);}" />' +
-      '    <button id="mpSearchBtn" class="btn primary" type="button" onclick="mpSearchFirstPage()">🔍 搜候选图</button>' +
-      '    <button id="mpNextBatchBtn" class="btn" type="button" title="翻下一页，刷出一批全新不重复的候选图" onclick="mpNextCandidateBatch()">🔄 换一批</button>' +
-      '    <button id="mpLlmSearchBtn" class="btn" type="button" title="若已配置 API 直连，让大模型把角色/场景描述译成精准英文 Tag 再搜" onclick="runMediaCandidateSearch(true)">✨ AI 精准 Tag 搜</button>' +
-      (MP.pickerCtx.current_url
-        ? '<button class="btn" type="button" onclick="openCropForCurrentMedia()">✂️ 裁剪当前图</button>'
-        : "") +
+      '  <div class="mp-workbench-tabs">' +
+      '    <button id="mpTabMulti" class="mp-wb-tab active" type="button" onclick="if(window.mgSwitchTab)mgSwitchTab(\'multi\')">🌐 综合多源搜图</button>' +
+      '    <button id="mpTabMagius" class="mp-wb-tab" type="button" onclick="if(window.mgSwitchTab)mgSwitchTab(\'magius\')">🏷️ Pixiv / Magius 标签工坊</button>' +
       '  </div>' +
+      '  <div id="mpMultiPanel">' +
+      '    <div class="mp-search-row">' +
+      '      <input id="mpQueryInput" type="text" value="' + _esc(initQ) + '" placeholder="输入角色名、中文外貌（如 银发 蓝瞳 黑风衣 少年）或英文 Tag…" onkeydown="if(event.key===\'Enter\'){event.preventDefault();MP.pickerPage=0;runMediaCandidateSearch(false);}" />' +
+      '      <button id="mpSearchBtn" class="btn primary" type="button" onclick="mpSearchFirstPage()">🔍 搜候选图</button>' +
+      '      <button id="mpNextBatchBtn" class="btn" type="button" title="翻下一页，刷出一批全新不重复的候选图" onclick="mpNextCandidateBatch()">🔄 换一批</button>' +
+      '      <button id="mpLlmSearchBtn" class="btn" type="button" title="若已配置 API 直连，让大模型把角色/场景描述译成精准英文 Tag 再搜" onclick="runMediaCandidateSearch(true)">✨ AI 精准 Tag 搜</button>' +
+      (MP.pickerCtx.current_url
+        ? '      <button class="btn" type="button" onclick="openCropForCurrentMedia()">✂️ 裁剪当前图</button>'
+        : "") +
+      '    </div>' +
       modeRowHtml +
-      '  <div id="mpStatusStrip" class="mp-status-strip"></div>' +
-      '  <div id="mpGrid" class="mp-grid"></div>' +
+      '    <div id="mpStatusStrip" class="mp-status-strip"></div>' +
+      '    <div id="mpGrid" class="mp-grid"></div>' +
+      '  </div>' +
+      magiusTabHtml +
       '</div>';
     el.classList.add("open");
     runMediaCandidateSearch(false, "auto");
@@ -247,6 +260,7 @@
       });
       MP.pickerCandidates = res.candidates || [];
       _sortCandidatesIfNeeded();
+      if (typeof window.mgSyncSavedMulti === "function") window.mgSyncSavedMulti(MP.pickerCandidates);
       if (res.oc_visual_query) MP.pickerCtx.oc_visual_query = res.oc_visual_query;
       if (res.search_mode_used === "visual" && res.effective_query && qEl && (!q || q === MP.pickerCtx.name)) {
         qEl.value = res.effective_query;
@@ -333,7 +347,7 @@
         location: MP.pickerCtx.location,
         slot: MP.pickerCtx.slot,
         image_url: cand.url,
-        fallback_url: cand.thumb_url || "",
+        fallback_url: cand.fallback_url || cand.thumb_url || "",
       };
       var autoBgMatched = false;
       // When picking a transparent/cutout image as an avatar, automatically synthesize a harmonious backdrop!
@@ -1395,6 +1409,7 @@
       '    <div class="mp-add-source-grid">' +
       '      <input id="mpNewSrcName" type="text" placeholder="网站名称（如：某 Wiki / 图站）" />' +
       '      <select id="mpNewSrcType">' +
+      '        <option value="magius_pixez">MadeInMagius / Pixiv 多站网关</option>' +
       '        <option value="mediawiki">MediaWiki (api.php)</option>' +
       '        <option value="moebooru">Moebooru (post.json)</option>' +
       '        <option value="gelbooru">Gelbooru / Safebooru API</option>' +

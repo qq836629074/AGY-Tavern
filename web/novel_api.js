@@ -19,6 +19,10 @@ async function startApiNovelDistill(novelId) {
     switchTab("api");
     return;
   }
+  if (prof.is_trial) {
+    toast("🎁 公益试玩线路每日限流且限制单次体积，不支持批量蒸馏小说；请去「🔌 API 接入」30 秒领自己的免费 Key，或点「0-Token 秒速直读」！");
+    return;
+  }
 
   const startCh = Math.max(1, Number(document.getElementById("nvStart")?.value || 1));
   const endCh = Math.max(startCh, Number(document.getElementById("nvEnd")?.value || startCh));
@@ -128,6 +132,10 @@ async function startDirectReadWorld(novelId, useLightLlm) {
     const localFree = typeof isLocalNoKeyProfile === "function" ? isLocalNoKeyProfile(prof) : (prof && prof.id === "ollama_local");
     if (!prof || !prof.model || (!prof.has_key && !localFree)) {
       toast("API 模式下 10% 超轻预蒸需要先配置模型与 API Key（也可切回反重力模式一键复制指令，或直接点「0-Token 秒速直读」！）");
+      return;
+    }
+    if (prof.is_trial) {
+      toast("🎁 公益试玩线路暂不支持 10% 批量预蒸，推荐直接点「⚡ 0-Token 秒速直读」或去「🔌 API 接入」领自己的免费 Key！");
       return;
     }
   }

@@ -651,6 +651,8 @@ def _referer_for_image_url(url: str) -> str:
         return "https://www.duitang.com/"
     if "pximg.net" in host:
         return "https://www.pixiv.net/"
+    if "zerochan.net" in host:
+        return "https://www.zerochan.net/"
     return ""
 
 

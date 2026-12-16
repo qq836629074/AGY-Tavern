@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import json
 import re
-from collections import Counter
+import threading
+from collections import Counter, OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -60,7 +61,10 @@ _ACT_SOURCE_TAG_RE = re.compile(
 _LEGACY_GROUNDING_BLOCK_RE = re.compile(
     r"【当前幕原著参考素材（第\d+[～\-~]\d+章[^】]*）】[\s\S]*?(?=\n【|\n</turn_context>|$)"
 )
-_NOVEL_CHAPTER_INDEX_CACHE: dict[str, tuple[int, list[dict[str, Any]]]] = {}
+_NOVEL_CHAPTER_CACHE_LOCK = threading.Lock()
+_NOVEL_CHAPTER_INDEX_CACHE: OrderedDict[str, tuple[tuple[int, int], int, list[dict[str, Any]]]] = OrderedDict()
+_NOVEL_CHAPTER_CACHE_MAX_BOOKS = 8
+_NOVEL_CHAPTER_CACHE_MAX_CHARS = 12_000_000
 
 
 def _now_iso() -> str:
@@ -82,6 +86,110 @@ def _save_persona_file(store: Any, persona: dict[str, Any]) -> None:
         store._write_json(safe_id_path(store.personas_dir, persona["id"], ".json"), persona)
 
 
+def _resolve_chapter_file(
+    ch_dir_res: Path,
+    novel_dir_res: Path,
+    item: dict[str, Any],
+    idx: int,
+) -> Path | None:
+    """Resolve a chapter text file safely within the novel directory."""
+    rel_file = str(item.get("file") or "").strip()
+    if rel_file:
+        for base_dir in (ch_dir_res, novel_dir_res):
+            try:
+                cand = (base_dir / rel_file).resolve()
+                if cand.is_relative_to(base_dir) and cand.is_file():
+                    return cand
+            except (OSError, ValueError):
+                continue
+    for fallback_name in (f"ch_{idx:04d}.txt", f"{idx:04d}.txt"):
+        cand = (ch_dir_res / fallback_name).resolve()
+        if cand.is_relative_to(ch_dir_res) and cand.is_file():
+            return cand
+    return None
+
+
+def load_single_novel_chapter(
+    root: Path,
+    novel_id: str,
+    index: int = 1,
+    *,
+    include_toc: bool = False,
+) -> dict[str, Any]:
+    """Load only a single chapter + metadata for lightweight mobile/desktop reading.
+
+    Uses `safe_id_path` to block path traversal (raises ValueError on invalid novel_id,
+    FileNotFoundError when the novel or chapter list does not exist).
+    """
+    nid = str(novel_id or "").strip()
+    if not nid:
+        raise ValueError("缺少 novel_id 参数")
+    novels_dir = root / "data" / "novels"
+    novel_dir = safe_id_path(novels_dir, nid, "")
+    manifest_path = novel_dir / "manifest.json"
+    if not manifest_path.is_file():
+        raise FileNotFoundError(f"未找到小说：{nid}")
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise FileNotFoundError(f"小说索引损坏：{nid}") from exc
+
+    raw_items = [
+        item
+        for item in (manifest.get("chapters") or [])
+        if isinstance(item, dict) and int(item.get("index") or 0) > 0
+    ]
+    if not raw_items:
+        raise FileNotFoundError(f"该小说暂无可阅读章节：{nid}")
+
+    idx_list = [int(item["index"]) for item in raw_items]
+    req_idx = int(index or idx_list[0])
+    pos = 0
+    if req_idx in idx_list:
+        pos = idx_list.index(req_idx)
+    elif req_idx < idx_list[0]:
+        pos = 0
+    elif req_idx > idx_list[-1]:
+        pos = len(raw_items) - 1
+    else:
+        for i, v in enumerate(idx_list):
+            if v >= req_idx:
+                pos = i
+                break
+
+    item = raw_items[pos]
+    actual_idx = int(item["index"])
+    ch_dir_res = (novel_dir / "chapters").resolve()
+    novel_dir_res = novel_dir.resolve()
+    fp = _resolve_chapter_file(ch_dir_res, novel_dir_res, item, actual_idx)
+    content = ""
+    if fp is not None and fp.is_file():
+        try:
+            content = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            content = ""
+
+    result: dict[str, Any] = {
+        "novel_id": nid,
+        "title": str(manifest.get("title") or nid).strip(),
+        "total_chapters": len(raw_items),
+        "index": actual_idx,
+        "chapter_title": str(item.get("title") or f"第{actual_idx}章").strip(),
+        "content": content,
+        "prev_index": idx_list[pos - 1] if pos > 0 else None,
+        "next_index": idx_list[pos + 1] if pos + 1 < len(raw_items) else None,
+    }
+    if include_toc:
+        result["toc"] = [
+            {
+                "index": int(it["index"]),
+                "title": str(it.get("title") or f"第{int(it['index'])}章").strip(),
+            }
+            for it in raw_items
+        ]
+    return result
+
+
 def _load_novel_chapters(root: Path, novel_id: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     """Load novel manifest and ordered chapter texts from `data/novels/<novel_id>`."""
     novels_dir = root / "data" / "novels"
@@ -98,24 +206,38 @@ def _load_novel_chapters(root: Path, novel_id: str) -> tuple[dict[str, Any] | No
         return None, []
 
     cache_key = f"{root.resolve()}::{novel_id}"
-    mtime_sig = int(manifest_path.stat().st_mtime_ns)
-    cached = _NOVEL_CHAPTER_INDEX_CACHE.get(cache_key)
-    if cached and cached[0] == mtime_sig:
-        return manifest, cached[1]
-
     ch_dir = novel_dir / "chapters"
+    ch_sig = 0
+    if ch_dir.is_dir():
+        try:
+            ch_sig = sum(p.stat().st_size for p in ch_dir.iterdir() if p.is_file())
+        except OSError:
+            ch_sig = 0
+    mtime_sig = (int(manifest_path.stat().st_mtime_ns), ch_sig)
+    with _NOVEL_CHAPTER_CACHE_LOCK:
+        cached = _NOVEL_CHAPTER_INDEX_CACHE.get(cache_key)
+        if cached and cached[0] == mtime_sig:
+            _NOVEL_CHAPTER_INDEX_CACHE.move_to_end(cache_key)
+            return manifest, cached[2]
+
+    ch_dir_res = ch_dir.resolve()
+    novel_dir_res = novel_dir.resolve()
     chapters: list[dict[str, Any]] = []
+    total_chars = 0
     for item in manifest.get("chapters") or []:
+        if not isinstance(item, dict):
+            continue
         idx = int(item.get("index") or 0)
         if idx <= 0:
             continue
-        fp = ch_dir / f"{idx:04d}.txt"
+        fp = _resolve_chapter_file(ch_dir_res, novel_dir_res, item, idx)
         txt = ""
-        if fp.is_file():
+        if fp is not None and fp.is_file():
             try:
                 txt = fp.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 txt = ""
+        total_chars += len(txt)
         chapters.append(
             {
                 "index": idx,
@@ -124,9 +246,16 @@ def _load_novel_chapters(root: Path, novel_id: str) -> tuple[dict[str, Any] | No
                 "text": txt,
             }
         )
-    if len(_NOVEL_CHAPTER_INDEX_CACHE) >= 32:
-        _NOVEL_CHAPTER_INDEX_CACHE.clear()
-    _NOVEL_CHAPTER_INDEX_CACHE[cache_key] = (mtime_sig, chapters)
+    with _NOVEL_CHAPTER_CACHE_LOCK:
+        _NOVEL_CHAPTER_INDEX_CACHE[cache_key] = (mtime_sig, total_chars, chapters)
+        _NOVEL_CHAPTER_INDEX_CACHE.move_to_end(cache_key)
+        cur_chars = sum(v[1] for v in _NOVEL_CHAPTER_INDEX_CACHE.values())
+        while (
+            len(_NOVEL_CHAPTER_INDEX_CACHE) > _NOVEL_CHAPTER_CACHE_MAX_BOOKS
+            or (cur_chars > _NOVEL_CHAPTER_CACHE_MAX_CHARS and len(_NOVEL_CHAPTER_INDEX_CACHE) > 1)
+        ):
+            _, evicted = _NOVEL_CHAPTER_INDEX_CACHE.popitem(last=False)
+            cur_chars -= evicted[1]
     return manifest, chapters
 
 
@@ -382,6 +511,9 @@ def create_direct_read_world(
     *,
     target_chars_per_act: int = 12000,
     player_role: str = "",
+    protagonist_name: str = "",
+    start_chapter: int = 1,
+    auto_start: bool = False,
     extra_note: str = "",
     use_light_llm: bool = False,
     profile_id: str | None = None,
@@ -390,7 +522,10 @@ def create_direct_read_world(
     """Create a playable 4-piece AGY-Tavern world in Direct-Read mode:
     - `use_light_llm=False`: 0-Token instant build in <1s using pure Python slicing & quote mining.
     - `use_light_llm=True`: 10% ultra-light pre-distill (outline + anti-OOC core cast redlines only).
+    - `start_chapter`: optional chapter index to jump into (e.g. from /m novel reader).
+    - `auto_start`: immediately start a session positioned at `start_chapter`'s act.
     """
+    from .chapter_grounding import parse_act_chapter_range
     from .novel_distill import (
         extract_character_dialogue_quotes,
         extract_json_object,
@@ -402,10 +537,39 @@ def create_direct_read_world(
         raise ValueError(f"未找到小说或章节内容：{novel_id}")
 
     title = str(manifest.get("title") or novel_id).strip()
+    req_start_ch = max(1, int(start_chapter or 1))
     base_slug = slugify(f"{novel_id}_dr")
     acts = build_fast_act_slices(chapters, target_chars=target_chars_per_act)
     if not acts:
         raise ValueError("小说章节为空，无法生成极速直读分幕")
+
+    # Locate the act covering `req_start_ch`; for very long novels where `req_start_ch`
+    # falls beyond the initial 40-act cap, slice starting from `req_start_ch`.
+    def _find_act_for_chapter(act_list: list[dict[str, Any]], ch_idx: int) -> dict[str, Any] | None:
+        for a in act_list:
+            span = parse_act_chapter_range(a)
+            if span and span[0] <= ch_idx <= span[1]:
+                return a
+        return None
+
+    start_act_obj = _find_act_for_chapter(acts, req_start_ch)
+    if start_act_obj is None and req_start_ch > 1:
+        tail_chapters = [c for c in chapters if int(c["index"]) >= req_start_ch]
+        if tail_chapters:
+            acts = build_fast_act_slices(tail_chapters, target_chars=target_chars_per_act)
+            start_act_obj = acts[0] if acts else None
+            base_slug = slugify(f"{novel_id}_dr_ch{req_start_ch}")
+    if start_act_obj is None:
+        start_act_obj = acts[0]
+    start_act_id = str(start_act_obj.get("id") or acts[0]["id"])
+    target_ch_obj = next((c for c in chapters if int(c["index"]) == req_start_ch), chapters[0])
+    if req_start_ch > 1 and not str(start_act_obj.get("opening") or "").strip():
+        raw_open = str(target_ch_obj.get("text") or "").strip()
+        start_act_obj["opening"] = (
+            raw_open[:420].rstrip() + ("……" if len(raw_open) > 420 else "")
+            if raw_open
+            else f"从《{title}》{target_ch_obj.get('title') or f'第{req_start_ch}章'}切入世界线……"
+        )
 
     # Mine top recurring character names across the whole novel (zero token)
     name_counts: Counter[str] = Counter()
@@ -427,16 +591,17 @@ def create_direct_read_world(
         if top_names
         else "请忠实还原当前幕原著中登场人物的性格底色与说话语感。"
     )
-    first_opening = acts[0].get("opening") or f"《{title}》的故事缓缓拉开帷幕……"
+    first_opening = str(start_act_obj.get("opening") or acts[0].get("opening") or f"《{title}》的故事缓缓拉开帷幕……")
     initial_choices = [
         "A. 顺着原著开局节拍切入现场，先观察周围局势与关键人物",
         "B. 主动出击打破常规，先试探眼前最有悬念的线索或角色",
         "C. 放慢节奏细细感受当下氛围，自由规划你的第一步行动",
     ]
-    persona_name = top_names[0] if top_names else f"《{title}》主角"
+    clean_protag = str(protagonist_name or "").strip()
+    persona_name = clean_protag or (top_names[0] if top_names else f"《{title}》主角")
     persona_desc = (
         player_role.strip()
-        or f"《{title}》世界线核心主角，身处原著开篇局势之中，允许按玩家意志自由推进命运与改写关键节点。"
+        or f"《{title}》世界线核心主角（{persona_name}），身处原著第{int(target_ch_obj['index'])}章局势之中，允许按玩家意志自由推进命运与改写关键节点。"
     )
     preset_name = f"《{title}》· 原著语感文风"
     preset_sys = (
@@ -621,6 +786,7 @@ def create_direct_read_world(
         "world": title,
         "description": f"极速直读模式：纯 Python 全书整章切幕（共 {len(chapters)} 章 → {len(acts)} 幕），进幕自动直喂原著原文、换幕自动卸载并实时沉淀活摘要，零剧透伏笔雷达全程护航。",
         "source_novel_id": novel_id,
+        "source_novel": novel_id,
         "direct_read_mode": True,
         "book_anchor": book_anchor,
         "recommended_char": char_id,
@@ -639,6 +805,8 @@ def create_direct_read_world(
         "mode": "agy_light" if (build_agy_prompt and not llm_used) else ("light_llm" if llm_used else "zero_token"),
         "chapters_count": len(chapters),
         "acts_count": len(acts),
+        "start_chapter": int(target_ch_obj["index"]),
+        "start_act": start_act_id,
         "top_names": top_names[:10],
         "character_id": char_id,
         "lorebook_id": lore_id,
@@ -647,6 +815,17 @@ def create_direct_read_world(
         "preset_id": preset_id,
         "book_anchor": book_anchor,
     }
+
+    if auto_start:
+        sess = store.start_session(
+            char_id=char_id,
+            lorebook_ids=[lore_id],
+            persona_id=persona_id,
+            preset_id=preset_id,
+            scenario_id=scen_id,
+            start_act=start_act_id,
+        )
+        result["session_id"] = sess["id"]
 
     if build_agy_prompt:
         drafts_dir = store.data_dir / "drafts"
@@ -844,10 +1023,20 @@ def _collect_butterfly_effects(session: dict[str, Any]) -> str:
     """Summarize established player facts, character status/relationship changes, and summary."""
     lines: list[str] = []
     mem = session.get("memory") if isinstance(session.get("memory"), dict) else {}
-    summary = str(mem.get("summary") or "").strip()
+    summary = str(session.get("memory_summary") or mem.get("summary") or "").strip()
     if summary:
         lines.append(f"- 剧情摘要：{summary[:500]}")
-    facts = [str(f).strip() for f in (mem.get("facts") or []) if str(f).strip()]
+    raw_facts = session.get("key_facts")
+    if not isinstance(raw_facts, list) or not raw_facts:
+        raw_facts = mem.get("facts") or []
+    facts: list[str] = []
+    for item in raw_facts:
+        if isinstance(item, dict):
+            ft = str(item.get("text") or item.get("fact") or "").strip()
+        else:
+            ft = str(item or "").strip()
+        if ft:
+            facts.append(ft)
     if facts:
         lines.append("- 已发生关键事实（必须严格遵守）：")
         for f in facts[-20:]:
@@ -1027,7 +1216,7 @@ def micro_distill_act(
     Gracefully falls back to pure Direct-Read on any API/parse error without blocking gameplay.
     """
     from .llm_api import LLMApiManager, stream_llm_completion
-    from .chapter_grounding import resolve_source_novel_id
+    from .chapter_grounding import parse_act_chapter_range, resolve_source_novel_id
 
     sid = store.resolve_session_id(session_id=session_id)
     if not sid:
@@ -1090,10 +1279,16 @@ def micro_distill_act(
 
     ch_map = {int(c["index"]): c for c in chapters}
     src_idxs = [int(i) for i in (target_act.get("source_chapters") or []) if str(i).isdigit()]
+    if not src_idxs:
+        parsed_rng = parse_act_chapter_range(target_act)
+        if parsed_rng:
+            src_idxs = list(range(parsed_rng[0], parsed_rng[1] + 1))
     if src_idxs:
         act_chapters = [ch_map[i] for i in src_idxs if i in ch_map]
     else:
-        # Fallback: pick proportional slice if source_chapters was missing
+        act_chapters = []
+    if not act_chapters:
+        # Fallback: pick proportional slice only if no chapter range could be matched
         per = max(1, len(chapters) // max(1, len(acts)))
         st_i = target_idx * per
         act_chapters = chapters[st_i : st_i + per] or chapters[:2]

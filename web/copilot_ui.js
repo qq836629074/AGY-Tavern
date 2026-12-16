@@ -36,21 +36,38 @@ const COPILOT_TOOL_LABELS = {
   customize_inspector: "自定义右栏布局与快捷按钮",
 };
 
+function isCopilotAgyDirect() {
+  const apiOn = typeof isApiMode === "function" && isApiMode();
+  if (apiOn) return false;
+  const d = (typeof DATA !== "undefined" && DATA) ? DATA : (window.DATA || null);
+  return Boolean(d && d.agy_cli && d.agy_cli.effective_direct);
+}
+
+function isCopilotAvailable() {
+  return (typeof isApiMode === "function" && isApiMode()) || isCopilotAgyDirect();
+}
+
 function syncCopilotVisibility() {
-  const fab = document.getElementById("copilotFab");
-  if (!fab) return;
-  const show = typeof isApiMode === "function" && isApiMode();
-  fab.style.display = show ? "inline-flex" : "none";
+  const show = isCopilotAvailable();
+  const mobBtn = document.getElementById("mobileCopilotBtn");
+  if (mobBtn) mobBtn.style.display = show ? "inline-flex" : "none";
+  if (window.MascotPetUI && typeof window.MascotPetUI.sync === "function") {
+    window.MascotPetUI.sync(show);
+  } else {
+    const fab = document.getElementById("copilotFab");
+    if (fab) fab.style.display = show ? "inline-flex" : "none";
+  }
   if (!show && COPILOT_OPEN) toggleCopilotDrawer(false);
 }
 
 function toggleCopilotDrawer(forceState = null) {
   COPILOT_OPEN = forceState === null ? !COPILOT_OPEN : Boolean(forceState);
   const drawer = document.getElementById("copilotDrawer");
-  const fab = document.getElementById("copilotFab");
-  if (fab) fab.classList.toggle("drawer-open", COPILOT_OPEN);
   if (!drawer) return;
   drawer.classList.toggle("open", COPILOT_OPEN);
+  if (window.MascotPetUI && typeof window.MascotPetUI.onDrawerChange === "function") {
+    window.MascotPetUI.onDrawerChange(COPILOT_OPEN);
+  }
   if (COPILOT_OPEN) {
     renderCopilotMessages();
     setTimeout(() => document.getElementById("copilotInput")?.focus(), 80);
@@ -266,9 +283,18 @@ function _renderCopilotMsgBody(m, isUser) {
 function renderCopilotMessages() {
   const box = document.getElementById("copilotMsgs");
   if (!box) return;
+  const agyOn = isCopilotAgyDirect();
+  const d = (typeof DATA !== "undefined" && DATA) ? DATA : (window.DATA || {});
   const prof = typeof getActiveApiProfile === "function" ? getActiveApiProfile() : null;
   const sub = document.getElementById("copilotModelBadge");
-  if (sub) sub.textContent = prof?.model ? `⚡ ${prof.model}` : "未配置 API";
+  if (sub) {
+    if (agyOn) {
+      const m = (d.agy_cli && d.agy_cli.model) ? d.agy_cli.model : "反重力默认模型";
+      sub.textContent = `🌌 ${m}`;
+    } else {
+      sub.textContent = prof?.model ? `⚡ ${prof.model}` : "未配置 API";
+    }
+  }
 
   if (!COPILOT_HISTORY.length) {
     box.innerHTML = `
@@ -347,13 +373,16 @@ async function sendCopilotMessage() {
   if (!rawText && !pendingAttachments.length) return;
   const text = rawText || "请查看我上传的文件或图片，并协助处理。";
 
-  const prof = typeof getActiveApiProfile === "function" ? getActiveApiProfile() : null;
-  const localFree = typeof isLocalNoKeyProfile === "function" ? isLocalNoKeyProfile(prof) : (prof && prof.id === "ollama_local");
-  if (!prof || !prof.model || (!prof.has_key && !localFree)) {
-    toast("请先在「🔌 API 接入」配置模型与 API Key");
-    toggleCopilotDrawer(false);
-    switchTab("api");
-    return;
+  const agyOn = isCopilotAgyDirect();
+  if (!agyOn) {
+    const prof = typeof getActiveApiProfile === "function" ? getActiveApiProfile() : null;
+    const localFree = typeof isLocalNoKeyProfile === "function" ? isLocalNoKeyProfile(prof) : (prof && prof.id === "ollama_local");
+    if (!prof || !prof.model || (!prof.has_key && !localFree)) {
+      toast("请先在「🔌 API 接入」配置模型与 API Key（或开启本机反重力直连）");
+      toggleCopilotDrawer(false);
+      switchTab("api");
+      return;
+    }
   }
 
   const historyToSend = COPILOT_HISTORY
@@ -383,9 +412,20 @@ async function sendCopilotMessage() {
 
   try {
     let didMutate = false;
+    const dNow = (typeof DATA !== "undefined" && DATA) ? DATA : (window.DATA || {});
+    const streamUrl = agyOn ? "/api/agy_cli/agent_stream" : "/api/llm/agent_stream";
+    const reqPayload = agyOn
+      ? {
+          message: text,
+          history: historyToSend,
+          attachments: pendingAttachments,
+          model: (dNow.agy_cli && dNow.agy_cli.model) || "",
+          effort: (dNow.agy_cli && dNow.agy_cli.effort) || "",
+        }
+      : { message: text, history: historyToSend, attachments: pendingAttachments };
     await streamSsePost(
-      "/api/llm/agent_stream",
-      { message: text, history: historyToSend, attachments: pendingAttachments },
+      streamUrl,
+      reqPayload,
       ev => {
         if (ev.type === "thinking") {
           assistantMsg.thinking += ev.text || "";
@@ -397,6 +437,7 @@ async function sendCopilotMessage() {
           const argBrief = ev.args ? JSON.stringify(ev.args).slice(0, 160) : "";
           assistantMsg.tools.push({ tool: ev.tool, status: "running", ok: false, detail: argBrief });
           _updateCopilotStreamingDom(assistantMsg, "tools");
+          if (window.MascotPetUI) window.MascotPetUI.say(`🔧 ${COPILOT_TOOL_LABELS[ev.tool] || ev.tool}…`, 0);
         } else if (ev.type === "tool_result") {
           const item = [...assistantMsg.tools].reverse().find(x => x.tool === ev.tool && x.status === "running");
           if (item) {
@@ -431,6 +472,7 @@ async function sendCopilotMessage() {
     COPILOT_ABORT = null;
     _updateCopilotControls();
     renderCopilotMessages();
+    if (window.MascotPetUI) window.MascotPetUI.cheer(didMutate ? "✨ 酒馆操作已完成！" : "✨ 回复好啦~");
     if (didMutate && typeof refresh === "function") {
       await refresh(true).catch(() => {});
     }
@@ -453,6 +495,7 @@ async function sendCopilotMessage() {
     }
     COPILOT_STREAMING = false;
     COPILOT_ABORT = null;
+    if (window.MascotPetUI) window.MascotPetUI.setBusy(false);
     _updateCopilotControls();
     renderCopilotMessages();
   }
@@ -461,12 +504,11 @@ async function sendCopilotMessage() {
 function _updateCopilotControls() {
   const sendBtn = document.getElementById("copilotSendBtn");
   const stopBtn = document.getElementById("copilotStopBtn");
-  const fab = document.getElementById("copilotFab");
-  const bubble = document.getElementById("copilotMascotBubble");
   if (sendBtn) sendBtn.style.display = COPILOT_STREAMING ? "none" : "inline-flex";
   if (stopBtn) stopBtn.style.display = COPILOT_STREAMING ? "inline-flex" : "none";
-  if (fab) fab.classList.toggle("busy", COPILOT_STREAMING);
-  if (bubble) bubble.textContent = COPILOT_STREAMING ? "⚡ 正在操作酒馆…" : "✨ AI 管家";
+  if (window.MascotPetUI && typeof window.MascotPetUI.setBusy === "function") {
+    window.MascotPetUI.setBusy(COPILOT_STREAMING);
+  }
 }
 
 function onCopilotKeydown(e) {

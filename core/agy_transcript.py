@@ -25,6 +25,13 @@ _LIVE_RECOVER_LOCK = threading.Lock()
 _LIVE_RECOVER_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
 _LIVE_RECOVER_MAX = 32
 
+# Per-transcript-file commit index cache:
+# path_str -> (mtime_ns, size, list[(line_idx, commit_dict, step_ts, cleaned_prose)], mention_text_excerpt_or_none)
+# Keeping only extracted commits (never raw multi-MB buffers) avoids re-reading unchanged brain/ logs.
+_FILE_COMMIT_CACHE_LOCK = threading.Lock()
+_FILE_COMMIT_CACHE: dict[str, tuple[int, int, list[tuple[int, dict[str, Any], float | None, str]], bool]] = {}
+_FILE_COMMIT_CACHE_MAX = 256
+
 if TYPE_CHECKING:
     from .session import TavernStore
 
@@ -164,39 +171,87 @@ def _extract_completed_ts(generic_content: str, obj: dict[str, Any]) -> float | 
     return _parse_iso_ts(str(obj.get("created_at") or ""))
 
 
-def _scan_transcript_file(
-    transcript_path: Path,
-    session_id: str,
-    active_branch: str,
-    target_floors: dict[int, dict[str, Any]],
-    is_bound: bool,
-) -> dict[int, tuple[float, int, str]]:
-    """Scan one transcript JSONL and return {floor: (score, order, cleaned_prose)}."""
+def _parse_jsonl_line_bytes(raw_line: bytes) -> dict[str, Any] | None:
+    if not raw_line or not raw_line.strip():
+        return None
     try:
-        raw_text = transcript_path.read_text(encoding="utf-8", errors="replace")
+        obj = json.loads(raw_line.decode("utf-8", errors="replace"))
+        return obj if isinstance(obj, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
+_NON_LOCAL_AGY_BOUND_IDS = frozenset(("gemini_web", "web", "api", "manual", "browser"))
+
+
+def _extract_file_commits(
+    transcript_path: Path,
+    *,
+    require_bytes_needle: bytes | None = None,
+) -> tuple[list[tuple[int, dict[str, Any], float | None, str]], bool]:
+    """Extract and cache valid tavern commit records from one transcript JSONL.
+
+    Only decodes/parses JSONL lines that actually look like GENERIC Command output
+    blocks containing ``"floor"``, plus their ±10 neighboring lines — avoiding
+    full-file JSON parsing on multi-tens-of-MB coding transcripts. Prose cleanup
+    is deferred until a commit actually matches the requested session & floor.
+    """
+    cache_key = str(transcript_path)
+    try:
+        st = transcript_path.stat()
     except OSError:
-        return {}
+        return ([], False)
+    mtime_ns = st.st_mtime_ns
+    size = st.st_size
 
-    if "turn-commit" not in raw_text and "floor" not in raw_text:
-        return {}
+    with _FILE_COMMIT_CACHE_LOCK:
+        cached = _FILE_COMMIT_CACHE.get(cache_key)
+        if cached and cached[0] == mtime_ns and cached[1] == size:
+            return (cached[2], cached[3])
 
-    conv_owns_session = is_bound or (session_id in raw_text)
-    objs: list[dict[str, Any]] = []
-    for ln in raw_text.splitlines():
-        if not ln.strip():
-            continue
-        try:
-            item = json.loads(ln)
-            if isinstance(item, dict):
-                objs.append(item)
-        except json.JSONDecodeError:
-            continue
+    try:
+        raw_bytes = transcript_path.read_bytes()
+    except OSError:
+        return ([], False)
 
+    # Ultra-fast byte-level prefilter before line splitting or JSON parsing
+    if (
+        b"Command output:" not in raw_bytes
+        or b"PLANNER_RESPONSE" not in raw_bytes
+        or (b'\\"floor\\"' not in raw_bytes and b'"floor"' not in raw_bytes)
+    ):
+        with _FILE_COMMIT_CACHE_LOCK:
+            if len(_FILE_COMMIT_CACHE) >= _FILE_COMMIT_CACHE_MAX:
+                _FILE_COMMIT_CACHE.pop(next(iter(_FILE_COMMIT_CACHE)))
+            _FILE_COMMIT_CACHE[cache_key] = (mtime_ns, size, [], False)
+        return ([], False)
+
+    # For huge non-bound logs in live polling, skip line-splitting if session_id isn't even present
+    if require_bytes_needle and len(raw_bytes) > 4 * 1024 * 1024 and require_bytes_needle not in raw_bytes:
+        return ([], False)
+
+    has_tavern_marker = (b"turn-commit" in raw_bytes) or (b"tavern.py" in raw_bytes)
+    raw_lines = raw_bytes.splitlines()
     dec = json.JSONDecoder()
-    found: dict[int, tuple[float, int, str]] = {}
+    parsed_cache: dict[int, dict[str, Any] | None] = {}
 
-    for i, obj in enumerate(objs):
-        if obj.get("type") != "GENERIC":
+    def _get_obj(idx: int) -> dict[str, Any] | None:
+        if idx not in parsed_cache:
+            parsed_cache[idx] = _parse_jsonl_line_bytes(raw_lines[idx])
+        return parsed_cache[idx]
+
+    extracted: list[tuple[int, dict[str, Any], float | None, str]] = []
+    total_lines = len(raw_lines)
+
+    for i, raw_ln in enumerate(raw_lines):
+        if (
+            b"GENERIC" not in raw_ln
+            or b"Command output:" not in raw_ln
+            or (b'\\"floor\\"' not in raw_ln and b'"floor"' not in raw_ln)
+        ):
+            continue
+        obj = _get_obj(i)
+        if not obj or obj.get("type") != "GENERIC":
             continue
         content = str(obj.get("content") or "")
         if "Command output:" not in content or '"floor"' not in content:
@@ -229,68 +284,120 @@ def _scan_transcript_file(
         if not parsed_commits:
             continue
 
-        for res in parsed_commits:
-            res_sid = str(res.get("session_id") or "").strip()
-            if res_sid and res_sid != session_id:
+        best_prose = ""
+        for j in range(i + 1, min(total_lines, i + 10)):
+            if b"USER_INPUT" not in raw_lines[j] and b"PLANNER_RESPONSE" not in raw_lines[j]:
                 continue
-
-            try:
-                fl = int(res["floor"])
-            except (TypeError, ValueError):
+            nxt = _get_obj(j)
+            if not nxt:
                 continue
-            if fl not in target_floors:
-                continue
-
-            res_branch = str(res.get("branch") or "").strip()
-            if res_branch and res_branch != active_branch:
-                continue
-
-            node = target_floors[fl]
-            st = node.get("state") or {}
-            loc_match = bool(res.get("loc")) and str(res.get("loc")) == str(st.get("location") or "")
-            time_match = bool(res.get("time")) and str(res.get("time")) == str(st.get("time") or "")
-            if not (res_sid == session_id or conv_owns_session or (loc_match and time_match)):
-                continue
-
-            best_prose = ""
-            for j in range(i + 1, min(len(objs), i + 10)):
-                nxt = objs[j]
-                if nxt.get("type") == "USER_INPUT":
+            if nxt.get("type") == "USER_INPUT":
+                break
+            if nxt.get("type") == "PLANNER_RESPONSE":
+                cand = str(nxt.get("content") or "").strip()
+                if len(cand) >= 100 and len(cand) > len(best_prose):
+                    best_prose = cand
+        if not best_prose:
+            # Fallback for models that emit prose before invoking turn-commit
+            for j in range(i - 1, max(-1, i - 6), -1):
+                if b"USER_INPUT" not in raw_lines[j] and b"PLANNER_RESPONSE" not in raw_lines[j]:
+                    continue
+                prv = _get_obj(j)
+                if not prv:
+                    continue
+                if prv.get("type") == "USER_INPUT":
                     break
-                if nxt.get("type") == "PLANNER_RESPONSE":
-                    cand = str(nxt.get("content") or "").strip()
+                if prv.get("type") == "PLANNER_RESPONSE":
+                    cand = str(prv.get("content") or "").strip()
                     if len(cand) >= 100 and len(cand) > len(best_prose):
                         best_prose = cand
-            if not best_prose:
-                # Fallback for models that emit prose before invoking turn-commit
-                for j in range(i - 1, max(-1, i - 6), -1):
-                    prv = objs[j]
-                    if prv.get("type") == "USER_INPUT":
-                        break
-                    if prv.get("type") == "PLANNER_RESPONSE":
-                        cand = str(prv.get("content") or "").strip()
-                        if len(cand) >= 100 and len(cand) > len(best_prose):
-                            best_prose = cand
-            if not best_prose:
+        if not best_prose:
+            continue
+
+        step_ts = _extract_completed_ts(content, obj)
+        for res in parsed_commits:
+            extracted.append((i, res, step_ts, best_prose))
+
+    with _FILE_COMMIT_CACHE_LOCK:
+        if len(_FILE_COMMIT_CACHE) >= _FILE_COMMIT_CACHE_MAX:
+            _FILE_COMMIT_CACHE.pop(next(iter(_FILE_COMMIT_CACHE)))
+        _FILE_COMMIT_CACHE[cache_key] = (mtime_ns, size, extracted, has_tavern_marker)
+    return (extracted, has_tavern_marker)
+
+
+def _scan_transcript_file(
+    transcript_path: Path,
+    session_id: str,
+    active_branch: str,
+    target_floors: dict[int, dict[str, Any]],
+    is_bound: bool,
+    *,
+    fast_live: bool = False,
+) -> dict[int, tuple[float, int, str]]:
+    """Scan one transcript JSONL and return {floor: (score, order, cleaned_prose)}."""
+    needle = (session_id.encode("utf-8") if (fast_live and not is_bound and session_id) else None)
+    extracted, has_tavern_marker = _extract_file_commits(transcript_path, require_bytes_needle=needle)
+    if not extracted:
+        return {}
+
+    has_sid_in_commits = any(
+        str(res.get("session_id") or "").strip() == session_id
+        for _, res, _, _ in extracted
+    )
+    if not is_bound and not has_sid_in_commits and not has_tavern_marker:
+        return {}
+
+    conv_owns_session = is_bound or has_sid_in_commits
+    checked_raw_sid = False
+    found: dict[int, tuple[float, int, str]] = {}
+
+    for i, res, step_ts, raw_prose in extracted:
+        res_sid = str(res.get("session_id") or "").strip()
+        if res_sid and res_sid != session_id:
+            continue
+
+        try:
+            fl = int(res["floor"])
+        except (TypeError, ValueError):
+            continue
+        if fl not in target_floors:
+            continue
+
+        res_branch = str(res.get("branch") or "").strip()
+        if res_branch and res_branch != active_branch:
+            continue
+
+        node = target_floors[fl]
+        st = node.get("state") or {}
+        loc_match = bool(res.get("loc")) and str(res.get("loc")) == str(st.get("location") or "")
+        time_match = bool(res.get("time")) and str(res.get("time")) == str(st.get("time") or "")
+        if not (res_sid == session_id or conv_owns_session or (loc_match and time_match)):
+            if not checked_raw_sid and session_id:
+                checked_raw_sid = True
+                try:
+                    if session_id.encode("utf-8") in transcript_path.read_bytes():
+                        conv_owns_session = True
+                except OSError:
+                    pass
+            if not conv_owns_session:
                 continue
 
-            cleaned = clean_antigravity_prose(best_prose)
-            if not cleaned:
-                continue
+        cleaned = clean_antigravity_prose(raw_prose)
+        if not cleaned:
+            continue
 
-            # Lower score is better: prioritize timestamp proximity & explicit session_id
-            node_ts = _parse_iso_ts(str(node.get("timestamp") or ""))
-            step_ts = _extract_completed_ts(content, obj)
-            if node_ts is not None and step_ts is not None:
-                delta = abs(node_ts - step_ts)
-            else:
-                delta = 86400.0
-            bonus = 0.0 if (res_sid == session_id or is_bound) else 600.0
-            score = delta + bonus
+        # Lower score is better: prioritize timestamp proximity & explicit session_id
+        node_ts = _parse_iso_ts(str(node.get("timestamp") or ""))
+        if node_ts is not None and step_ts is not None:
+            delta = abs(node_ts - step_ts)
+        else:
+            delta = 86400.0
+        bonus = 0.0 if (res_sid == session_id or is_bound) else 600.0
+        score = delta + bonus
 
-            prev = found.get(fl)
-            if prev is None or score < prev[0] or (score == prev[0] and i > prev[1]):
-                found[fl] = (score, i, cleaned)
+        prev = found.get(fl)
+        if prev is None or score < prev[0] or (score == prev[0] and i > prev[1]):
+            found[fl] = (score, i, cleaned)
 
     return found
 
@@ -316,6 +423,9 @@ def recover_antigravity_prose(
     session: dict[str, Any],
     chain: list[dict[str, Any]],
     brain_dir: Path | str | None = None,
+    *,
+    max_unbound_scan: int | None = None,
+    fast_live: bool = False,
 ) -> dict[str, Any]:
     """Recover full Antigravity narrative prose for summary_only or empty floors on a branch."""
     target_floors: dict[int, dict[str, Any]] = {}
@@ -373,23 +483,26 @@ def recover_antigravity_prose(
             ordered_candidates.append((cid, lp, True))
             seen_cids.add(cid)
 
-    others: list[tuple[float, str, Path]] = []
-    try:
-        for d in brain_root.iterdir():
-            if not d.is_dir() or d.name in seen_cids:
-                continue
-            lp = _pick_log(d)
-            if lp is not None:
-                try:
-                    mtime = lp.stat().st_mtime
-                except OSError:
-                    mtime = 0.0
-                others.append((mtime, d.name, lp))
-    except OSError:
-        pass
-    others.sort(key=lambda x: x[0], reverse=True)
-    for _, cid, lp in others:
-        ordered_candidates.append((cid, lp, False))
+    if max_unbound_scan is None or max_unbound_scan > 0:
+        others: list[tuple[float, str, Path]] = []
+        try:
+            for d in brain_root.iterdir():
+                if not d.is_dir() or d.name in seen_cids:
+                    continue
+                lp = _pick_log(d)
+                if lp is not None:
+                    try:
+                        mtime = lp.stat().st_mtime
+                    except OSError:
+                        mtime = 0.0
+                    others.append((mtime, d.name, lp))
+        except OSError:
+            pass
+        others.sort(key=lambda x: x[0], reverse=True)
+        if max_unbound_scan is not None:
+            others = others[:max_unbound_scan]
+        for _, cid, lp in others:
+            ordered_candidates.append((cid, lp, False))
 
     best_by_floor: dict[int, tuple[float, int, str]] = {}
     sources: list[str] = []
@@ -398,7 +511,14 @@ def recover_antigravity_prose(
         # Stop scanning non-bound transcripts once every target floor is matched
         if not is_bound and len(best_by_floor) >= len(target_floors):
             break
-        hits = _scan_transcript_file(lp, session_id, active_branch, target_floors, is_bound)
+        hits = _scan_transcript_file(
+            lp,
+            session_id,
+            active_branch,
+            target_floors,
+            is_bound,
+            fast_live=fast_live,
+        )
         if not hits:
             continue
         used_this_source = False
@@ -501,6 +621,16 @@ def recover_antigravity_prose_cached(
             "sources": [],
         }
 
+    sess_bound_low = str(session.get("bound_conv_id") or "").strip().lower()
+    if sess_bound_low in _NON_LOCAL_AGY_BOUND_IDS:
+        return {
+            "prose_by_floor": {},
+            "summary_only_total": len(target_floors),
+            "recovered_count": 0,
+            "missing_floors": list(target_floors),
+            "sources": [],
+        }
+
     brain_root = locate_agy_brain_dir(store, brain_dir=brain_dir)
     if brain_root is None:
         return {
@@ -518,7 +648,14 @@ def recover_antigravity_prose_cached(
         if hit and hit[0] == fp:
             return hit[1]
 
-    result = recover_antigravity_prose(store, session, chain, brain_dir=brain_root)
+    result = recover_antigravity_prose(
+        store,
+        session,
+        chain,
+        brain_dir=brain_root,
+        max_unbound_scan=6,
+        fast_live=True,
+    )
     with _LIVE_RECOVER_LOCK:
         if len(_LIVE_RECOVER_CACHE) >= _LIVE_RECOVER_MAX:
             _LIVE_RECOVER_CACHE.pop(next(iter(_LIVE_RECOVER_CACHE)))

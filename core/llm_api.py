@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import http.client
 import json
+import os
 import re
 import ssl
 import threading
@@ -17,6 +18,61 @@ from typing import Any, Iterator
 
 from .models import slugify
 from .session import TavernStore
+
+# Community Free Trial Proxy (Cloudflare Workers - see tools/cf_trial_proxy/)
+# Leave empty until your Cloudflare Worker proxy is deployed; never embed real upstream API keys in code.
+COMMUNITY_TRIAL_PROFILE_ID = "agy_free_trial"
+COMMUNITY_TRIAL_KEY_TOKEN = "agy-free-trial"
+COMMUNITY_TRIAL_MODEL = "agy-free-trial"
+COMMUNITY_TRIAL_BASE_URL = ""
+
+
+def get_community_trial_base_url() -> str:
+    """Return configured community trial Worker URL (env override takes precedence)."""
+    env_url = str(os.environ.get("AGY_TRIAL_BASE_URL") or "").strip().rstrip("/")
+    if env_url and (env_url.startswith("http://") or env_url.startswith("https://")):
+        return env_url
+    raw = str(COMMUNITY_TRIAL_BASE_URL or "").strip().rstrip("/")
+    if raw and (raw.startswith("http://") or raw.startswith("https://")):
+        return raw
+    return ""
+
+
+def is_community_trial_profile(profile: dict[str, Any] | None) -> bool:
+    if not isinstance(profile, dict):
+        return False
+    if bool(profile.get("is_trial")):
+        return True
+    if str(profile.get("id") or "").strip() == COMMUNITY_TRIAL_PROFILE_ID:
+        return True
+    if str(profile.get("api_key") or "").strip() == COMMUNITY_TRIAL_KEY_TOKEN:
+        return True
+    return False
+
+
+def build_community_trial_profile(base_url: str) -> dict[str, Any]:
+    url = str(base_url or "").strip().rstrip("/")
+    if url and not url.endswith("/v1") and not url.endswith("/chat/completions"):
+        url = f"{url}/v1"
+    return {
+        "id": COMMUNITY_TRIAL_PROFILE_ID,
+        "name": "🎁 公益免费体验线（免填 Key · 每日限流）",
+        "provider": "openai_compat",
+        "base_url": url,
+        "api_key": COMMUNITY_TRIAL_KEY_TOKEN,
+        "model": COMMUNITY_TRIAL_MODEL,
+        "temperature": 0.85,
+        "max_tokens": 2048,
+        "top_p": 0.95,
+        "min_p": None,
+        "frequency_penalty": None,
+        "presence_penalty": None,
+        "context_turns": 8,
+        "timeout": 90,
+        "reasoning_effort": "",
+        "enable_meta_sync": True,
+        "is_trial": True,
+    }
 
 DEFAULT_API_CONFIG: dict[str, Any] = {
     "engine_mode": "api",  # "antigravity" | "api"
@@ -293,21 +349,38 @@ class LLMApiManager:
         self.config_path: Path = store.data_dir / "api_config.json"
 
     def get_config(self) -> dict[str, Any]:
+        trial_url = get_community_trial_base_url()
         src_path = self.config_path if self.config_path.exists() else (self.store.data_dir / "api_config.default.json")
+        is_fresh = not self.config_path.exists()
         if not src_path.exists():
-            return copy.deepcopy(DEFAULT_API_CONFIG)
+            cfg = copy.deepcopy(DEFAULT_API_CONFIG)
+            if trial_url:
+                cfg["profiles"].insert(0, build_community_trial_profile(trial_url))
+                cfg["active_profile"] = COMMUNITY_TRIAL_PROFILE_ID
+            return cfg
         try:
             raw = self.store._read_json(src_path)
         except Exception:
-            return copy.deepcopy(DEFAULT_API_CONFIG)
+            cfg = copy.deepcopy(DEFAULT_API_CONFIG)
+            if trial_url:
+                cfg["profiles"].insert(0, build_community_trial_profile(trial_url))
+                cfg["active_profile"] = COMMUNITY_TRIAL_PROFILE_ID
+            return cfg
         cfg = copy.deepcopy(DEFAULT_API_CONFIG)
         mode = str(raw.get("engine_mode") or "antigravity").lower()
         cfg["engine_mode"] = "api" if mode == "api" else "antigravity"
         profiles = raw.get("profiles")
         if isinstance(profiles, list) and profiles:
             cfg["profiles"] = profiles
+        if trial_url and not any(p.get("id") == COMMUNITY_TRIAL_PROFILE_ID for p in cfg["profiles"]):
+            cfg["profiles"].insert(0, build_community_trial_profile(trial_url))
         ap = str(raw.get("active_profile") or "")
-        if any(p.get("id") == ap for p in cfg["profiles"]):
+        if is_fresh and trial_url and not any(
+            str(p.get("api_key") or "").strip() and not is_community_trial_profile(p) and p.get("id") != "ollama_local"
+            for p in cfg["profiles"]
+        ):
+            cfg["active_profile"] = COMMUNITY_TRIAL_PROFILE_ID
+        elif any(p.get("id") == ap for p in cfg["profiles"]):
             cfg["active_profile"] = ap
         else:
             cfg["active_profile"] = cfg["profiles"][0]["id"]
@@ -320,18 +393,23 @@ class LLMApiManager:
     def get_public_config(self) -> dict[str, Any]:
         """Return API config with API keys masked for safe frontend rendering."""
         cfg = self.get_config()
+        trial_url = get_community_trial_base_url()
         pub_profiles = []
         for p in cfg["profiles"]:
             item = copy.deepcopy(p)
             raw_key = str(item.get("api_key") or "")
-            item["has_key"] = bool(raw_key.strip())
-            item["api_key_masked"] = mask_api_key(raw_key)
+            is_trial = is_community_trial_profile(item)
+            item["is_trial"] = is_trial
+            item["has_key"] = bool(raw_key.strip()) or is_trial
+            item["api_key_masked"] = "免填 Key · 公益限流" if is_trial else mask_api_key(raw_key)
             item.pop("api_key", None)
             pub_profiles.append(item)
         return {
             "engine_mode": cfg["engine_mode"],
             "active_profile": cfg["active_profile"],
             "aux_profile": cfg.get("aux_profile", ""),
+            "trial_proxy_configured": bool(trial_url),
+            "trial_proxy_base_url": trial_url,
             "profiles": pub_profiles,
         }
 
@@ -411,6 +489,12 @@ class LLMApiManager:
                 else (bool(existing.get("force_min_p", False)) if existing else False)
             )
 
+            is_trial = bool(data.get("is_trial")) or pid == COMMUNITY_TRIAL_PROFILE_ID or (
+                bool(existing.get("is_trial")) if existing else False
+            )
+            if is_trial and not api_key:
+                api_key = COMMUNITY_TRIAL_KEY_TOKEN
+
             rec = {
                 "id": pid,
                 "name": name,
@@ -429,6 +513,7 @@ class LLMApiManager:
                 "timeout": max(15, min(600, int(data.get("timeout", 120)))),
                 "reasoning_effort": str(data.get("reasoning_effort") or "").strip().lower(),
                 "enable_meta_sync": bool(data.get("enable_meta_sync", True)),
+                "is_trial": is_trial,
                 "input_price_per_m": max(0.0, float(data.get("input_price_per_m") or (existing.get("input_price_per_m", 0.0) if existing else 0.0) or 0.0)),
                 "cached_price_per_m": max(0.0, float(data.get("cached_price_per_m") or (existing.get("cached_price_per_m", 0.0) if existing else 0.0) or 0.0)),
                 "output_price_per_m": max(0.0, float(data.get("output_price_per_m") or (existing.get("output_price_per_m", 0.0) if existing else 0.0) or 0.0)),
@@ -472,7 +557,7 @@ class LLMApiManager:
             if prof:
                 base_u = str(prof.get("base_url") or "").lower()
                 is_local = any(h in base_u for h in ("127.0.0.1", "localhost", "::1"))
-                if str(prof.get("api_key") or "").strip() or is_local:
+                if str(prof.get("api_key") or "").strip() or is_local or is_community_trial_profile(prof):
                     return prof
         return fallback_profile if isinstance(fallback_profile, dict) else self.get_active_profile()
 
@@ -1280,10 +1365,13 @@ def _build_stream_request(
             payload["thinking"] = {"type": "disabled"}
     else:
         is_kobold = is_koboldcpp_endpoint(profile)
+        is_trial = is_community_trial_profile(profile)
         eff_base = _normalize_koboldcpp_v1_base(base) if is_kobold else base
         url = eff_base if eff_base.endswith("/chat/completions") else f"{eff_base}/chat/completions"
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        if is_trial:
+            headers["X-AGY-Client"] = "AGY-Tavern/0.7.0"
         base_low = base.lower()
         model_low = model.lower()
         is_glm = ("bigmodel.cn" in base_low) or ("z.ai" in base_low) or model_low.startswith("glm-")
@@ -1292,8 +1380,8 @@ def _build_stream_request(
 
         # In OpenAI-compat / DeepSeek / GLM APIs, max_tokens is SHARED between reasoning_content and final prose!
         # Auto-boost max_tokens when high/max reasoning is enabled so thinking never starves story output.
-        eff_max_tokens = max_tokens
-        if not profile.get("_max_tokens_clamped"):
+        eff_max_tokens = min(max_tokens, 2048) if is_trial else max_tokens
+        if not profile.get("_max_tokens_clamped") and not is_trial:
             if effort == "max":
                 eff_max_tokens = max(max_tokens, 32768)
             elif effort == "high" or is_reasoning_model:
@@ -2114,6 +2202,8 @@ def fetch_available_models(profile: dict[str, Any]) -> list[str]:
         url = f"{eff_base}/models"
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
+        if is_community_trial_profile(profile):
+            headers["X-AGY-Client"] = "AGY-Tavern/0.7.0"
 
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:

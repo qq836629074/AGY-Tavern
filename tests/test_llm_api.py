@@ -1636,6 +1636,73 @@ class LLMApiModeTests(unittest.TestCase):
         self.assertNotIn("- [星塔暗门] ", m3[-1]["content"])
         self.assertNotIn("本轮命中的世界书词条", m3[-1]["content"])
 
+    def test_community_trial_profile_zero_key_and_client_header(self) -> None:
+        import os
+        from unittest import mock
+        from core.llm_api import (
+            COMMUNITY_TRIAL_PROFILE_ID,
+            LLMApiManager,
+            is_community_trial_profile,
+            stream_llm_events,
+        )
+
+        # 1. Env override injects trial profile automatically for fresh users
+        with mock.patch.dict(os.environ, {"AGY_TRIAL_BASE_URL": "https://trial.example.workers.dev/v1"}):
+            mgr = LLMApiManager(self.store)
+            pub = mgr.get_public_config()
+            self.assertTrue(pub["trial_proxy_configured"])
+            self.assertEqual(pub["active_profile"], COMMUNITY_TRIAL_PROFILE_ID)
+            trial_p = next(p for p in pub["profiles"] if p["id"] == COMMUNITY_TRIAL_PROFILE_ID)
+            self.assertTrue(trial_p["is_trial"])
+            self.assertTrue(trial_p["has_key"])
+
+        # 2. Local mock Worker verifies X-AGY-Client header & max_tokens <= 2048 clamp
+        captured: dict = {}
+
+        class _MockWorkerHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                captured["client_hdr"] = self.headers.get("X-AGY-Client")
+                captured["auth_hdr"] = self.headers.get("Authorization")
+                captured["body"] = json.loads(self.rfile.read(length).decode("utf-8"))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"OK_TRIAL"}}]}\n\n')
+                self.wfile.write(b"data: [DONE]\n\n")
+
+            def log_message(self, format: str, *args) -> None:
+                return
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockWorkerHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        port = srv.server_address[1]
+        try:
+            mgr2 = LLMApiManager(self.store)
+            pub2 = mgr2.save_profile(
+                {
+                    "id": COMMUNITY_TRIAL_PROFILE_ID,
+                    "name": "公益体验线",
+                    "provider": "openai_compat",
+                    "base_url": f"http://127.0.0.1:{port}/v1",
+                    "api_key": "",
+                    "model": "agy-free-trial",
+                    "max_tokens": 8192,
+                    "is_trial": True,
+                },
+                activate=True,
+            )
+            prof = mgr2.get_active_profile()
+            self.assertTrue(is_community_trial_profile(prof))
+            self.assertTrue(any(p["id"] == COMMUNITY_TRIAL_PROFILE_ID and p["is_trial"] for p in pub2["profiles"]))
+            chunks = [v for k, v in stream_llm_events(prof, "sys", [{"role": "user", "content": "hi"}]) if k == "content"]
+            self.assertEqual("".join(chunks), "OK_TRIAL")
+            self.assertTrue(str(captured.get("client_hdr") or "").startswith("AGY-Tavern"))
+            self.assertLessEqual(int(captured["body"]["max_tokens"]), 2048)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

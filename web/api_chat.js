@@ -77,9 +77,105 @@ async function sendApiTurn(text) {
 
 function isLocalNoKeyProfile(prof) {
   if (!prof) return false;
+  if (prof.is_trial || prof.id === "agy_free_trial") return true;
   if (prof.id === "ollama_local" || prof.provider === "koboldcpp") return true;
   const u = String(prof.base_url || "").toLowerCase();
   return u.includes("127.0.0.1") || u.includes("localhost") || u.includes("[::1]");
+}
+
+async function activateCommunityTrialProfile(customUrl) {
+  const cfg = DATA?.api_config || {};
+  const existing = (cfg.profiles || []).find(p => p.id === "agy_free_trial" || p.is_trial);
+  let targetUrl = String(customUrl || "").trim();
+  if (!targetUrl && existing && existing.base_url) targetUrl = existing.base_url;
+  if (!targetUrl && cfg.trial_proxy_base_url) targetUrl = cfg.trial_proxy_base_url;
+  if (!targetUrl) {
+    return toast("请先填入已部署的公益代理地址（如 https://xxx.workers.dev/v1）");
+  }
+  if (!/^https?:\/\//i.test(targetUrl)) {
+    return toast("公益代理地址必须以 https:// 或 http:// 开头");
+  }
+  targetUrl = targetUrl.replace(/\/+$/, "");
+  if (!targetUrl.endsWith("/v1") && !targetUrl.endsWith("/chat/completions")) {
+    targetUrl += "/v1";
+  }
+  try {
+    await api("/api/llm/profile/save", {
+      id: "agy_free_trial",
+      name: "🎁 公益免费体验线（免填 Key · 每日限流）",
+      provider: "openai_compat",
+      base_url: targetUrl,
+      api_key: "agy-free-trial",
+      model: "agy-free-trial",
+      temperature: 0.85,
+      max_tokens: 2048,
+      context_turns: 8,
+      timeout: 90,
+      enable_meta_sync: true,
+      is_trial: true,
+      activate: true,
+    });
+    if ((DATA?.api_config?.engine_mode || "") !== "api") {
+      await api("/api/llm/mode", { mode: "api" });
+    }
+    toast("🎁 已切换到公益免费体验线（免填 Key），回剧场大厅即可直接开聊！");
+    await refresh(true);
+  } catch (e) {
+    toast("接入公益体验线失败：" + (e?.message || e));
+  }
+}
+
+function openFreeKeyPresetModal(kind) {
+  const presets = {
+    zhipu_free: {
+      id: "zhipu_free_flash",
+      name: "智谱 GLM 免费版（个人免费 Key）",
+      provider: "openai_compat",
+      base_url: "https://open.bigmodel.cn/api/paas/v4",
+      model: "glm-4-flash",
+      temperature: 0.85,
+      max_tokens: 4096,
+      context_turns: 16,
+      hint: "前往 open.bigmodel.cn 注册即可 0 元免费领 Key，glm-4-flash 免费额度充足~",
+    },
+    siliconflow_free: {
+      id: "siliconflow_free",
+      name: "硅基流动免费模型（个人免费 Key）",
+      provider: "openai_compat",
+      base_url: "https://api.siliconflow.cn/v1",
+      model: "Qwen/Qwen2.5-7B-Instruct",
+      temperature: 0.85,
+      max_tokens: 4096,
+      context_turns: 16,
+      hint: "前往 cloud.siliconflow.cn 注册即可 0 元免费领 Key，7B/9B 系列免费可用~",
+    },
+    gemini_free: {
+      id: "gemini_native",
+      name: "Google Gemini 原生（免费层 Key）",
+      provider: "gemini",
+      base_url: "https://generativelanguage.googleapis.com/v1beta",
+      model: "gemini-2.5-flash",
+      temperature: 0.85,
+      max_tokens: 6144,
+      context_turns: 20,
+      hint: "前往 aistudio.google.com 免费生成 Gemini API Key，粘贴到下方即可~",
+    },
+  };
+  const pre = presets[kind];
+  if (!pre) return;
+  openApiProfileModal(null);
+  document.getElementById("apTitle").textContent = "🎁 零元免费 Key 模板：" + pre.name;
+  document.getElementById("apId").value = pre.id;
+  document.getElementById("apName").value = pre.name;
+  document.getElementById("apProvider").value = pre.provider;
+  document.getElementById("apBaseUrl").value = pre.base_url;
+  document.getElementById("apModel").value = pre.model;
+  document.getElementById("apTemp").value = String(pre.temperature);
+  document.getElementById("apMaxTokens").value = String(pre.max_tokens);
+  document.getElementById("apCtxTurns").value = String(pre.context_turns);
+  document.getElementById("apKey").placeholder = "粘贴你免费领取的 API Key 即可保存激活";
+  const out = document.getElementById("apTestOut");
+  if (out) out.textContent = "💡 " + pre.hint;
 }
 
 /** Shared SSE POST stream reader reused by stage chat, AI Copilot, and novel distillation. */
@@ -417,7 +513,11 @@ async function setApiReasoningEffort(effort) {
 function renderApiActionDock(dock, sess) {
   const cfg = DATA.api_config || { profiles: [] };
   const prof = getActiveApiProfile();
-  let prevDraft = document.getElementById("apiChatInput")?.value || "";
+  const curInp = document.getElementById("apiChatInput");
+  const sameSess = curInp && curInp.getAttribute("data-draft-sid") === String(sess.id || "");
+  let prevDraft = sameSess
+    ? (curInp.value || "")
+    : (!API_STREAMING && window._agyDraft ? window._agyDraft.load(sess.id) : "");
   if (!prevDraft && API_FAILED_DRAFT) {
     prevDraft = API_FAILED_DRAFT;
     API_FAILED_DRAFT = "";
@@ -519,7 +619,8 @@ function renderApiActionDock(dock, sess) {
       ${qrBarHtml}
       ${guidedBarHtml}
       <div class="api-composer-box">
-        <textarea id="apiChatInput" rows="2" ${API_STREAMING ? "disabled" : ""} placeholder="输入你的台词、动作或剧情推进（Enter 直接发送，Shift+Enter 换行）..." onkeydown="handleApiInputKey(event)">${esc(prevDraft)}</textarea>
+        <button type="button" class="btn sm dock-collapse-btn" data-dock-toggle="1" title="收起 / 展开快捷胶囊、模型与工具栏" onclick="window.LayoutUI && window.LayoutUI.toggleDock()">▾</button>
+        <textarea id="apiChatInput" data-draft-sid="${esc(sess.id || "")}" rows="2" ${API_STREAMING ? "disabled" : ""} placeholder="输入你的台词、动作或剧情推进（Enter 直接发送，Shift+Enter 换行）..." oninput="if(window._agyDraft)window._agyDraft.save(this.getAttribute('data-draft-sid'),this.value)" onkeydown="handleApiInputKey(event)">${esc(prevDraft)}</textarea>
         ${API_STREAMING
           ? `<button class="btn danger" style="height:44px;padding:0 16px;flex-shrink:0;" onclick="stopApiStream()">⏹ 停止生成</button>`
           : `<button class="btn primary" style="height:44px;padding:0 18px;flex-shrink:0;" onclick="sendApiMessage()">🚀 发送</button>`}
@@ -583,6 +684,9 @@ function renderStreamingBubblesHtml(sess) {
   const avatarHtml = sess.character_avatar
     ? `<img class="avatar" src="${esc(sess.character_avatar)}" />`
     : `<div class="avatar">✦</div>`;
+  const engTag = st.engine === "agy_cli"
+    ? `<span class="tag accent">🌌 ${esc(st.model || "Antigravity")} 生成中</span>`
+    : `<span class="tag green">⚡ ${esc(st.model || "API")} 生成中</span>`;
   const chk = st.diceCheck;
   const checkBadge = chk
     ? `<span class="tag ${esc(chk.color || "gold")}">🎲 ${esc(chk.emoji || "")}${esc(chk.label)} (${chk.total}/${chk.difficulty} · ${esc(chk.stat_name)})</span>`
@@ -606,7 +710,7 @@ function renderStreamingBubblesHtml(sess) {
         <div class="msg-speaker">
           ${avatarHtml}
           <span>${esc(sess.character_name)}</span>
-          <span class="tag green">⚡ ${esc(st.model || "API")} 生成中</span>
+          ${engTag}
           ${checkBadge}
         </div>
       </div>
@@ -742,14 +846,22 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
   const text = overrideText !== null ? String(overrideText).trim() : (inp ? inp.value.trim() : "");
   if (!asSwipe && !text) return toast("请输入要发送的内容");
 
-  const prof = getActiveApiProfile();
-  if (!prof || !prof.model) {
+  const useAgyDirect = !isApiMode() && typeof isAgyDirectActive === "function" && isAgyDirectActive();
+  const agyInfo = useAgyDirect ? (DATA?.agy_cli || {}) : null;
+  const prof = useAgyDirect ? null : getActiveApiProfile();
+  if (!useAgyDirect && (!prof || !prof.model)) {
     toast("请先在「🔌 API 接入」配置模型与密钥");
     switchTab("api");
     return;
   }
 
-  if (inp && overrideText === null) inp.value = "";
+  const sendingSid = String(sess.id || "");
+  const fromInput = (overrideText === null);
+  let turnDone = false;
+  if (fromInput && !asSwipe && text && window._agyDraft) {
+    window._agyDraft.save(sendingSid, text);
+  }
+  if (inp && fromInput) inp.value = "";
   const guidedInstruction = (window.StNativeUI && typeof window.StNativeUI.consumeGuidedText === "function")
     ? window.StNativeUI.consumeGuidedText()
     : "";
@@ -767,7 +879,8 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
     partialChoice: "",
     choicesComplete: false,
     diceCheck: null,
-    model: prof.model,
+    model: useAgyDirect ? (agyInfo.model || "Antigravity") : prof.model,
+    engine: useAgyDirect ? "agy_cli" : "api",
     asSwipe: Boolean(asSwipe),
   };
 
@@ -776,16 +889,28 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
   const vb = document.getElementById("viewBody");
   if (vb) vb.scrollTop = vb.scrollHeight;
 
-  try {
-    await streamSsePost(
-      "/api/llm/chat_stream",
-      {
+  const streamEndpoint = useAgyDirect ? "/api/agy_cli/chat_stream" : "/api/llm/chat_stream";
+  const streamBody = useAgyDirect
+    ? {
+        message: text,
+        as_swipe: Boolean(asSwipe),
+        model: agyInfo.model || "",
+        effort: agyInfo.effort || "",
+        length_mode: API_LENGTH_MODE || "",
+        guided_instruction: guidedInstruction,
+      }
+    : {
         message: text,
         as_swipe: Boolean(asSwipe),
         profile_id: prof.id,
         length_mode: API_LENGTH_MODE || "",
         guided_instruction: guidedInstruction,
-      },
+      };
+
+  try {
+    await streamSsePost(
+      streamEndpoint,
+      streamBody,
       ev => {
         if (ev.type === "dice") {
           API_STREAM_STATE.diceCheck = ev.check;
@@ -815,6 +940,8 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
           }
           throw new Error(ev.error || "API 生成出错");
         } else if (ev.type === "done") {
+          turnDone = true;
+          if (fromInput && window._agyDraft) window._agyDraft.clear(sendingSid);
           API_RESCUED_DRAFT = null;
           _updateStreamingBubbleDom("flush");
           const u = ev.usage || {};
@@ -839,12 +966,36 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
       },
       API_ABORT_CTRL.signal
     );
+    if (turnDone && fromInput && window._agyDraft) {
+      window._agyDraft.clear(sendingSid);
+    } else if (!turnDone && !asSwipe && text) {
+      // Stream ended without a server-confirmed done event -> restore draft safely
+      API_FAILED_DRAFT = text;
+      if (fromInput && window._agyDraft) window._agyDraft.save(sendingSid, text);
+    }
   } catch (err) {
+    const gotAnyBody = Boolean(API_STREAM_STATE && String(API_STREAM_STATE.text || "").trim());
     if (err && err.name === "AbortError") {
-      toast("已停止生成");
+      if (!gotAnyBody && !asSwipe && text) {
+        API_FAILED_DRAFT = text;
+        if (fromInput && window._agyDraft) window._agyDraft.save(sendingSid, text);
+        toast("已停止生成，刚才的输入已放回输入框");
+      } else {
+        if (fromInput && window._agyDraft) window._agyDraft.clear(sendingSid);
+        toast("已停止生成");
+      }
     } else {
-      toast("API 调用失败：" + (err?.message || String(err)));
-      if (!asSwipe && text) API_FAILED_DRAFT = text;
+      if (!asSwipe && text) {
+        API_FAILED_DRAFT = text;
+        if (fromInput && window._agyDraft) window._agyDraft.save(sendingSid, text);
+      }
+      const errText = String(err?.message || err || "");
+      const activeProfNow = getActiveApiProfile();
+      if (activeProfNow && activeProfNow.is_trial && /(额度|用完|429|限流|暂停|维护|体积|KB)/i.test(errText)) {
+        toast("🎁 公益试玩提示：" + errText + "（可去「🔌 API 接入」30 秒领自己的免费 Key）");
+      } else {
+        toast("API 调用失败（已自动保留输入草稿）：" + errText);
+      }
     }
   } finally {
     if (_API_RAF_ID !== null) {
@@ -893,6 +1044,55 @@ function renderApiSettings() {
         </div>
       </div>
 
+      ${(() => {
+        const trialProf = profiles.find(p => p.is_trial || p.id === "agy_free_trial");
+        const hasBuiltInTrial = Boolean(cfg.trial_proxy_configured || (trialProf && trialProf.base_url));
+        const trialAct = Boolean(trialProf && trialProf.id === cfg.active_profile);
+        return `
+          <div class="panel-box" style="border-color:var(--badge-green-bd);background:var(--bg-card);">
+            <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:12px;">
+              <div style="flex:1 1 320px;min-width:0;">
+                <div style="font-size:14.5px;font-weight:700;margin-bottom:4px;color:var(--text-strong);">
+                  🎁 零元免费开玩 · 30 秒领免费 API Key
+                </div>
+                <div style="font-size:12px;color:var(--text-muted);line-height:1.6;">
+                  ${hasBuiltInTrial
+                    ? "已就绪免填 Key 的公益限流试玩通道；如需长局无限畅玩或蒸馏小说，推荐下方一键填好官方免费模型模板，粘贴个人免费 Key 即可永久畅玩。"
+                    : "不想花钱也能立刻体验满血 API 模式！下方均为官方提供免费额度的正规渠道，点一下自动填好接口与免费模型名，去官网免费领个 Key 粘进去就能直接开聊~"}
+                </div>
+              </div>
+              ${hasBuiltInTrial ? `
+                <div style="display:flex;gap:8px;align-items:center;flex-shrink:0;">
+                  <button class="btn ${trialAct ? "" : "primary"}" type="button" onclick="activateCommunityTrialProfile()">
+                    ${trialAct ? "✅ 公益免费试玩运行中" : "🚀 一键开启公益免费试玩"}
+                  </button>
+                </div>
+              ` : ""}
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:10px;padding-top:10px;border-top:1px dashed var(--border);">
+              <button class="btn sm" type="button" onclick="openFreeKeyPresetModal('zhipu_free')">⚡ 智谱免费版 (glm-4-flash)</button>
+              <button class="btn sm" type="button" onclick="openFreeKeyPresetModal('siliconflow_free')">⚡ 硅基流动免费模型 (Qwen2.5-7B)</button>
+              <button class="btn sm" type="button" onclick="openFreeKeyPresetModal('gemini_free')">⚡ Google Gemini 免费层</button>
+              <span style="font-size:11.5px;color:var(--text-muted);margin-left:auto;">
+                官方领 Key：<a href="https://open.bigmodel.cn/" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">智谱</a> ·
+                <a href="https://cloud.siliconflow.cn/" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">硅基流动</a> ·
+                <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener noreferrer" style="color:var(--accent);">AI Studio</a>
+              </span>
+            </div>
+            ${!hasBuiltInTrial ? `
+              <details style="margin-top:8px;font-size:12px;color:var(--text-muted);">
+                <summary style="cursor:pointer;user-select:none;color:var(--text-body);">🔗 已有社区 / 自建 Cloudflare 公益代理地址？点此免 Key 一键接入</summary>
+                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:8px;">
+                  <input id="trialProxyUrlInput" type="text" placeholder="粘贴公益代理地址，例如 https://xxx.workers.dev/v1" style="flex:1 1 240px;min-width:200px;padding:6px 10px;font-size:12px;" />
+                  <button class="btn sm primary" type="button" onclick="activateCommunityTrialProfile(document.getElementById('trialProxyUrlInput')?.value)">🔗 免 Key 接入</button>
+                </div>
+                <div style="font-size:11px;color:var(--text-dim);margin-top:4px;">自建免费公益代理脚本与 3 分钟部署教程位于 <code>tools/cf_trial_proxy/</code></div>
+              </details>
+            ` : ""}
+          </div>
+        `;
+      })()}
+
       <div class="panel-box" style="border-color:rgba(234,185,109,0.42);">
         <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;">
           <div>
@@ -927,7 +1127,7 @@ function renderApiSettings() {
                 <div style="font-size:12px;color:var(--text-body);display:flex;flex-direction:column;gap:4px;">
                   <div><span style="color:var(--text-muted);">接口地址：</span><code style="font-size:11.5px;color:var(--text-code);word-break:break-all;">${esc(p.base_url)}</code></div>
                   <div><span style="color:var(--text-muted);">模型名称：</span><strong style="color:var(--text-strong);">${esc(p.model)}</strong></div>
-                  <div><span style="color:var(--text-muted);">API Key：</span>${p.has_key ? `<span class="tag green">✓ ${esc(p.api_key_masked)}</span>` : `<span class="tag gold">未填写</span>`}</div>
+                  <div><span style="color:var(--text-muted);">API Key：</span>${p.is_trial ? `<span class="tag green">🎁 免填 Key · 公益限流</span>` : (p.has_key ? `<span class="tag green">✓ ${esc(p.api_key_masked)}</span>` : `<span class="tag gold">未填写</span>`)}</div>
                   <div style="color:var(--text-muted);font-size:11.5px;">Temp ${p.temperature}${p.min_p != null ? ` · MinP ${p.min_p}` : ""}${p.frequency_penalty != null ? ` · Freq ${p.frequency_penalty}` : ""}${p.presence_penalty != null ? ` · Pres ${p.presence_penalty}` : ""} · MaxTokens ${p.max_tokens} · 上下文 ${p.context_turns} 轮${p.reasoning_effort ? ` · 思考:${esc(p.reasoning_effort)}` : ""} · ${p.enable_meta_sync ? "自动状态同步✓" : "纯文本模式"}</div>
                 </div>
                 <div style="display:flex;gap:6px;margin-top:auto;padding-top:6px;flex-wrap:wrap;">

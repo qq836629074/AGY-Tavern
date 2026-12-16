@@ -85,9 +85,9 @@
             </div>
           </div>
           <div class="ob-pills">
-            <span>✨ 一句话 AI 开局</span>
+            <span>📖 极简阅读穿书</span>
+            <span>🎨 创意工坊</span>
             <span>🎮 Galgame 舞台</span>
-            <span>📚 小说当主角</span>
             <span>🌳 随时回溯分叉</span>
             <span>🧭 人物好感图鉴</span>
           </div>
@@ -118,9 +118,9 @@
         title: "第二步：3 种最爽的开局方式",
         html: `
           <ul class="ob-list">
-            <li><strong>✨ 一句话让 AI 帮你开局</strong>：进「📜 剧本库」或「🪪 角色卡库」，顶部直接输入想玩的动漫、游戏、小说或脑洞，点<strong>「🚀 生成并直接开局」</strong>就能立刻进戏！</li>
-            <li><strong>📚 丢进整本小说当主角</strong>：在「📚 小说工坊」导入你喜欢的小说文件，不用漫长等待，直接按章节边玩边演。</li>
-            <li><strong>🎭 选现成剧本或角色卡</strong>：点内置剧本、或直接导入网上找的角色卡，挑好开场白点「▶ 开局」就能玩。</li>
+            <li><strong>🎨 逛创意工坊一键装剧本</strong>：进「🎨 创意工坊」直接挑现成精品剧本或角色包一键安装，省心直接开演。</li>
+            <li><strong>📖 极简阅读版看书穿书</strong>：点左侧主打的<strong>「📖 极简阅读版」</strong>（手机端默认首页），边看本地小说边随时从任意章一键穿书当主角！</li>
+            <li><strong>✨ 一句话让 AI 帮你开局</strong>：进「📜 剧本库」或「🪪 角色卡库」，输入想玩的动漫、游戏或脑洞，点<strong>「🚀 生成并直接开局」</strong>立刻进戏。</li>
           </ul>
         `,
       },
@@ -161,10 +161,10 @@
             title: "最后一步：手机端这样用最顺手 📱",
             html: `
               <ul class="ob-list">
-                <li><strong>左上角 ☰</strong>：随时滑出主菜单，切换剧场、剧本库、角色卡库、小说工坊与设置。</li>
-                <li><strong>右上角 🧭</strong>：在剧场中随时滑出右侧面板，查看角色好感、背包物品和当前幕目标。</li>
-                <li><strong>横屏更好看</strong>：开启「🎮 Galgame」后把手机横过来点全屏，立绘和台词框比例就像掌机一样舒服！</li>
-                <li><strong>新版本更新</strong>：以后收到更新提示，在设置里直接下载新版安装包覆盖安装即可，本地存档会 100% 保留。</li>
+                <li><strong>📖 极简书架与完整版切换</strong>：手机端默认直达极简阅读书架，随时点右上角 <strong>⚙️ 完整版</strong> 切来配密钥或逛创意工坊，也可在左侧菜单随时切回「📖 极简阅读版」。</li>
+                <li><strong>上下拉手全屏看剧</strong>：剧场页正中央的 <strong>▴ 收起顶栏 / ▾ 收起输入栏</strong> 拉手可一键清场；输入栏左侧 <strong>▴</strong> 展开快捷指令与模型。</li>
+                <li><strong>🧰 扩展与萌宠召唤</strong>：在左侧菜单底部的「🧰 扩展与联机工具」里可随时开启手机伴侣或召唤可爱浮动萌宠（默认隐藏不挡屏）。</li>
+                <li><strong>横屏掌机体验</strong>：开启「🎮 Galgame」后横屏全屏，立绘和台词框比例就像掌机一样舒服！</li>
               </ul>
               <div class="ob-callout ok">🎉 全部掌握啦！以后随时可以打开左上角菜单点 <strong>?</strong> 重看教程。</div>
             `,

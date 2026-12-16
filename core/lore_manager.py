@@ -461,10 +461,10 @@ def create_lorebook(
         if mount_to_session:
             sess = _get_active_or_target_session(store, session_id)
             if sess is not None:
-                cur = [str(x) for x in (sess.get("lorebooks") or []) if str(x).strip()]
+                cur = [str(x) for x in (sess.get("lorebook_ids") or []) if str(x).strip()]
                 if book_id not in cur:
                     cur.append(book_id)
-                    sess["lorebooks"] = cur
+                    sess["lorebook_ids"] = cur
                     store.save_session(sess)
                 mounted = True
 

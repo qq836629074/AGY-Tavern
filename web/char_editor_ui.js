@@ -25,55 +25,61 @@
     st.id = "agyCharEditorStyles";
     st.textContent = `
       .agy-ce-backdrop {
-        position: fixed; inset: 0; z-index: 9500;
-        background: rgba(6, 9, 18, 0.72); backdrop-filter: blur(8px);
-        display: none; align-items: center; justify-content: center; padding: 14px;
+        position: fixed; inset: 0; z-index: var(--z-modal-ext, 1460);
+        background: var(--bg-backdrop); backdrop-filter: blur(6px);
+        display: none; align-items: center; justify-content: center; padding: 16px;
       }
       .agy-ce-backdrop.open { display: flex; }
       .agy-ce-dialog {
         width: min(860px, 96vw); max-height: 90vh;
-        background: var(--bg-panel, #161822); border: 1px solid var(--border, rgba(255,255,255,0.12));
-        border-radius: 16px; display: flex; flex-direction: column; overflow: hidden;
-        box-shadow: 0 24px 64px rgba(0, 0, 0, 0.52);
+        background: var(--bg-elev); color: var(--text);
+        border: 1px solid var(--border-strong);
+        border-radius: var(--radius-modal, 18px); display: flex; flex-direction: column; overflow: hidden;
+        box-shadow: var(--shadow-modal);
       }
       .agy-ce-head {
-        padding: 14px 18px; border-bottom: 1px solid var(--border, rgba(255,255,255,0.1));
+        min-height: 54px; padding: 14px 20px; border-bottom: 1px solid var(--border);
+        background: var(--bg-card);
         display: flex; align-items: center; justify-content: space-between; gap: 10px;
       }
       .agy-ce-body {
-        padding: 16px 18px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 12px;
+        padding: 16px 20px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 12px;
       }
       .agy-ce-foot {
-        padding: 12px 18px; border-top: 1px solid var(--border, rgba(255,255,255,0.1));
+        padding: 12px 20px; border-top: 1px solid var(--border);
+        background: var(--bg-card);
         display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
       }
       .agy-ce-grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-      @media (max-width: 680px) { .agy-ce-grid2 { grid-template-columns: 1fr; } }
+      @media (max-width: 768px) { .agy-ce-grid2 { grid-template-columns: 1fr; } }
       .agy-ce-field { display: flex; flex-direction: column; gap: 5px; }
       .agy-ce-field label {
-        font-size: 12px; font-weight: 600; color: var(--text-muted, #9aa4b8);
+        font-size: 12px; font-weight: 600; color: var(--text-muted);
         display: flex; align-items: center; justify-content: space-between; gap: 8px;
       }
       .agy-ce-field input, .agy-ce-field textarea {
         width: 100%; box-sizing: border-box;
-        background: var(--bg-sub, rgba(255,255,255,0.04)); color: var(--text-main, #eef2ff);
-        border: 1px solid var(--border, rgba(255,255,255,0.14)); border-radius: 10px;
-        padding: 9px 11px; font-size: 13px; line-height: 1.55; font-family: inherit;
+        background: var(--bg-input, var(--bg-sub)); color: var(--text);
+        border: 1px solid var(--border); border-radius: var(--radius-input, 12px);
+        padding: 9px 12px; font-size: 13px; line-height: 1.55; font-family: inherit;
+      }
+      .agy-ce-field input:focus, .agy-ce-field textarea:focus {
+        border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); outline: none;
       }
       .agy-ce-field textarea { resize: vertical; min-height: 76px; }
       .agy-ce-alt-card {
-        border: 1px solid var(--border, rgba(255,255,255,0.12)); border-radius: 10px;
-        padding: 10px; background: rgba(255,255,255,0.02); display: flex; flex-direction: column; gap: 6px;
+        border: 1px solid var(--border); border-radius: 12px;
+        padding: 10px; background: var(--bg-surface-soft); display: flex; flex-direction: column; gap: 6px;
       }
       .agy-gp-list { display: flex; flex-direction: column; gap: 10px; }
       .agy-gp-card {
-        border: 1px solid var(--border, rgba(255,255,255,0.12)); border-radius: 12px;
-        padding: 12px 14px; background: var(--bg-sub, rgba(255,255,255,0.03));
+        border: 1px solid var(--border); border-radius: 13px;
+        padding: 12px 14px; background: var(--bg-card);
         transition: border-color 0.16s, background 0.16s;
       }
-      .agy-gp-card:hover { border-color: var(--accent, #7c5cff); background: rgba(124,92,255,0.08); }
+      .agy-gp-card:hover { border-color: var(--accent); background: var(--accent-soft); }
       .agy-gp-prose {
-        font-size: 13px; line-height: 1.65; color: var(--text-body, #d7deee);
+        font-size: 13px; line-height: 1.65; color: var(--text-body);
         white-space: pre-wrap; max-height: 220px; overflow-y: auto; margin: 8px 0 10px;
       }
     `;
@@ -375,8 +381,8 @@
         </div>
         <div class="agy-gp-prose">${_esc(String(txt || "").trim() || "（空开场白）")}</div>
         <div style="display:flex;justify-content:flex-end;gap:8px;">
-          <button type="button" class="btn sm" onclick="window.CharEditorUI._selectOnly('${_esc(charId)}', ${idx})">仅选中此条</button>
-          <button type="button" class="btn sm primary" onclick="window.CharEditorUI._launchGreeting('${_esc(charId)}', ${idx})">▶ 以此开场白直接开局</button>
+          <button type="button" class="btn sm" onclick="window.CharEditorUI._selectOnly('${typeof escJs === "function" ? escJs(charId) : _esc(charId)}', ${idx})">仅选中此条</button>
+          <button type="button" class="btn sm primary" onclick="window.CharEditorUI._launchGreeting('${typeof escJs === "function" ? escJs(charId) : _esc(charId)}', ${idx})">▶ 以此开场白直接开局</button>
         </div>
       </div>
     `).join("");

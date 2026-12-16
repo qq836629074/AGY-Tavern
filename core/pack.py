@@ -374,8 +374,25 @@ def export_world_pack(store: TavernStore, scenario_id: str) -> tuple[str, bytes]
     Strictly excludes raw novel source texts (`data/novels/`), personal sessions, and API keys.
     """
     sc = dict(store.get_scenario(scenario_id))
-    # Strip any local novel absolute/relative source path pointers if needed; keep clean scenario JSON
-    sc.pop("source_novel_id", None)
+    # Strip local novel IDs & cached source text; preserve/emit lightweight BYOB book_binding hint
+    src_nid = str(sc.pop("source_novel_id", "") or sc.pop("source_novel", "") or "").strip()
+    sc.pop("source_novel", None)
+    sc.pop("cached_raw_chapters", None)
+    if src_nid or sc.get("direct_read_mode"):
+        rec_title = ""
+        if src_nid:
+            nm = store.data_dir / "novels" / src_nid / "manifest.json"
+            if nm.is_file():
+                try:
+                    rec_title = str(json.loads(nm.read_text(encoding="utf-8")).get("title") or "").strip()
+                except Exception:
+                    rec_title = ""
+        existing_bb = sc.get("book_binding") if isinstance(sc.get("book_binding"), dict) else {}
+        sc["book_binding"] = {
+            "recommended_book_title": rec_title or str(existing_bb.get("recommended_book_title") or sc.get("name") or "").strip(),
+            "direct_read_supported": True,
+            "note": str(existing_bb.get("note") or "仅含蒸馏骨架，不含原著正文；玩家可在本地小说工坊导入自有原著并一键挂载。"),
+        }
 
     char_ids: list[str] = []
     rec_char = str(sc.get("recommended_char") or "").strip()

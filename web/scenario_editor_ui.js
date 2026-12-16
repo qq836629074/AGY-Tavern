@@ -39,32 +39,33 @@
     var st = document.createElement("style");
     st.id = STYLE_ID;
     st.textContent = [
-      ".sce-backdrop{position:fixed;inset:0;z-index:1180;background:rgba(7,9,19,0.72);backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;padding:18px;}",
+      ".sce-backdrop{position:fixed;inset:0;z-index:var(--z-modal,1450);background:var(--bg-backdrop);backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;padding:16px;}",
       ".sce-backdrop.open{display:flex;}",
-      ".sce-dialog{width:min(940px,96vw);max-height:90vh;display:flex;flex-direction:column;background:var(--bg-elev,#181c30);color:var(--text,#ececf6);border:1px solid var(--border-strong,rgba(154,146,224,0.28));border-radius:16px;box-shadow:0 22px 64px rgba(0,0,0,0.52);overflow:hidden;}",
-      ".sce-head{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;border-bottom:1px solid var(--border,rgba(255,255,255,0.08));background:var(--bg-sub,rgba(0,0,0,0.16));}",
-      ".sce-title{font-size:16px;font-weight:700;display:flex;align-items:center;gap:8px;}",
-      ".sce-body{padding:16px 18px;overflow-y:auto;display:flex;flex-direction:column;gap:14px;}",
-      ".sce-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:12px 18px;border-top:1px solid var(--border,rgba(255,255,255,0.08));background:var(--bg-sub,rgba(0,0,0,0.16));}",
+      ".sce-dialog{width:min(940px,96vw);max-height:90vh;display:flex;flex-direction:column;background:var(--bg-elev);color:var(--text);border:1px solid var(--border-strong);border-radius:var(--radius-modal,18px);box-shadow:var(--shadow-modal);overflow:hidden;}",
+      ".sce-head{min-height:54px;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 20px;border-bottom:1px solid var(--border);background:var(--bg-card);}",
+      ".sce-title{font-size:15.5px;font-weight:700;display:flex;align-items:center;gap:8px;color:var(--text-strong);}",
+      ".sce-body{padding:16px 20px;overflow-y:auto;display:flex;flex-direction:column;gap:14px;}",
+      ".sce-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:12px 20px;border-top:1px solid var(--border);background:var(--bg-card);}",
       ".sce-grid-2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;}",
       ".sce-grid-3{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;}",
-      "@media (max-width:720px){.sce-grid-2,.sce-grid-3{grid-template-columns:1fr;}}",
+      "@media (max-width:768px){.sce-grid-2,.sce-grid-3{grid-template-columns:1fr;}}",
       ".sce-field{display:flex;flex-direction:column;gap:4px;}",
-      ".sce-field label{font-size:11.5px;font-weight:600;color:var(--text-muted,#989cb8);}",
-      ".sce-field input,.sce-field textarea,.sce-field select{width:100%;box-sizing:border-box;background:var(--bg-sub,#121526);color:var(--text,#ececf6);border:1px solid var(--border,rgba(255,255,255,0.12));border-radius:8px;padding:7px 10px;font-size:12.5px;font-family:inherit;}",
+      ".sce-field label{font-size:11.5px;font-weight:600;color:var(--text-muted);}",
+      ".sce-field input,.sce-field textarea,.sce-field select{width:100%;box-sizing:border-box;background:var(--bg-input,var(--bg-sub));color:var(--text);border:1px solid var(--border);border-radius:var(--radius-input,12px);padding:8px 12px;font-size:12.5px;font-family:inherit;}",
+      ".sce-field input:focus,.sce-field textarea:focus,.sce-field select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px var(--accent-soft);}",
       ".sce-field textarea{resize:vertical;line-height:1.55;}",
-      ".sce-section{background:var(--bg-sub,rgba(0,0,0,0.14));border:1px solid var(--border,rgba(255,255,255,0.08));border-radius:12px;padding:12px 14px;display:flex;flex-direction:column;gap:10px;}",
+      ".sce-section{background:var(--bg-card);border:1px solid var(--border);border-radius:14px;padding:12px 14px;display:flex;flex-direction:column;gap:10px;}",
       ".sce-sec-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}",
-      ".sce-sec-title{font-size:13px;font-weight:700;color:var(--accent,#9b87f5);display:flex;align-items:center;gap:6px;}",
+      ".sce-sec-title{font-size:13px;font-weight:700;color:var(--accent);display:flex;align-items:center;gap:6px;}",
       ".sce-act-list{display:flex;flex-direction:column;gap:10px;}",
-      ".sce-act-card{background:var(--bg-elev,#181c30);border:1px solid var(--border,rgba(255,255,255,0.1));border-radius:10px;padding:11px 12px;display:flex;flex-direction:column;gap:8px;}",
+      ".sce-act-card{background:var(--bg-elev);border:1px solid var(--border);border-radius:12px;padding:11px 12px;display:flex;flex-direction:column;gap:8px;}",
       ".sce-act-top{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}",
-      ".sce-act-badge{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;color:var(--gold,#eab96d);}",
+      ".sce-act-badge{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:700;color:var(--gold);}",
       ".sce-act-btns{display:flex;align-items:center;gap:4px;flex-wrap:wrap;}",
       ".sce-rule-row{display:flex;align-items:center;gap:6px;}",
-      ".sce-rule-row input{flex:1;min-width:0;background:var(--bg-elev,#181c30);color:var(--text,#ececf6);border:1px solid var(--border,rgba(255,255,255,0.12));border-radius:8px;padding:6px 9px;font-size:12.5px;}",
-      ".sce-view-kv{font-size:12.5px;line-height:1.6;color:var(--text-body,#d8daec);white-space:pre-wrap;}",
-      ".sce-sync-lbl{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted,#989cb8);cursor:pointer;user-select:none;}",
+      ".sce-rule-row input{flex:1;min-width:0;background:var(--bg-input,var(--bg-elev));color:var(--text);border:1px solid var(--border);border-radius:var(--radius-input,12px);padding:7px 11px;font-size:12.5px;}",
+      ".sce-view-kv{font-size:12.5px;line-height:1.6;color:var(--text-body);white-space:pre-wrap;}",
+      ".sce-sync-lbl{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted);cursor:pointer;user-select:none;}",
     ].join("\n");
     document.head.appendChild(st);
   }
@@ -83,11 +84,34 @@
     return el;
   }
 
+  function _formatSourceChapters(arr) {
+    if (!Array.isArray(arr) || !arr.length) return "";
+    var nums = arr.map(function (x) { return parseInt(x, 10); }).filter(function (n) { return !isNaN(n) && n > 0; });
+    if (!nums.length) return "";
+    nums.sort(function (a, b) { return a - b; });
+    var uniq = [];
+    for (var i = 0; i < nums.length; i++) {
+      if (i === 0 || nums[i] !== nums[i - 1]) uniq.push(nums[i]);
+    }
+    var ranges = [];
+    var s = uniq[0], p = uniq[0];
+    for (var j = 1; j < uniq.length; j++) {
+      if (uniq[j] === p + 1) {
+        p = uniq[j];
+      } else {
+        ranges.push(s === p ? String(s) : (s + "-" + p));
+        s = p = uniq[j];
+      }
+    }
+    ranges.push(s === p ? String(s) : (s + "-" + p));
+    return ranges.join(", ");
+  }
+
   function _cloneScenarioDraft(raw) {
     var src = raw || {};
     var acts = Array.isArray(src.acts) && src.acts.length
       ? src.acts.map(function (a, i) {
-          if (typeof a === "string") return { id: "act" + (i + 1), title: a, goal: a, hints: "", location: "", time: "", opening: "" };
+          if (typeof a === "string") return { id: "act" + (i + 1), title: a, goal: a, hints: "", location: "", time: "", opening: "", chapter_range_text: "" };
           return {
             id: String(a.id || ("act" + (i + 1))),
             title: String(a.title || ("第" + (i + 1) + "幕")),
@@ -96,15 +120,22 @@
             location: String(a.location || ""),
             time: String(a.time || ""),
             opening: String(a.opening || ""),
+            chapter_range_text: _formatSourceChapters(a.source_chapters),
+            key_beats: Array.isArray(a.key_beats) ? a.key_beats.slice() : undefined,
+            ending_condition: a.ending_condition != null ? String(a.ending_condition) : undefined,
+            butterfly_notes: a.butterfly_notes != null ? String(a.butterfly_notes) : undefined,
+            micro_distilled: Boolean(a.micro_distilled),
+            initial_choices: Array.isArray(a.initial_choices) ? a.initial_choices.slice() : undefined,
             status: String(a.status || (i === 0 ? "active" : "pending")),
           };
         })
-      : [{ id: "act1", title: "第一幕 · 序章", goal: "展开主线故事", hints: "", location: "", time: "", opening: "", status: "active" }];
+      : [{ id: "act1", title: "第一幕 · 序章", goal: "展开主线故事", hints: "", location: "", time: "", opening: "", chapter_range_text: "", status: "active" }];
 
     var rules = Array.isArray(src.director_rules)
       ? src.director_rules.map(function (r) { return String(r || "").trim(); }).filter(Boolean)
       : [];
 
+    var effNovelId = String(src.source_novel_id || src.source_novel || "").trim();
     return {
       id: String(src.id || ""),
       name: String(src.name || ""),
@@ -112,6 +143,7 @@
       genre: String(src.genre || ""),
       category: String(src.category || "自定义"),
       recommended_char: String(src.recommended_char || ""),
+      source_novel_id: effNovelId,
       summary: String(src.summary || ""),
       opening: String(src.opening || ""),
       initial_choices: Array.isArray(src.initial_choices) ? src.initial_choices.slice() : [],
@@ -210,6 +242,8 @@
     if (ct !== null) STATE.draft.category = ct;
     var rc = val("sceRecChar");
     if (rc !== null) STATE.draft.recommended_char = rc;
+    var sn = val("sceSourceNovel");
+    if (sn !== null) STATE.draft.source_novel_id = sn;
     var sm = val("sceSummary");
     if (sm !== null) STATE.draft.summary = sm;
     var op = val("sceOpening");
@@ -239,6 +273,7 @@
       var fHints = card.querySelector(".sce-act-hints");
       var fLoc = card.querySelector(".sce-act-loc");
       var fTime = card.querySelector(".sce-act-time");
+      var fCh = card.querySelector(".sce-act-chapters");
       var fOpen = card.querySelector(".sce-act-opening");
       if (fId) act.id = fId.value.trim();
       if (fTitle) act.title = fTitle.value;
@@ -246,6 +281,7 @@
       if (fHints) act.hints = fHints.value;
       if (fLoc) act.location = fLoc.value;
       if (fTime) act.time = fTime.value;
+      if (fCh) act.chapter_range_text = fCh.value;
       if (fOpen) act.opening = fOpen.value;
     }
   }
@@ -280,6 +316,7 @@
       location: "",
       time: "",
       opening: "",
+      chapter_range_text: "",
       status: pos === 0 ? "active" : "pending",
     });
     _renderModal();
@@ -351,7 +388,7 @@
       return;
     }
     var cleanActs = d.acts.map(function (a, idx) {
-      return {
+      var obj = {
         id: String(a.id || ("act" + (idx + 1))).trim() || ("act" + (idx + 1)),
         title: String(a.title || ("第" + (idx + 1) + "幕")).trim() || ("第" + (idx + 1) + "幕"),
         goal: String(a.goal || "").trim(),
@@ -359,7 +396,14 @@
         location: String(a.location || "").trim(),
         time: String(a.time || "").trim(),
         opening: String(a.opening || "").trim(),
+        chapter_range_text: String(a.chapter_range_text || "").trim(),
       };
+      if (Array.isArray(a.key_beats) && a.key_beats.length) obj.key_beats = a.key_beats;
+      if (a.ending_condition) obj.ending_condition = a.ending_condition;
+      if (a.butterfly_notes) obj.butterfly_notes = a.butterfly_notes;
+      if (a.micro_distilled) obj.micro_distilled = true;
+      if (Array.isArray(a.initial_choices) && a.initial_choices.length) obj.initial_choices = a.initial_choices;
+      return obj;
     });
     var cleanRules = (d.director_rules || []).map(function (r) { return String(r || "").trim(); }).filter(Boolean);
 
@@ -370,6 +414,7 @@
       genre: String(d.genre || "").trim(),
       category: String(d.category || "自定义").trim() || "自定义",
       recommended_char: String(d.recommended_char || "").trim(),
+      source_novel_id: String(d.source_novel_id || "").trim(),
       summary: String(d.summary || "").trim(),
       opening: String(d.opening || "").trim(),
       director_rules: cleanRules,
@@ -408,8 +453,11 @@
 
   function _renderViewBody(d) {
     var chars = (typeof DATA !== "undefined" && DATA && DATA.characters) ? DATA.characters : [];
+    var novels = (typeof DATA !== "undefined" && DATA && DATA.novels) ? DATA.novels : [];
     var recCharObj = chars.find(function (c) { return c.id === d.recommended_char; });
     var recCharName = recCharObj ? recCharObj.name : (d.recommended_char || "默认角色卡");
+    var boundNovelObj = d.source_novel_id ? novels.find(function (n) { return n.id === d.source_novel_id; }) : null;
+    var boundNovelName = boundNovelObj ? (boundNovelObj.title || boundNovelObj.id) : (d.source_novel_id || "");
 
     var rulesHtml = (d.director_rules && d.director_rules.length)
       ? '<ul style="margin:0;padding-left:18px;display:flex;flex-direction:column;gap:5px;font-size:12.5px;line-height:1.55;">' +
@@ -419,6 +467,7 @@
 
     var actsHtml = (d.acts || []).map(function (a, i) {
       var metaTags = [];
+      if (a.chapter_range_text) metaTags.push("📖 原著第 " + a.chapter_range_text + " 章");
       if (a.location) metaTags.push("📍 " + a.location);
       if (a.time) metaTags.push("🕒 " + a.time);
       return (
@@ -442,6 +491,7 @@
       (d.genre ? '<span class="tag">🏷️ 题材：' + _esc(d.genre) + "</span>" : "") +
       '    <span class="tag">🎭 领衔：' + _esc(recCharName) + "</span>" +
       '    <span class="tag">📖 共 ' + (d.acts || []).length + " 幕</span>" +
+      (boundNovelName ? '<span class="tag" style="background:var(--badge-green-bg);color:var(--badge-green-fg);border-color:var(--badge-green-bd);">📚 挂载原著：' + _esc(boundNovelName) + "</span>" : "") +
       "  </div>" +
       (d.summary ? '<div class="sce-view-kv">' + _esc(d.summary) + "</div>" : "") +
       (d.opening ? '<div class="sce-view-kv" style="border-top:1px solid var(--border);padding-top:8px;"><strong>🎬 剧本序幕开场白：</strong>\n' + _esc(d.opening) + "</div>" : "") +
@@ -459,10 +509,18 @@
 
   function _renderEditBody(d) {
     var chars = (typeof DATA !== "undefined" && DATA && DATA.characters) ? DATA.characters : [];
+    var novels = (typeof DATA !== "undefined" && DATA && DATA.novels) ? DATA.novels : [];
     var charOpts = '<option value="">（默认 / 当前角色卡）</option>' + chars.map(function (c) {
       var sel = c.id === d.recommended_char ? " selected" : "";
       return '<option value="' + _esc(c.id) + '"' + sel + ">" + _esc(c.name) + "</option>";
     }).join("");
+    var novelOpts = '<option value="">（不挂载原著 · 按纯剧本骨架运行）</option>' + novels.map(function (n) {
+      var sel = n.id === d.source_novel_id ? " selected" : "";
+      return '<option value="' + _esc(n.id) + '"' + sel + ">" + _esc(n.title || n.id) + (n.chapter_count ? "（" + n.chapter_count + " 章）" : "") + "</option>";
+    }).join("");
+    if (d.source_novel_id && !novels.some(function (n) { return n.id === d.source_novel_id; })) {
+      novelOpts += '<option value="' + _esc(d.source_novel_id) + '" selected>' + _esc(d.source_novel_id) + "（本机未找到该书）</option>";
+    }
 
     var rulesRows = (d.director_rules || []).map(function (rule, idx) {
       return (
@@ -496,9 +554,10 @@
         "  </div>" +
         '  <div class="sce-field"><label>🎯 本幕核心目标（Goal）</label><textarea class="sce-act-goal" rows="2" placeholder="本幕需要推进或达成的关键剧情目标…">' + _esc(a.goal) + "</textarea></div>" +
         '  <div class="sce-field"><label>💡 导演节拍与登场人物提示（Hints）</label><textarea class="sce-act-hints" rows="2" placeholder="关键名场面、反转线索、本幕首次登场人物提示…">' + _esc(a.hints) + "</textarea></div>" +
-        '  <div class="sce-grid-2">' +
+        '  <div class="sce-grid-3">' +
         '    <div class="sce-field"><label>📍 本幕主要地点（可选）</label><input class="sce-act-loc" type="text" value="' + _esc(a.location || "") + '" placeholder="如：切尔诺伯格 · 核心塔" /></div>' +
         '    <div class="sce-field"><label>🕒 本幕时间节点（可选）</label><input class="sce-act-time" type="text" value="' + _esc(a.time || "") + '" placeholder="如：第三日 · 破晓" /></div>' +
+        '    <div class="sce-field"><label>📖 对应原著章节（挂载原著时精准定位）</label><input class="sce-act-chapters" type="text" value="' + _esc(a.chapter_range_text || "") + '" placeholder="如：1-4 或 5（留空按标题识别）" /></div>' +
         "  </div>" +
         (showOpen
           ? '<div class="sce-field"><label>🎬 本幕专属开场描写（切入此幕时注入，可选）</label><textarea class="sce-act-opening" rows="3" placeholder="进入本幕时的环境与情境开场白…">' + _esc(a.opening || "") + "</textarea></div>"
@@ -519,6 +578,7 @@
       '    <div class="sce-field"><label>题材流派（Genre）</label><input id="sceGenre" type="text" value="' + _esc(d.genre) + '" placeholder="如：都市恋爱 / 奇幻冒险 / 悬疑科幻" /></div>' +
       '    <div class="sce-field"><label>领衔世界卡 / 角色卡</label><select id="sceRecChar">' + charOpts + "</select></div>" +
       "  </div>" +
+      '  <div class="sce-field"><label>📚 挂载本地原著（可选 · 任意剧本均可主动绑定本机小说工坊原著）</label><select id="sceSourceNovel">' + novelOpts + '</select><div style="font-size:11px;color:var(--text-muted);margin-top:2px;">挂载后，只要下方各幕填写了「对应原著章节」（如 1-4）或标题含「第1-4章」，游玩时即自动精准锚定/直读原著正文。</div></div>' +
       '  <div class="sce-field"><label>主线梗概（Summary）</label><textarea id="sceSummary" rows="2" placeholder="简述本剧本的故事脉络与玩家切入视角…">' + _esc(d.summary) + "</textarea></div>" +
       '  <div class="sce-field"><label>序幕开场白（Opening，可选）</label><textarea id="sceOpening" rows="3" placeholder="从第一幕开局时的沉浸式开场描写…">' + _esc(d.opening) + "</textarea></div>" +
       "</div>" +

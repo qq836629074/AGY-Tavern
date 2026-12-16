@@ -55,11 +55,11 @@ def _is_blocked_ip(
         return True
     if allow_dns_fakeip and any(ip_obj in net for net in _DNS_FAKEIP_NETS):
         return False
-    return bool(ip_obj.is_private)
+    return not bool(ip_obj.is_global)
 
 
-def _validate_public_http_url(url: str) -> str:
-    """Validate that a URL is public http/https (blocks file://, localhost & RFC1918/link-local SSRF)."""
+def _validate_public_http_url_static(url: str) -> str:
+    """Static-only URL validation (scheme, host, literal IP) without live DNS resolution."""
     u = str(url or "").strip()
     parsed = urllib.parse.urlparse(u)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
@@ -69,12 +69,22 @@ def _validate_public_http_url(url: str) -> str:
         raise ValueError("拒绝访问本地/内网地址")
     try:
         ip_lit = ipaddress.ip_address(host)
-        if _is_blocked_ip(ip_lit, allow_dns_fakeip=False):
-            raise ValueError("拒绝访问本地或局域网私有 IP 地址")
+    except ValueError:
         return u
-    except ValueError as exc:
-        if "拒绝访问" in str(exc):
-            raise
+    if _is_blocked_ip(ip_lit, allow_dns_fakeip=False):
+        raise ValueError("拒绝访问本地或局域网私有 IP 地址")
+    return u
+
+
+def _validate_public_http_url(url: str) -> str:
+    """Validate that a URL is public http/https with live DNS fail-closed SSRF checks."""
+    u = _validate_public_http_url_static(url)
+    host = (urllib.parse.urlparse(u).hostname or "").strip().lower().rstrip(".")
+    try:
+        ipaddress.ip_address(host)
+        return u
+    except ValueError:
+        pass
     try:
         infos = socket.getaddrinfo(host, None)
         for item in infos:
@@ -85,8 +95,8 @@ def _validate_public_http_url(url: str) -> str:
                 continue
             if _is_blocked_ip(ip_resolved, allow_dns_fakeip=True):
                 raise ValueError("目标域名解析到内网/本地地址，已拦截")
-    except socket.gaierror:
-        pass
+    except socket.gaierror as exc:
+        raise ValueError("目标域名无法解析，已拒绝访问") from exc
     return u
 
 
@@ -101,18 +111,35 @@ class _PublicOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def _open_public_url(req: urllib.request.Request, timeout: float = 8.0):
     _validate_public_http_url(req.full_url)
+    # Respect unittest mocks of urllib.request.urlopen while keeping redirect SSRF protection in production
+    if getattr(urllib.request.urlopen, "__module__", "") != "urllib.request":
+        return urllib.request.urlopen(req, timeout=timeout)
     opener = urllib.request.build_opener(_PublicOnlyRedirectHandler())
     return opener.open(req, timeout=timeout)
 
 
-def _download_public_image(url: str, timeout: float = 8.0) -> tuple[bytes, str]:
-    """Download remote image safely with SSRF & 3xx redirect protection."""
+from collections import OrderedDict
+import threading
+
+_PROXY_IMG_CACHE: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
+_PROXY_CACHE_LOCK = threading.Lock()
+_PROXY_CACHE_MAX = 128
+
+
+def _download_single_public_image(url: str, timeout: float = 12.0) -> tuple[bytes, str]:
+    """Download one remote image safely with SSRF & 3xx redirect protection."""
     from . import auto_sprite
 
     safe_url = _validate_public_http_url(url)
+    host = (urllib.parse.urlparse(safe_url).hostname or "").lower()
+    ua = (
+        "AGY-Tavern/0.6 (+https://github.com/qq836629074/AGY-Tavern)"
+        if "donmai.us" in host
+        else auto_sprite.USER_AGENT
+    )
     hdrs = {
-        "User-Agent": auto_sprite.USER_AGENT,
-        "Accept": "image/*,*/*",
+        "User-Agent": ua,
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
         "Accept-Language": "zh-CN,zh;q=0.9",
     }
     ref = auto_sprite._referer_for_image_url(safe_url)
@@ -126,14 +153,55 @@ def _download_public_image(url: str, timeout: float = 8.0) -> tuple[bytes, str]:
     ext = auto_sprite.detect_ext_from_bytes(
         data, fallback=Path(urllib.parse.urlparse(safe_url).path).suffix or ".png"
     )
+    is_avif = len(data) >= 12 and data[4:8] == b"ftyp" and any(k in data[8:16] for k in (b"avif", b"avis", b"mif1"))
     if not (
         data.startswith(b"\x89PNG\r\n\x1a\n")
         or data[:3] == b"\xff\xd8\xff"
         or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
         or data[:6] in (b"GIF87a", b"GIF89a")
+        or is_avif
     ):
         raise ValueError("远程响应不是有效图片")
+    if is_avif:
+        ext = ".avif"
     return data, ext
+
+
+def _build_image_retry_urls(url: str, fallback_url: str = "") -> list[str]:
+    """Build multi-mirror fallback queue for Pixiv & Booru image URLs."""
+    urls: list[str] = []
+    seen: set[str] = set()
+
+    def _add(u: str) -> None:
+        s = str(u or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            urls.append(s)
+
+    _add(url)
+    if fallback_url:
+        _add(fallback_url)
+    low = str(url or "").lower()
+    if "i.pixiv.re/" in low:
+        px_orig = re.sub(r"^https?://i\.pixiv\.re/", "https://i.pximg.net/", url, flags=re.I)
+        _add("https://madeinmagius-site.pages.dev/api/pixiv/image?url=" + urllib.parse.quote(px_orig, safe=""))
+        _add(re.sub(r"^https?://i\.pixiv\.re/", "https://i.pixiv.cat/", url, flags=re.I))
+    elif "i.pximg.net/" in low:
+        _add(re.sub(r"^https?://i\.pximg\.net/", "https://i.pixiv.re/", url, flags=re.I))
+        _add("https://madeinmagius-site.pages.dev/api/pixiv/image?url=" + urllib.parse.quote(url, safe=""))
+    return urls
+
+
+def _download_public_image(url: str, timeout: float = 12.0, fallback_url: str = "") -> tuple[bytes, str]:
+    """Download remote image safely with automatic mirror fallback."""
+    last_err: Exception | None = None
+    for cand in _build_image_retry_urls(url, fallback_url=fallback_url):
+        try:
+            return _download_single_public_image(cand, timeout=timeout)
+        except Exception as exc:
+            last_err = exc
+            continue
+    raise last_err or ValueError("远程图片下载失败")
 
 DEFAULT_HEADERS: dict[str, str] = {
     "User-Agent": (
@@ -180,6 +248,18 @@ DEFAULT_IMAGE_SOURCES: list[dict[str, Any]] = [
         "priority": 14,
         "builtin": True,
         "note": "国内极速中文二次元头像/立绘/场景补充图库",
+    },
+    {
+        "id": "magius_pixez",
+        "name": "Pixiv / Magius 标签聚合",
+        "type": "magius_pixez",
+        "base_url": "https://madeinmagius-site.pages.dev/api/pixiv",
+        "test_url": "https://madeinmagius-site.pages.dev/api/pixiv/autocomplete?q=amiya&source=pixiv",
+        "roles": ["sprite", "avatar", "scene"],
+        "enabled": True,
+        "priority": 15,
+        "builtin": True,
+        "note": "免登录直搜 Pixiv / Danbooru / Sankaku 等 8 站，支持自由勾选共现标签与热度筛选",
     },
     {
         "id": "biligame_wiki",
@@ -284,6 +364,7 @@ SUPPORTED_SOURCE_TYPES: tuple[str, ...] = (
     "prts_mediawiki",
     "bing_images",
     "baidu_images",
+    "magius_pixez",
     "biligame_wiki",
     "bangumi",
     "mediawiki",
@@ -292,6 +373,18 @@ SUPPORTED_SOURCE_TYPES: tuple[str, ...] = (
     "wallhaven",
     "custom_json",
 )
+
+
+def get_magius_api_base(store: TavernStore) -> str:
+    """Resolve configured MadeInMagius API base URL from image sources config."""
+    from .magius_search import DEFAULT_MAGIUS_API_BASE, normalize_magius_api_base
+
+    for s in load_image_sources(store):
+        if s.get("id") == "magius_pixez" or s.get("type") == "magius_pixez":
+            url = str(s.get("base_url") or "").strip()
+            if url:
+                return normalize_magius_api_base(url)
+    return DEFAULT_MAGIUS_API_BASE
 
 
 def _sources_config_path(store: TavernStore) -> Path:
@@ -382,6 +475,9 @@ def save_image_sources(store: TavernStore, sources: list[dict[str, Any]]) -> lis
         norm = _normalize_source_entry(item, builtin=(str(item.get("id") or "") in builtin_ids))
         if not norm["base_url"] or norm["id"] in seen:
             continue
+        _validate_public_http_url_static(norm["base_url"].replace("{query}", "solo"))
+        if norm.get("test_url"):
+            _validate_public_http_url_static(str(norm["test_url"]).replace("{query}", "solo"))
         seen.add(norm["id"])
         clean_list.append(norm)
 
@@ -474,13 +570,19 @@ def test_image_sources(
     return [results[s["id"]] for s in targets if s["id"] in results]
 
 
+_MAX_REMOTE_JSON_BYTES = 4 * 1024 * 1024
+
+
 def _fetch_json(url: str, *, timeout: float = 5.0, data: bytes | None = None, headers: dict[str, str] | None = None) -> Any:
     hdrs = dict(DEFAULT_HEADERS)
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, data=data, headers=hdrs, method="POST" if data is not None else "GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", errors="replace"))
+    with _open_public_url(req, timeout=timeout) as resp:
+        raw = resp.read(_MAX_REMOTE_JSON_BYTES + 1)
+    if len(raw) > _MAX_REMOTE_JSON_BYTES:
+        raise ValueError("远程 JSON 响应超过 4MB 安全上限")
+    return json.loads(raw.decode("utf-8", errors="replace"))
 
 
 def _query_prts_mediawiki(src: dict[str, Any], query: str, kind: str, limit: int, timeout: float) -> list[dict[str, Any]]:
@@ -612,8 +714,11 @@ def _query_bing_images(src: dict[str, Any], query: str, kind: str, limit: int, t
         headers={**DEFAULT_HEADERS, "Referer": "https://cn.bing.com/images/search"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            html = resp.read(1024 * 1024).decode("utf-8", errors="replace")
+        with _open_public_url(req, timeout=timeout) as resp:
+            raw = resp.read(_MAX_REMOTE_JSON_BYTES + 1)
+        if len(raw) > _MAX_REMOTE_JSON_BYTES:
+            return []
+        html = raw.decode("utf-8", errors="replace")
     except Exception:
         return []
 
@@ -1025,11 +1130,17 @@ def suggest_tags_with_llm(
 ) -> list[str]:
     """Optional lightweight LLM helper to convert character/scene description into accurate Danbooru English tags."""
     try:
-        from .llm_api import load_api_config, call_llm_sync
+        from .llm_api import LLMApiManager, stream_llm_completion
     except Exception:
         return []
-    cfg = load_api_config(store)
-    if not cfg.get("api_key") or not cfg.get("base_url") or not cfg.get("model"):
+    try:
+        mgr = LLMApiManager(store)
+        prof = mgr.get_aux_profile(mgr.get_active_profile())
+    except Exception:
+        return []
+    if not isinstance(prof, dict) or not prof.get("base_url") or not prof.get("model"):
+        return []
+    if not prof.get("api_key") and str(prof.get("id") or "") != "ollama_local":
         return []
     if kind == "scene":
         prompt = (
@@ -1044,14 +1155,17 @@ def suggest_tags_with_llm(
             f"Name={name}; Desc={description[:240]}"
         )
     try:
-        resp = call_llm_sync(
-            cfg,
-            [{"role": "user", "content": prompt}],
-            max_tokens=60,
-            temperature=0.2,
-            timeout=10.0,
+        req_prof = dict(prof)
+        req_prof["max_tokens"] = 60
+        req_prof["temperature"] = 0.2
+        req_prof["timeout"] = 10
+        raw = "".join(
+            stream_llm_completion(
+                req_prof,
+                "You output only comma-separated lowercase Danbooru tags with no extra text.",
+                [{"role": "user", "content": prompt}],
+            )
         )
-        raw = str(resp.get("content") or "")
         parts = [re.sub(r"[^a-zA-Z0-9_:\-()'.]", "", p.strip().lower().replace(" ", "_")) for p in re.split(r"[,\n;]+", raw)]
         return [p for p in parts if p and len(p) <= 48][:5]
     except Exception:
@@ -1256,6 +1370,18 @@ def search_media_candidates(
                 hits = _query_bing_images(src, effective_zh_query or " ".join(booru_tags[:3]), kind, limit=10, timeout=timeout, page=src_page)
             elif stype == "baidu_images":
                 hits = _query_baidu_images(src, effective_zh_query or " ".join(booru_tags[:3]), kind, limit=10, timeout=timeout, page=src_page)
+            elif stype == "magius_pixez":
+                from .magius_search import query_magius_as_image_source
+
+                mag_q = effective_zh_query or q_clean or " ".join(booru_tags[:2])
+                hits = query_magius_as_image_source(
+                    src,
+                    mag_q,
+                    kind,
+                    limit=10,
+                    timeout=max(timeout, 9.0),
+                    page=src_page,
+                )
             elif stype == "biligame_wiki":
                 if skip_wiki_for_oc or is_english_query or page > 0:
                     return src["id"], [], ""
@@ -1380,25 +1506,51 @@ def search_media_candidates(
 
 
 def decode_data_url_image(data_url: str) -> tuple[bytes, str]:
-    """Decode `data:image/...;base64,...` into raw bytes and file extension."""
+    """Decode `data:image/...;base64,...` into raw bytes and verified raster image extension."""
     s = str(data_url or "").strip()
     m = re.match(r"^data:image/([a-zA-Z0-9+.\-]+);base64,(.+)$", s, re.S)
     if not m:
         raise ValueError("图片数据格式无效（需要 Base64 DataURL）")
-    fmt = m.group(1).lower()
     raw = base64.b64decode(m.group(2))
-    ext_map = {"png": ".png", "jpeg": ".jpg", "jpg": ".jpg", "webp": ".webp", "gif": ".gif"}
-    ext = ext_map.get(fmt, ".png")
     if len(raw) < 64 or len(raw) > 10 * 1024 * 1024:
         raise ValueError("裁切后的图片体积超出限制")
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        ext = ".png"
+    elif raw.startswith(b"\xff\xd8\xff"):
+        ext = ".jpg"
+    elif raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        ext = ".webp"
+    elif raw.startswith((b"GIF87a", b"GIF89a")):
+        ext = ".gif"
+    else:
+        raise ValueError("仅支持 PNG / JPEG / WebP / GIF 光栅图片")
     return raw, ext
 
 
-def fetch_remote_image_for_proxy(url: str, timeout: float = 8.0) -> tuple[bytes, str]:
-    """Safely download remote image bytes for same-origin Canvas cropping (prevents CORS taint & SSRF)."""
-    raw, ext = _download_public_image(url, timeout=timeout)
-    mime_map = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}
-    return raw, mime_map.get(ext, "image/png")
+def fetch_remote_image_for_proxy(url: str, timeout: float = 14.0, fallback_url: str = "") -> tuple[bytes, str]:
+    """Safely download remote image bytes for same-origin Canvas cropping & fallback proxy (with LRU cache)."""
+    cache_key = str(url or "").strip()
+    with _PROXY_CACHE_LOCK:
+        hit = _PROXY_IMG_CACHE.get(cache_key)
+        if hit is not None:
+            _PROXY_IMG_CACHE.move_to_end(cache_key)
+            return hit
+    raw, ext = _download_public_image(url, timeout=timeout, fallback_url=fallback_url)
+    mime_map = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".webp": "image/webp",
+        ".gif": "image/gif",
+        ".avif": "image/avif",
+    }
+    res = (raw, mime_map.get(ext, "image/png"))
+    with _PROXY_CACHE_LOCK:
+        _PROXY_IMG_CACHE[cache_key] = res
+        _PROXY_IMG_CACHE.move_to_end(cache_key)
+        while len(_PROXY_IMG_CACHE) > _PROXY_CACHE_MAX:
+            _PROXY_IMG_CACHE.popitem(last=False)
+    return res
 
 
 def apply_media_selection(

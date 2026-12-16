@@ -63,7 +63,7 @@
     if (els.sidebar) {
       els.sidebar.addEventListener("click", function (ev) {
         if (window.innerWidth > 960) return;
-        var hit = ev.target.closest(".nav-btn, .session-item, #extCenterEntryBtn");
+        var hit = ev.target.closest(".nav-btn, .session-item, #extCenterEntryBtn, #companionEntryBtn, #mascotToggleSidebarBtn");
         if (hit) {
           setTimeout(function () {
             close();

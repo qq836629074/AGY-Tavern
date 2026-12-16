@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>AGY-Tavern · 极简阅读与互动剧场</title>
+  <link rel="icon" type="image/x-icon" href="/favicon.ico?v=3" />
+  <script>
+    (function () {
+      try {
+        var t = localStorage.getItem("agy_tavern_theme_v1");
+        if (t && t !== "midnight") document.documentElement.dataset.theme = t;
+        var raw = localStorage.getItem("agy_reader_prefs_v1");
+        if (raw) {
+          var p = JSON.parse(raw);
+          var root = document.documentElement;
+          if (p && p.customFontSize && p.fontSize) root.style.setProperty("--reader-font-size", p.fontSize + "px");
+          if (p && p.lineHeight) root.style.setProperty("--reader-line-height", String(p.lineHeight));
+          if (p && p.fontFamily === "serif") root.dataset.readerFont = "serif";
+          if (p && p.moyu) root.dataset.moyu = "1";
+        }
+      } catch (_) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="/reader.css?v=6" />
+</head>
+<body>
+  <!-- View 1: Unified Bookshelf -->
+  <div id="shelfView" class="view shelf-view">
+    <header class="shelf-header">
+      <div class="shelf-tabs" role="tablist">
+        <button class="shelf-tab active" type="button" role="tab" data-shelf-tab="theaters">我的剧场</button>
+        <button class="shelf-tab" type="button" role="tab" data-shelf-tab="novels">我的书库</button>
+      </div>
+      <div class="shelf-actions">
+        <button id="shelfImportBtn" class="icon-pill hidden" type="button" data-action="trigger-import">+ 导入小说</button>
+        <button id="shelfApiBtn" class="icon-pill" type="button" data-action="open-api" title="快速接入或切换 AI 模型">⚡ AI</button>
+        <button class="icon-pill" type="button" data-action="open-guide" title="新手上手引导" aria-label="新手上手引导">?</button>
+        <a class="icon-pill" href="/" title="切回完整控制台">⚙️ 完整版</a>
+      </div>
+    </header>
+
+    <main id="shelfBody" class="shelf-body">
+      <div id="shelfGrid" class="shelf-grid"></div>
+      <div id="shelfEmpty" class="shelf-empty hidden"></div>
+    </main>
+    <input id="novelFileInput" type="file" accept=".txt,.epub,.docx,.md,.html,.htm" class="hidden" />
+    <input id="coverFileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden" />
+  </div>
+
+  <!-- View 2: Immersive Reader (Dual Mode: Novel / Theater) -->
+  <div id="readerView" class="view reader-view hidden">
+    <!-- Ultra-thin Top Status Bar (Novel Mode) -->
+    <div id="novelStatusStrip" class="status-strip hidden">
+      <span id="stripBookTitle" class="strip-title"></span>
+      <span id="stripChapterMeta" class="strip-meta"></span>
+    </div>
+
+    <!-- Floating Top Menu Bar (toggled by tapping body) -->
+    <header id="readerTopBar" class="float-bar float-top" aria-hidden="true">
+      <button class="bar-btn" type="button" data-action="back-shelf" aria-label="返回书架">← 书架</button>
+      <div class="bar-center">
+        <div id="readerTitle" class="bar-title"></div>
+        <div id="readerSub" class="bar-sub"></div>
+      </div>
+      <a class="bar-btn" href="/" title="切回完整控制台">⚙️</a>
+    </header>
+
+    <!-- Main Scrollable Content -->
+    <main id="readerScroll" class="reader-scroll">
+      <article id="readerArticle" class="reader-article"></article>
+      <div id="novelFooterNav" class="novel-footer-nav hidden"></div>
+    </main>
+
+    <!-- Floating Bottom Menu Bar (toggled by tapping body) -->
+    <nav id="readerBottomBar" class="float-bar float-bottom" aria-hidden="true"></nav>
+
+    <!-- Persistent Bottom Action Bar (Theater Mode Only) -->
+    <div id="theaterDock" class="theater-dock hidden">
+      <div id="quickChoicesRow" class="quick-choices hidden"></div>
+      <div class="dock-input-row">
+        <textarea id="theaterInput" class="dock-input" rows="1" placeholder="输入你的行动或台词…"></textarea>
+        <button id="theaterSendBtn" class="dock-send-btn" type="button" data-action="send-turn">发送</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Bottom Sheet / Drawer Overlay -->
+  <div id="sheetBackdrop" class="sheet-backdrop hidden" data-action="close-sheet">
+    <section id="sheetPanel" class="sheet-panel" role="dialog" aria-modal="true">
+      <div class="sheet-handle"></div>
+      <div class="sheet-header">
+        <h2 id="sheetTitle" class="sheet-title"></h2>
+        <button class="sheet-close" type="button" data-action="close-sheet" aria-label="关闭">✕</button>
+      </div>
+      <div id="sheetBody" class="sheet-body"></div>
+    </section>
+  </div>
+
+  <!-- Toast -->
+  <div id="readerToast" class="reader-toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/reader_api.js?v=1"></script>
+  <script src="/reader.js?v=7"></script>
+</body>
+</html>

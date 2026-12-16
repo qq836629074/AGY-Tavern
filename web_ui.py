@@ -15,6 +15,7 @@ import socket
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import webbrowser
 from datetime import datetime
@@ -46,6 +47,15 @@ def _compute_instance_id() -> str:
 
 INSTANCE_ID = _compute_instance_id()
 
+from core.agy_cli import (
+    AGY_EFFORT_LEVELS,
+    AgyCliManager,
+    build_agy_cli_prompt,
+    find_agy_binary,
+    get_agy_cache_generation,
+    stream_agy_cli_events,
+)
+from core.companion import COMPANION, is_allowed_companion_host
 from core.agy_transcript import (
     locate_agy_brain_dir,
     needs_prose_recovery,
@@ -69,10 +79,27 @@ from core.image_sources import (
     SUPPORTED_SOURCE_TYPES,
     apply_media_selection,
     fetch_remote_image_for_proxy,
+    get_magius_api_base,
     load_image_sources,
     save_image_sources,
     search_media_candidates,
     test_image_sources,
+)
+from core.magius_search import (
+    MAGIUS_SUB_SOURCES,
+    QUICK_TAG_PRESETS,
+    TAG_CATEGORIES,
+    is_nsfw_passphrase_valid,
+    magius_autocomplete,
+    magius_search_artworks,
+)
+from core.workshop import (
+    bind_local_novel_to_scenario,
+    export_workshop_submission,
+    fetch_workshop_catalog,
+    fetch_workshop_cover,
+    install_workshop_item,
+    save_workshop_sources,
 )
 from core.online_voices import (
     cancel_offline_download,
@@ -261,18 +288,68 @@ ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 LAN_MODE_ENABLED: bool = False
 LAN_PIN_CODE: str = ""
 LAN_AUTH_TOKEN: str = ""
+_LAN_AUTH_FAIL_LOCK = threading.Lock()
+_LAN_AUTH_FAILS: dict[str, dict[str, float | int]] = {}
+_LAN_AUTH_MAX_ATTEMPTS = 5
+_LAN_AUTH_WINDOW_SEC = 300.0
+_LAN_AUTH_LOCKOUT_SEC = 180.0
+
+
+def _lan_auth_check_rate_limit(client_ip: str) -> int:
+    """Return remaining lockout seconds (>0 means blocked)."""
+    now = time.monotonic()
+    with _LAN_AUTH_FAIL_LOCK:
+        rec = _LAN_AUTH_FAILS.get(client_ip)
+        if not rec:
+            return 0
+        locked_until = float(rec.get("locked_until", 0.0))
+        if locked_until > now:
+            return int(locked_until - now) + 1
+        if locked_until > 0.0:
+            # Lockout expired: clear prior failure counter so user is not re-locked on the first retry
+            _LAN_AUTH_FAILS.pop(client_ip, None)
+            return 0
+        if now - float(rec.get("first_ts", 0.0)) > _LAN_AUTH_WINDOW_SEC:
+            _LAN_AUTH_FAILS.pop(client_ip, None)
+            return 0
+    return 0
+
+
+def _lan_auth_record_failure(client_ip: str) -> int:
+    """Record a failed PIN attempt and return lockout seconds if threshold reached."""
+    now = time.monotonic()
+    with _LAN_AUTH_FAIL_LOCK:
+        if len(_LAN_AUTH_FAILS) > 256:
+            expired = [k for k, v in _LAN_AUTH_FAILS.items() if now - float(v.get("first_ts", 0.0)) > _LAN_AUTH_WINDOW_SEC and float(v.get("locked_until", 0.0)) <= now]
+            for k in expired:
+                _LAN_AUTH_FAILS.pop(k, None)
+        rec = _LAN_AUTH_FAILS.get(client_ip)
+        prev_locked_until = float((rec or {}).get("locked_until", 0.0))
+        lock_expired = prev_locked_until > 0.0 and prev_locked_until <= now
+        if not rec or lock_expired or (now - float(rec.get("first_ts", 0.0)) > _LAN_AUTH_WINDOW_SEC):
+            rec = {"count": 1, "first_ts": now, "locked_until": 0.0}
+        else:
+            rec["count"] = int(rec.get("count", 0)) + 1
+        if int(rec["count"]) >= _LAN_AUTH_MAX_ATTEMPTS:
+            rec["locked_until"] = now + _LAN_AUTH_LOCKOUT_SEC
+            _LAN_AUTH_FAILS[client_ip] = rec
+            return int(_LAN_AUTH_LOCKOUT_SEC)
+        _LAN_AUTH_FAILS[client_ip] = rec
+    return 0
+
+
+def _lan_auth_clear_failure(client_ip: str) -> None:
+    with _LAN_AUTH_FAIL_LOCK:
+        _LAN_AUTH_FAILS.pop(client_ip, None)
 
 
 def _is_private_lan_host(hostname: str) -> bool:
-    """Return True if hostname is a private RFC1918 LAN IPv4 address (never public internet)."""
-    h = str(hostname or "").strip().lower()
-    if h in ALLOWED_LOCAL_HOSTS:
-        return True
-    try:
-        ip = ipaddress.ip_address(h)
-        return bool(ip.is_private and not ip.is_loopback and not ip.is_link_local)
-    except ValueError:
-        return False
+    """Return True if hostname is loopback, RFC1918 private LAN, or Tailscale CGNAT."""
+    return is_allowed_companion_host(hostname)
+
+
+def _is_companion_active() -> bool:
+    return bool(LAN_MODE_ENABLED or COMPANION.enabled)
 
 
 def _detect_lan_ipv4() -> str:
@@ -442,7 +519,9 @@ def compute_data_etag(store: TavernStore) -> str:
         store.config_path,
         store.directives_path,
         store.data_dir / "api_config.json",
+        store.data_dir / "agy_cli_config.json",
     ]
+    h.update(f"companion:{int(_is_companion_active())}:{COMPANION.get_status(include_secrets=False).get('port', 0)}|agygen:{get_agy_cache_generation()}|".encode("utf-8"))
     watched_files.extend(_get_watched_transcript_paths(store))
     for folder in (
         store.chars_dir,
@@ -495,6 +574,231 @@ def _invalidate_live_cache() -> None:
     with _LIVE_PAYLOAD_CACHE_LOCK:
         _LIVE_PAYLOAD_CACHE["etag"] = None
         _LIVE_PAYLOAD_CACHE["payload"] = None
+
+
+def _reader_progress_path(store: TavernStore) -> Path:
+    return store.data_dir / "reader_progress.json"
+
+
+def _load_reader_progress(store: TavernStore) -> dict[str, dict[str, Any]]:
+    fp = _reader_progress_path(store)
+    if not fp.is_file():
+        return {}
+    try:
+        raw = json.loads(fp.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            return {str(k): v for k, v in raw.items() if isinstance(v, dict)}
+    except Exception:
+        pass
+    return {}
+
+
+def _save_reader_progress_entry(
+    store: TavernStore,
+    novel_id: str,
+    chapter_index: int,
+    scroll_ratio: float = 0.0,
+) -> dict[str, dict[str, Any]]:
+    nid = str(novel_id or "").strip()
+    if not nid:
+        raise ValueError("缺少 novel_id 参数")
+    # Strict path-traversal guard on novel_id
+    safe_id_path(store.root / "data" / "novels", nid, "")
+    ch_idx = max(1, int(chapter_index or 1))
+    try:
+        ratio = float(scroll_ratio)
+    except (TypeError, ValueError):
+        ratio = 0.0
+    if not (0.0 <= ratio <= 1.0):
+        ratio = min(1.0, max(0.0, ratio))
+    now_iso = datetime.now().isoformat(timespec="seconds")
+    with store._store_lock():
+        data = _load_reader_progress(store)
+        data[nid] = {
+            "chapter_index": ch_idx,
+            "scroll_ratio": round(ratio, 4),
+            "updated_at": now_iso,
+        }
+        if len(data) > 500:
+            ordered = sorted(
+                data.items(),
+                key=lambda kv: str(kv[1].get("updated_at") or ""),
+                reverse=True,
+            )[:500]
+            data = dict(ordered)
+        store._write_json(_reader_progress_path(store), data)
+        return data
+
+
+def _reader_meta_path(store: TavernStore) -> Path:
+    return store.data_dir / "reader_bookshelf_meta.json"
+
+
+def _reader_covers_dir(store: TavernStore) -> Path:
+    return store.data_dir / "reader_covers"
+
+
+def _sniff_raster_image_ext(raw: bytes) -> tuple[str, str] | None:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png", "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return ".jpg", "image/jpeg"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif", "image/gif"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return ".webp", "image/webp"
+    if len(raw) >= 12 and raw[4:8] == b"ftyp" and any(b in raw[8:16] for b in (b"avif", b"avis")):
+        return ".avif", "image/avif"
+    return None
+
+
+def _load_reader_meta(store: TavernStore) -> dict[str, dict[str, Any]]:
+    fp = _reader_meta_path(store)
+    raw_map: dict[str, dict[str, Any]] = {}
+    if fp.is_file():
+        try:
+            loaded = json.loads(fp.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                raw_map = {str(k): dict(v) for k, v in loaded.items() if isinstance(v, dict)}
+        except Exception:
+            raw_map = {}
+    cdir = _reader_covers_dir(store)
+    out: dict[str, dict[str, Any]] = {}
+    for nid, item in raw_map.items():
+        entry: dict[str, Any] = {}
+        ct = str(item.get("custom_title") or "").strip()
+        if ct:
+            entry["custom_title"] = ct
+        ext = str(item.get("cover_ext") or "").strip().lower()
+        if ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif"):
+            try:
+                cpath = safe_id_path(cdir, nid, ext)
+                if cpath.is_file():
+                    ver = int(item.get("cover_v") or int(cpath.stat().st_mtime))
+                    entry["cover_ext"] = ext
+                    entry["cover_v"] = ver
+                    entry["cover_url"] = f"/api/novel/reader_cover/{quote(nid, safe='')}?v={ver}"
+            except ValueError:
+                pass
+        if item.get("updated_at"):
+            entry["updated_at"] = str(item["updated_at"])
+        if entry:
+            out[nid] = entry
+    return out
+
+
+def _save_reader_meta_raw(store: TavernStore, data: dict[str, dict[str, Any]]) -> None:
+    clean: dict[str, dict[str, Any]] = {}
+    for nid, item in data.items():
+        if not isinstance(item, dict):
+            continue
+        rec: dict[str, Any] = {}
+        if str(item.get("custom_title") or "").strip():
+            rec["custom_title"] = str(item["custom_title"]).strip()[:120]
+        if str(item.get("cover_ext") or "").strip():
+            rec["cover_ext"] = str(item["cover_ext"]).strip().lower()
+        if item.get("cover_v"):
+            rec["cover_v"] = int(item["cover_v"])
+        if rec:
+            rec["updated_at"] = str(item.get("updated_at") or datetime.now().isoformat(timespec="seconds"))
+            clean[nid] = rec
+    store._write_json(_reader_meta_path(store), clean)
+
+
+def _update_reader_meta(
+    store: TavernStore,
+    novel_id: str,
+    *,
+    custom_title: str | None = None,
+    clear_cover: bool = False,
+) -> dict[str, dict[str, Any]]:
+    nid = str(novel_id or "").strip()
+    if not nid:
+        raise ValueError("缺少 novel_id 参数")
+    safe_id_path(store.root / "data" / "novels", nid, "")
+    with store._store_lock():
+        data = _load_reader_meta(store)
+        rec = dict(data.get(nid) or {})
+        if custom_title is not None:
+            ct = str(custom_title).strip()[:120]
+            if ct:
+                rec["custom_title"] = ct
+            else:
+                rec.pop("custom_title", None)
+        if clear_cover:
+            cdir = _reader_covers_dir(store)
+            for ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif"):
+                try:
+                    cp = safe_id_path(cdir, nid, ext)
+                    if cp.is_file():
+                        cp.unlink(missing_ok=True)
+                except (ValueError, OSError):
+                    pass
+            rec.pop("cover_ext", None)
+            rec.pop("cover_v", None)
+            rec.pop("cover_url", None)
+        rec["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        data[nid] = rec
+        _save_reader_meta_raw(store, data)
+        return _load_reader_meta(store)
+
+
+def _save_reader_cover_bytes(store: TavernStore, novel_id: str, raw_bytes: bytes) -> dict[str, dict[str, Any]]:
+    nid = str(novel_id or "").strip()
+    if not nid:
+        raise ValueError("缺少 novel_id 参数")
+    safe_id_path(store.root / "data" / "novels", nid, "")
+    if not raw_bytes:
+        raise ValueError("封面图片为空")
+    if len(raw_bytes) > 5 * 1024 * 1024:
+        raise _PayloadTooLargeError("封面图片超过 5MB 大小限制")
+    sniff = _sniff_raster_image_ext(raw_bytes)
+    if not sniff:
+        raise ValueError("仅支持 PNG / JPG / WEBP / GIF / AVIF 图片作为封面")
+    ext, _ = sniff
+    cdir = _reader_covers_dir(store)
+    cdir.mkdir(parents=True, exist_ok=True)
+    with store._store_lock():
+        for old_ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif"):
+            try:
+                old_p = safe_id_path(cdir, nid, old_ext)
+                if old_p.is_file() and old_ext != ext:
+                    old_p.unlink(missing_ok=True)
+            except (ValueError, OSError):
+                pass
+        dst = safe_id_path(cdir, nid, ext)
+        dst.write_bytes(raw_bytes)
+        data = _load_reader_meta(store)
+        rec = dict(data.get(nid) or {})
+        rec["cover_ext"] = ext
+        rec["cover_v"] = int(time.time() * 1000)
+        rec["updated_at"] = datetime.now().isoformat(timespec="seconds")
+        data[nid] = rec
+        _save_reader_meta_raw(store, data)
+        return _load_reader_meta(store)
+
+
+def _cleanup_reader_novel_records(store: TavernStore, novel_id: str) -> None:
+    nid = str(novel_id or "").strip()
+    if not nid:
+        return
+    with store._store_lock():
+        prog = _load_reader_progress(store)
+        if nid in prog:
+            prog.pop(nid, None)
+            store._write_json(_reader_progress_path(store), prog)
+        meta = _load_reader_meta(store)
+        if nid in meta:
+            meta.pop(nid, None)
+            _save_reader_meta_raw(store, meta)
+        cdir = _reader_covers_dir(store)
+        for ext in (".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif"):
+            try:
+                cp = safe_id_path(cdir, nid, ext)
+                if cp.is_file():
+                    cp.unlink(missing_ok=True)
+            except (ValueError, OSError):
+                pass
 
 
 def build_state_payload(store: TavernStore) -> dict[str, Any]:
@@ -592,12 +896,19 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                 pass
             display_title = f"📜 {sc_obj['name']}" if sc_obj and sc_obj.get("name") else char_label
             ent_vals = list((s.get("entities") or {}).values())
+            active_act_title = ""
+            if sc_obj and isinstance(sc_obj.get("acts"), list):
+                act_hit = next((a for a in sc_obj["acts"] if isinstance(a, dict) and a.get("status") == "active"), None)
+                if act_hit:
+                    active_act_title = str(act_hit.get("title") or "").strip()
             summary = {
                 "id": s["id"],
                 "character_id": s["character_id"],
                 "char_label": char_label,
+                "avatar": avatar_url_if_exists(store.avatars_dir, s["character_id"]),
                 "scenario_id": s.get("scenario_id"),
                 "scenario_name": sc_obj.get("name") if sc_obj else None,
+                "act_title": active_act_title,
                 "display_title": display_title,
                 "codex_count": len(ent_vals),
                 "active_branch": s["active_branch"],
@@ -822,6 +1133,8 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
             fetch_weather=False,
         ),
         "api_config": LLMApiManager(store).get_public_config(),
+        "agy_cli": AgyCliManager(store).get_public_payload(active_session=active_session_data, include_models=False, non_blocking=True),
+        "companion": COMPANION.get_status(include_secrets=False),
         "image_api": get_public_image_api_config(store),
         "genre_presets": list_genre_presets(),
         "directives": store.list_directives(),
@@ -896,31 +1209,67 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
+        has_cc = bool(extra_headers and any(str(hk).lower() == "cache-control" for hk in extra_headers))
+        if not has_cc:
+            self.send_header("Cache-Control", "no-store")
         if extra_headers:
             for hk, hv in extra_headers.items():
                 self.send_header(hk, hv)
         self.end_headers()
         self.wfile.write(data)
 
+    def _is_loopback_client(self) -> bool:
+        client_ip = str((self.client_address or ("", 0))[0] or "")
+        return client_ip in ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1")
+
+    def _is_agy_cli_allowed_for_client(self, agy_mgr: AgyCliManager) -> bool:
+        if self._is_loopback_client():
+            return True
+        return bool(agy_mgr.load_config().get("allow_lan_cli", False))
+
+    @staticmethod
+    def _restricted_agy_cli_payload() -> dict[str, Any]:
+        return {
+            "installed": False,
+            "logged_in": False,
+            "ready": False,
+            "version": "",
+            "account": "",
+            "error": "为保护宿主机安全，非本机设备默认禁止调用本机 agy CLI（可在电脑端设置中按需放行）",
+            "direct_mode": False,
+            "effective_direct": False,
+            "model": "",
+            "effort": "",
+            "context_turns": 16,
+            "enable_meta_sync": True,
+            "allow_lan_cli": False,
+            "lan_restricted": True,
+            "is_local_client": False,
+            "models": [],
+            "active_thread": None,
+        }
+
     def _is_host_allowed(self, hostname: str) -> bool:
         if hostname in ALLOWED_LOCAL_HOSTS:
             return True
-        if LAN_MODE_ENABLED and _is_private_lan_host(hostname):
+        if _is_companion_active() and _is_private_lan_host(hostname):
             return True
         return False
 
     def _is_lan_authenticated(self) -> bool:
-        if not LAN_MODE_ENABLED or not LAN_AUTH_TOKEN:
+        if not _is_companion_active():
             return True
-        client_ip = str((self.client_address or ("", 0))[0] or "")
-        if client_ip in ("127.0.0.1", "::1", "localhost"):
+        if self._is_loopback_client():
             return True
         cookie_hdr = self.headers.get("Cookie") or ""
         for part in cookie_hdr.split(";"):
             k, _, v = part.strip().partition("=")
-            if k.strip() == "agy_lan_token" and secrets.compare_digest(v.strip(), LAN_AUTH_TOKEN):
-                return True
+            if k.strip() == "agy_lan_token":
+                tok = v.strip()
+                if LAN_AUTH_TOKEN and secrets.compare_digest(tok, LAN_AUTH_TOKEN):
+                    return True
+                if COMPANION.verify_cookie_token(tok):
+                    return True
         return False
 
     def _check_local_request(self, require_same_origin: bool = False) -> tuple[bool, str]:
@@ -987,7 +1336,24 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
 
-        if LAN_MODE_ENABLED and not self._is_lan_authenticated():
+        if _is_companion_active() and path == "/api/lan/pair":
+            qs_pair = parse_qs(parsed.query)
+            code_val = str((qs_pair.get("code") or [""])[0]).strip()
+            if COMPANION.verify_pair_code(code_val):
+                tok = COMPANION.auth_token or LAN_AUTH_TOKEN
+                self.send_response(302)
+                self.send_header("Location", "/m")
+                self.send_header("Set-Cookie", f"agy_lan_token={tok}; Path=/; HttpOnly; SameSite=Lax")
+                self.end_headers()
+            else:
+                self._send_bytes(
+                    _lan_pin_login_html("配对二维码已过期或无效，请输入电脑端当前的 6 位 PIN"),
+                    "text/html; charset=utf-8",
+                    status=401,
+                )
+            return
+
+        if _is_companion_active() and not self._is_lan_authenticated():
             if path.startswith("/api/"):
                 self._send_json({"error": "需要局域网 PIN 口令验证", "lan_auth_required": True}, 401)
             else:
@@ -997,6 +1363,55 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/ping":
                 self._send_json({"ok": True, "app": "agy-tavern", "version": APP_VERSION, "instance_id": INSTANCE_ID})
+                return
+
+            if path == "/api/agy_cli/status":
+                qs = parse_qs(parsed.query)
+                force = str((qs.get("refresh") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
+                agy_mgr = AgyCliManager(self.store)
+                if not self._is_agy_cli_allowed_for_client(agy_mgr):
+                    self._send_json({"ok": True, "agy_cli": self._restricted_agy_cli_payload()})
+                    return
+                if force:
+                    agy_mgr.get_status(force=True)
+                try:
+                    act_sess = self.store.get_session()
+                except Exception:
+                    act_sess = None
+                payload_cli = agy_mgr.get_public_payload(
+                    active_session=act_sess,
+                    include_models=force,
+                    non_blocking=not force,
+                )
+                payload_cli["is_local_client"] = self._is_loopback_client()
+                payload_cli["lan_restricted"] = False
+                self._send_json({"ok": True, "agy_cli": payload_cli})
+                return
+
+            if path == "/api/agy_cli/models":
+                qs = parse_qs(parsed.query)
+                force = str((qs.get("refresh") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
+                agy_mgr = AgyCliManager(self.store)
+                if not self._is_agy_cli_allowed_for_client(agy_mgr):
+                    self._send_json({"error": "为保护宿主机安全，默认禁止非本机客户端调用 agy CLI"}, 403)
+                    return
+                models = agy_mgr.list_models(force=force)
+                self._send_json({"ok": True, "models": models})
+                return
+
+            if path == "/api/agy_cli/usage":
+                agy_mgr = AgyCliManager(self.store)
+                if not self._is_agy_cli_allowed_for_client(agy_mgr):
+                    self._send_json({"error": "为保护宿主机安全，默认禁止非本机客户端调用 agy CLI"}, 403)
+                    return
+                self._send_json(agy_mgr.get_usage())
+                return
+
+            if path == "/api/companion/status":
+                is_local = self._is_loopback_client()
+                st = COMPANION.get_status(include_secrets=is_local)
+                st["is_local_client"] = is_local
+                self._send_json({"ok": True, "companion": st})
                 return
 
             if path == "/api/update/check":
@@ -1039,11 +1454,23 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/live":
-                etag = compute_data_etag(self.store)
+                is_local = self._is_loopback_client()
+                agy_mgr = AgyCliManager(self.store)
+                cli_allowed = self._is_agy_cli_allowed_for_client(agy_mgr)
+                scope_tag = "local" if is_local else ("lan_cli" if cli_allowed else "lan_nocli")
+                etag = f"{compute_data_etag(self.store)}-{scope_tag}"
                 if self.headers.get("If-None-Match") == etag:
                     self._send_not_modified(etag)
                     return
-                self._send_json(build_state_payload(self.store), etag=etag)
+                live_data = dict(build_state_payload(self.store))
+                if not cli_allowed:
+                    live_data["agy_cli"] = self._restricted_agy_cli_payload()
+                else:
+                    cli_copy = dict(live_data.get("agy_cli") or {})
+                    cli_copy["is_local_client"] = is_local
+                    cli_copy["lan_restricted"] = False
+                    live_data["agy_cli"] = cli_copy
+                self._send_json(live_data, etag=etag)
                 return
 
             if path == "/api/pack/export":
@@ -1214,6 +1641,75 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if path == "/api/novel/chapter":
+                from core.direct_read import load_single_novel_chapter
+
+                qs = parse_qs(parsed.query)
+                nid = str((qs.get("novel_id") or [""])[0]).strip()
+                raw_idx = str((qs.get("index") or ["1"])[0]).strip()
+                try:
+                    ch_idx = int(raw_idx) if raw_idx else 1
+                except ValueError:
+                    self._send_json({"error": "index 必须为正整数"}, 400)
+                    return
+                inc_toc = str((qs.get("include_toc") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
+                try:
+                    data = load_single_novel_chapter(
+                        self.store.root,
+                        nid,
+                        ch_idx,
+                        include_toc=inc_toc,
+                    )
+                except ValueError as exc:
+                    self._send_json({"error": _sanitize_error_msg(exc)}, 400)
+                    return
+                except FileNotFoundError as exc:
+                    self._send_json({"error": _sanitize_error_msg(exc)}, 404)
+                    return
+                self._send_json({"ok": True, **data})
+                return
+
+            if path == "/api/novel/progress":
+                self._send_json({"ok": True, "progress": _load_reader_progress(self.store)})
+                return
+
+            if path == "/api/novel/reader_meta":
+                self._send_json({"ok": True, "meta": _load_reader_meta(self.store)})
+                return
+
+            if path.startswith("/api/novel/reader_cover/"):
+                nid = unquote(path[len("/api/novel/reader_cover/") :]).strip()
+                if not nid:
+                    self._send_json({"error": "Not found"}, 404)
+                    return
+                cdir = _reader_covers_dir(self.store)
+                found: tuple[Path, str] | None = None
+                for ext, mime in (
+                    (".png", "image/png"),
+                    (".jpg", "image/jpeg"),
+                    (".jpeg", "image/jpeg"),
+                    (".webp", "image/webp"),
+                    (".gif", "image/gif"),
+                    (".avif", "image/avif"),
+                ):
+                    try:
+                        cand = safe_id_path(cdir, nid, ext)
+                    except ValueError:
+                        self._send_json({"error": "Invalid novel_id"}, 400)
+                        return
+                    if cand.is_file():
+                        found = (cand, mime)
+                        break
+                if not found:
+                    self._send_json({"error": "Cover not found"}, 404)
+                    return
+                self._send_bytes(
+                    found[0].read_bytes(),
+                    found[1],
+                    extra_headers={"Cache-Control": "no-cache"},
+                )
+                return
+
             if path == "/api/scenario/detail":
                 qs = parse_qs(parsed.query)
                 sc_id = str((qs.get("id") or qs.get("scenario_id") or [""])[0]).strip()
@@ -1285,17 +1781,75 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
-            if path == "/api/media/proxy":
+            if path == "/api/workshop/catalog":
                 qs = parse_qs(parsed.query)
-                img_url = str((qs.get("url") or [""])[0]).strip()
-                if not img_url:
+                force_ref = str((qs.get("refresh") or ["0"])[0]).strip() in ("1", "true", "yes")
+                cat = str((qs.get("category") or ["all"])[0]).strip().lower()
+                q = str((qs.get("q") or [""])[0]).strip()
+                res = fetch_workshop_catalog(
+                    self.store,
+                    force_refresh=force_ref,
+                    category=cat,
+                    query=q,
+                    timeout=10.0,
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/workshop/cover":
+                qs = parse_qs(parsed.query)
+                cover_url = str((qs.get("url") or [""])[0]).strip()
+                if not cover_url:
                     self._send_json({"error": "缺少 url 参数"}, 400)
                     return
-                raw_bytes, mime = fetch_remote_image_for_proxy(img_url)
+                try:
+                    raw_bytes, mime = fetch_workshop_cover(self.store, cover_url, timeout=8.0)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                    return
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, 404)
+                    return
                 self._send_bytes(
                     raw_bytes,
                     mime,
-                    extra_headers={"Cache-Control": "private, max-age=300"},
+                    extra_headers={"Cache-Control": "public, max-age=3600"},
+                )
+                return
+
+            if path == "/api/media/magius_autocomplete":
+                qs = parse_qs(parsed.query)
+                q = str((qs.get("q") or [""])[0]).strip()
+                sub_src = str((qs.get("source") or ["pixiv"])[0]).strip().lower()
+                api_base = get_magius_api_base(self.store)
+                res = magius_autocomplete(q, sub_source=sub_src, api_base=api_base, timeout=6.0)
+                self._send_json(res)
+                return
+
+            if path == "/api/media/magius_meta":
+                qs = parse_qs(parsed.query)
+                kind = str((qs.get("kind") or ["sprite"])[0]).strip().lower()
+                self._send_json({
+                    "ok": True,
+                    "api_base": get_magius_api_base(self.store),
+                    "sub_sources": list(MAGIUS_SUB_SOURCES),
+                    "categories": list(TAG_CATEGORIES),
+                    "quick_presets": QUICK_TAG_PRESETS.get(kind, QUICK_TAG_PRESETS["sprite"]),
+                })
+                return
+
+            if path == "/api/media/proxy":
+                qs = parse_qs(parsed.query)
+                img_url = str((qs.get("url") or [""])[0]).strip()
+                fb_url = str((qs.get("fallback") or [""])[0]).strip()
+                if not img_url:
+                    self._send_json({"error": "缺少 url 参数"}, 400)
+                    return
+                raw_bytes, mime = fetch_remote_image_for_proxy(img_url, fallback_url=fb_url)
+                self._send_bytes(
+                    raw_bytes,
+                    mime,
+                    extra_headers={"Cache-Control": "private, max-age=600"},
                 )
                 return
 
@@ -1409,7 +1963,12 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 return
 
             # Static files from web/
-            rel = "index.html" if path in ("/", "") else path.lstrip("/")
+            if path in ("/", ""):
+                rel = "index.html"
+            elif path in ("/m", "/m/", "/reader", "/reader/"):
+                rel = "reader.html"
+            else:
+                rel = path.lstrip("/")
             web_root = WEB_DIR.resolve()
             target = (web_root / rel).resolve()
             if not target.is_relative_to(web_root) or not target.exists() or not target.is_file():
@@ -1421,8 +1980,26 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 ctype = "application/octet-stream"
             if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
                 ctype += "; charset=utf-8"
-            extra = {"Content-Security-Policy": CSP_HEADER} if target.suffix.lower() == ".html" else None
-            self._send_bytes(target.read_bytes(), ctype, extra_headers=extra)
+            is_html = target.suffix.lower() == ".html"
+            if is_html:
+                self._send_bytes(
+                    target.read_bytes(),
+                    ctype,
+                    extra_headers={"Content-Security-Policy": CSP_HEADER},
+                )
+                return
+            st_file = target.stat()
+            static_etag = f'W/"{st_file.st_mtime_ns:x}-{st_file.st_size:x}"'
+            if self.headers.get("If-None-Match") == static_etag:
+                self._send_not_modified(static_etag)
+                return
+            qs_static = parse_qs(parsed.query)
+            cache_ctrl = "public, max-age=604800" if qs_static.get("v") else "no-cache"
+            self._send_bytes(
+                target.read_bytes(),
+                ctype,
+                extra_headers={"Cache-Control": cache_ctrl, "ETag": static_etag},
+            )
         except ExtEngineDisabledError as exc:
             self._send_json({"ok": False, "disabled": True, "error": _sanitize_error_msg(exc)}, 400)
         except ValueError as exc:
@@ -1843,6 +2420,338 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
             except OSError:
                 pass
 
+    def _handle_agy_cli_chat_stream(self, body: dict[str, Any]) -> None:
+        store = self.store
+        agy_mgr = AgyCliManager(store)
+        cfg = agy_mgr.load_config()
+        st = agy_mgr.get_status(force=False)
+        if not st.get("installed") or not st.get("logged_in"):
+            self._send_json(
+                {"error": "本机未检测到已登录的官方 agy CLI，请先安装并执行 agy login，或切回手动反重力模式"},
+                400,
+            )
+            return
+        bin_path = str(st.get("bin_path") or find_agy_binary(str(cfg.get("custom_bin_path") or "")))
+        if not bin_path:
+            self._send_json({"error": "未找到 agy 可执行文件"}, 400)
+            return
+
+        sess = store.get_session()
+        as_swipe = bool(body.get("as_swipe", False))
+        user_input = str(body.get("message") or "").strip()
+        if as_swipe:
+            chain = store.get_branch_chain(sess)
+            last_u = next((n for n in reversed(chain) if n.get("role") == "user"), None)
+            if not user_input and last_u:
+                user_input = store.node_text(last_u)
+        elif not user_input:
+            self._send_json({"error": "消息内容不能为空"}, 400)
+            return
+
+        req_model = str(body.get("model") if "model" in body else cfg.get("model") or "").strip()
+        req_effort = str(body.get("effort") if "effort" in body else cfg.get("effort") or "").strip().lower()
+        length_mode = str(body.get("length_mode") or "").strip().lower()
+        guided_instruction = str(body.get("guided_instruction") or "").strip()[:800]
+        ctx_turns = int(cfg.get("context_turns", 16))
+        enable_meta = bool(cfg.get("enable_meta_sync", True))
+        timeout_sec = int(cfg.get("timeout", 240))
+
+        dice_check = None
+        if bool(sess.get("dice_enabled", False)) and not as_swipe and (body.get("roll_stat") or self._should_auto_roll(user_input)):
+            stat = str(body.get("roll_stat") or self._infer_roll_stat(user_input))
+            dc = int(body.get("roll_dc") or 45)
+            dice_check = store.perform_check(
+                action=user_input[:24],
+                stat_name=stat,
+                difficulty=dc,
+                session_id=sess["id"],
+                save_pending=True,
+            )
+
+        prep = store.prepare_turn(user_input, session_id=sess["id"], recent_turns=ctx_turns, as_swipe=as_swipe)
+        system_prompt, messages = build_chat_messages(
+            prep=prep,
+            user_input=user_input,
+            enable_meta_sync=enable_meta,
+            dice_check=dice_check,
+            as_swipe=as_swipe,
+            length_mode=length_mode,
+            guided_instruction=guided_instruction,
+        )
+        from core.llm_api import build_prompt_inspection, format_empty_response_reason
+
+        _pre_inspect = build_prompt_inspection(
+            system_prompt,
+            messages,
+            prep=prep,
+            usage_out=None,
+            guided_instruction=guided_instruction,
+            model=req_model or "agy-default",
+        )
+        with _LAST_PROMPT_INSPECT_LOCK:
+            _LAST_PROMPT_INSPECT[sess["id"]] = _pre_inspect
+            _LAST_PROMPT_INSPECT["_latest"] = _pre_inspect
+        sent_user_api_content = (
+            messages[-1]["content"] if (messages and messages[-1]["role"] == "user") else user_input
+        )
+
+        branch_name = str(sess.get("active_branch") or "main")
+        head_node_id = str((sess.get("branches") or {}).get(branch_name) or "")
+        existing_thread = agy_mgr.get_thread(sess["id"], branch_name)
+        can_resume = bool(
+            not as_swipe
+            and existing_thread
+            and existing_thread.get("conv_id")
+            and head_node_id
+            and str(existing_thread.get("last_node_id") or "") == head_node_id
+            and (not req_model or not existing_thread.get("model") or existing_thread.get("model") == req_model)
+        )
+        resume_conv_id = str(existing_thread["conv_id"]) if (can_resume and existing_thread) else ""
+
+        self._begin_sse_response()
+        full_chunks: list[str] = []
+        try:
+            self._send_sse_event({
+                "type": "start",
+                "model": req_model or "antigravity",
+                "effort": req_effort,
+                "as_swipe": as_swipe,
+                "resumed_thread": bool(resume_conv_id),
+                "engine": "agy_cli",
+            })
+            if dice_check:
+                self._send_sse_event({"type": "dice", "check": dice_check})
+
+            thinking_chars = 0
+            in_meta = False
+            meta_buf = ""
+            last_choices_sig: tuple[tuple[str, ...], str, bool] = ((), "", False)
+            hold_buf = ""
+            tag_len = len(META_OPEN_TAG)
+
+            def _try_emit_early_choices() -> None:
+                nonlocal last_choices_sig
+                done_ch, part_ch, closed = extract_streaming_choices(meta_buf)
+                if not done_ch and not part_ch:
+                    return
+                sig = (tuple(done_ch), part_ch, closed)
+                if sig == last_choices_sig:
+                    return
+                last_choices_sig = sig
+                self._send_sse_event({
+                    "type": "choices",
+                    "choices": done_ch,
+                    "partial": part_ch,
+                    "complete": closed,
+                })
+
+            usage_out: dict[str, Any] = {}
+            cli_meta_out: dict[str, Any] = {}
+            sandbox_cwd = agy_mgr._ensure_sandbox_dir()
+
+            def _run_stream(conv_id_to_use: str) -> None:
+                nonlocal thinking_chars, in_meta, meta_buf, hold_buf
+                prompt_text = build_agy_cli_prompt(
+                    system_prompt=system_prompt,
+                    messages=messages,
+                    resume_thread=bool(conv_id_to_use),
+                    enable_meta_sync=enable_meta,
+                )
+                for kind, delta in stream_agy_cli_events(
+                    bin_path=bin_path,
+                    prompt_text=prompt_text,
+                    model=req_model,
+                    effort=req_effort,
+                    conversation_id=conv_id_to_use,
+                    cwd=sandbox_cwd,
+                    timeout=timeout_sec,
+                    usage_out=usage_out,
+                    meta_out=cli_meta_out,
+                ):
+                    if kind == "thinking":
+                        thinking_chars += len(delta)
+                        self._send_sse_event({"type": "thinking", "text": delta})
+                        continue
+                    full_chunks.append(delta)
+                    if in_meta:
+                        meta_buf += delta
+                        _try_emit_early_choices()
+                        continue
+                    hold_buf += delta
+                    tag_idx = hold_buf.lower().find(META_OPEN_TAG)
+                    if tag_idx >= 0:
+                        visible = hold_buf[:tag_idx]
+                        if visible:
+                            self._send_sse_event({"type": "delta", "text": visible})
+                        in_meta = True
+                        meta_buf = hold_buf[tag_idx + tag_len :]
+                        hold_buf = ""
+                        self._send_sse_event({"type": "meta_syncing"})
+                        _try_emit_early_choices()
+                    else:
+                        keep = 0
+                        max_k = min(len(hold_buf), tag_len - 1)
+                        hold_low = hold_buf.lower()
+                        for k in range(max_k, 0, -1):
+                            if META_OPEN_TAG.startswith(hold_low[-k:]):
+                                keep = k
+                                break
+                        visible = hold_buf[:-keep] if keep else hold_buf
+                        hold_buf = hold_buf[-keep:] if keep else ""
+                        if visible:
+                            self._send_sse_event({"type": "delta", "text": visible})
+
+            try:
+                _run_stream(resume_conv_id)
+            except Exception:
+                # If resuming an older CLI conversation failed before any text arrived, retry once with a fresh thread
+                if resume_conv_id and not full_chunks:
+                    usage_out.clear()
+                    cli_meta_out.clear()
+                    resume_conv_id = ""
+                    _run_stream("")
+                else:
+                    raise
+
+            if not in_meta and hold_buf:
+                self._send_sse_event({"type": "delta", "text": hold_buf})
+
+            raw_full = "".join(full_chunks)
+            prose, meta = parse_tavern_meta(raw_full)
+            effective_model = str(cli_meta_out.get("model") or req_model or "antigravity")
+            _post_inspect = build_prompt_inspection(
+                system_prompt,
+                messages,
+                prep=prep,
+                usage_out=usage_out,
+                guided_instruction=guided_instruction,
+                model=effective_model,
+            )
+            with _LAST_PROMPT_INSPECT_LOCK:
+                _LAST_PROMPT_INSPECT[sess["id"]] = _post_inspect
+                _LAST_PROMPT_INSPECT["_latest"] = _post_inspect
+            if not prose.strip():
+                raise RuntimeError(format_empty_response_reason(usage_out, thinking_chars=thinking_chars))
+
+            state_patch: dict[str, Any] = {}
+            for k in ("mood", "location", "time", "weather", "outfit", "inner_thought"):
+                if meta.get(k) not in (None, ""):
+                    state_patch[k] = str(meta[k])
+            if meta.get("affection_delta") not in (None, "", 0):
+                try:
+                    state_patch["affection_delta"] = int(meta["affection_delta"])
+                except (ValueError, TypeError):
+                    pass
+            if isinstance(meta.get("custom"), dict) and meta["custom"]:
+                state_patch["custom"] = {str(k): str(v) for k, v in meta["custom"].items()}
+            if meta.get("inventory_add"):
+                state_patch["inventory_add"] = meta["inventory_add"]
+            if meta.get("inventory_remove"):
+                state_patch["inventory_remove"] = meta["inventory_remove"]
+
+            def _as_str_list(val: Any) -> list[str] | None:
+                if isinstance(val, list):
+                    out = [str(x).strip() for x in val if str(x).strip()]
+                    return out or None
+                return None
+
+            choices_list = _as_str_list(meta.get("choices"))
+            usage_for_save: dict[str, Any] | None = None
+            if usage_out:
+                pt_val = int(usage_out.get("prompt_tokens") or 0)
+                ct_val = int(usage_out.get("cached_tokens") or 0)
+                usage_out["miss_tokens"] = max(0, pt_val - ct_val)
+                if pt_val > 0:
+                    usage_for_save = dict(usage_out)
+                    usage_for_save["model"] = effective_model
+
+            clock_delta_val: int | None = None
+            if meta.get("clock_delta") not in (None, ""):
+                try:
+                    clock_delta_val = int(meta["clock_delta"])
+                except (ValueError, TypeError):
+                    clock_delta_val = None
+
+            commit_res = store.commit_turn(
+                user_input=user_input,
+                assistant_reply=prose,
+                state_patch=state_patch or None,
+                summary_update=str(meta.get("summary") or "").strip() or None,
+                facts_add=_as_str_list(meta.get("facts")),
+                choices=choices_list,
+                check_result=dice_check,
+                node_title=str(meta.get("title") or "").strip() or None,
+                npcs_spec=_as_str_list(meta.get("npcs")),
+                remove_npcs=_as_str_list(meta.get("remove_npcs")),
+                companions_spec=_as_str_list(meta.get("companions")),
+                marry_spec=_as_str_list(meta.get("marry")),
+                children_spec=_as_str_list(meta.get("children")),
+                char_aff_spec=_as_str_list(meta.get("char_aff")),
+                player_info=_as_str_list(meta.get("player_info")),
+                player_abilities=_as_str_list(meta.get("player_abilities")),
+                act_next=bool(meta.get("act_next", False)),
+                clock_delta=clock_delta_val,
+                session_id=sess["id"],
+                as_swipe=as_swipe,
+                summary_only=False,
+                prep=prep,
+                user_api_content=sent_user_api_content,
+                assistant_api_content=raw_full,
+                usage=usage_for_save,
+            )
+
+            # Bind / refresh the CLI conversation ID for fast cached follow-ups on this branch
+            new_conv_id = str(cli_meta_out.get("conversation_id") or resume_conv_id or "").strip()
+            if new_conv_id:
+                try:
+                    updated_sess = store.get_session(session_id=sess["id"])
+                    updated_branch = str(updated_sess.get("active_branch") or branch_name)
+                    new_head = str(
+                        commit_res.get("node_id")
+                        or (updated_sess.get("branches") or {}).get(updated_branch)
+                        or ""
+                    )
+                    prev_turns = int((existing_thread or {}).get("turns", 0)) if resume_conv_id else 0
+                    agy_mgr.save_thread(
+                        sess["id"],
+                        updated_branch,
+                        conv_id=new_conv_id,
+                        last_node_id=new_head,
+                        floor=int(commit_res.get("floor") or updated_sess.get("current_floor") or 0),
+                        model=effective_model,
+                        effort=req_effort,
+                        turns=prev_turns + 1,
+                    )
+                except Exception:
+                    pass
+
+            self._send_sse_event({
+                "type": "done",
+                "result": commit_res,
+                "prose": prose,
+                "meta": meta,
+                "usage": usage_out,
+                "conversation_id": new_conv_id,
+            })
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
+        except Exception as exc:
+            draft_info = _rescue_turn_error(
+                store=store,
+                session_id=sess["id"],
+                user_input=user_input,
+                raw_partial="".join(full_chunks),
+                exc=exc,
+            )
+            try:
+                err_ev: dict[str, Any] = {"type": "error", "error": _sanitize_error_msg(exc)}
+                if draft_info.get("draft_text"):
+                    err_ev["draft_text"] = draft_info["draft_text"]
+                    err_ev["draft_file"] = draft_info.get("draft_file", "")
+                self._send_sse_event(err_ev)
+            except OSError:
+                pass
+
     def _begin_sse_response(self) -> None:
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
@@ -1872,6 +2781,181 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 mode=str(body.get("mode") or "create"),
                 player_role=str(body.get("player_role") or ""),
                 extra_note=str(body.get("extra_note") or ""),
+            ):
+                self._send_sse_event(ev)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
+        except Exception as exc:
+            try:
+                self._send_sse_event({"type": "error", "error": _sanitize_error_msg(exc)})
+            except OSError:
+                pass
+
+    def _handle_agy_cli_agent_stream(self, body: dict[str, Any]) -> None:
+        """Run the full AGY-Tavern AI Copilot ReAct tool loop powered directly by local `agy` CLI."""
+        store = self.store
+        agy_mgr = AgyCliManager(store)
+        cfg = agy_mgr.load_config()
+        bin_path = find_agy_binary(str(cfg.get("custom_bin_path") or ""))
+        if not bin_path:
+            self._send_json({"error": "未检测到本机官方 agy CLI，请先安装并登录 Antigravity CLI"}, 400)
+            return
+
+        message = str(body.get("message") or "").strip()
+        attachments = body.get("attachments") if isinstance(body.get("attachments"), list) else []
+        if not message and not attachments:
+            self._send_json({"error": "指令或附件不能同时为空"}, 400)
+            return
+        if not message and attachments:
+            message = "请查看我上传的文件或图片，并告诉我需要如何处理。"
+        history = body.get("history") if isinstance(body.get("history"), list) else []
+
+        req_model = str(body.get("model") if "model" in body else cfg.get("model") or "").strip()
+        req_effort = str(body.get("effort") if "effort" in body else cfg.get("effort") or "").strip().lower()
+        if req_effort not in AGY_EFFORT_LEVELS:
+            req_effort = ""
+        try:
+            max_steps = min(8, max(1, int(body.get("max_steps", 6))))
+        except (TypeError, ValueError):
+            max_steps = 6
+        timeout_sec = max(30, min(900, int(cfg.get("timeout", 240))))
+        sandbox_cwd = agy_mgr._ensure_sandbox_dir()
+
+        def _detect_raster_ext(raw_bytes: bytes) -> str:
+            if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                return ".png"
+            if raw_bytes.startswith(b"\xff\xd8\xff"):
+                return ".jpg"
+            if raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+                return ".gif"
+            if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+                return ".webp"
+            return ""
+
+        def _stage_copilot_images(raw_imgs: list[dict[str, Any]], target_dir: str) -> list[str]:
+            saved_names: list[str] = []
+            max_img_bytes = 10 * 1024 * 1024
+            for idx, img_item in enumerate(raw_imgs[:4], start=1):
+                if not isinstance(img_item, dict):
+                    continue
+                b64 = str(img_item.get("data") or "").strip()
+                if not b64:
+                    continue
+                try:
+                    raw_b = base64.b64decode(b64, validate=False)
+                except Exception:
+                    continue
+                if not raw_b or len(raw_b) > max_img_bytes:
+                    continue
+                ext = _detect_raster_ext(raw_b)
+                if not ext:
+                    continue
+                fname = f"upload_{idx:02d}{ext}"
+                (Path(target_dir) / fname).write_bytes(raw_b)
+                saved_names.append(fname)
+            return saved_names
+
+        def _agy_copilot_stream_fn(
+            _prof: dict[str, Any],
+            sys_prompt: str,
+            messages: list[dict[str, Any]],
+        ):
+            step_imgs: list[dict[str, Any]] = []
+            for m in messages:
+                if isinstance(m, dict) and isinstance(m.get("images"), list) and m["images"]:
+                    step_imgs.extend(m["images"])
+
+            tmp_ctx = tempfile.TemporaryDirectory(prefix="agy_copilot_img_", dir=sandbox_cwd) if step_imgs else None
+            try:
+                staged_files: list[str] = []
+                run_cwd = sandbox_cwd
+                if tmp_ctx is not None:
+                    staged_files = _stage_copilot_images(step_imgs, tmp_ctx.name)
+                    if staged_files:
+                        run_cwd = tmp_ctx.name
+
+                if staged_files:
+                    file_list_str = ", ".join(staged_files)
+                    guard = (
+                        "【AGY-Tavern 反重力直连 AI 管家协议（最高优先级）】\n"
+                        f"1. 本轮玩家上传了 {len(staged_files)} 张图片并已安全暂存于当前隔离沙盒目录中（文件名：{file_list_str}）。"
+                        "你【仅允许】调用 `read_file` 读取上述指定图片文件以查看画面内容；严禁访问目录外的任何路径，严禁调用终端命令、写文件、浏览器、MCP 或子智能体等任何其他本地工具。\n"
+                        "2. 看清图片内容后，如需读写酒馆资产/存档，仍只能且必须严格按下方系统提示中的 `<agent_action>{\"tool\":...,\"args\":{...}}</agent_action>` 格式输出酒馆内置工具标签。\n"
+                        "3. 其余内容直接用清晰友好的中文回复玩家。\n"
+                    )
+                else:
+                    guard = (
+                        "【AGY-Tavern 反重力直连 AI 管家协议（最高优先级）】\n"
+                        "1. 严禁调用任何本地文件、终端命令、浏览器、MCP 或子智能体工具，不要读写任何磁盘文件。\n"
+                        "2. 如需读写酒馆资产/存档，只能且必须严格按下方系统提示中的 `<agent_action>{\"tool\":...,\"args\":{...}}</agent_action>` 格式输出酒馆内置工具标签。\n"
+                        "3. 其余内容直接用清晰友好的中文回复玩家。\n"
+                    )
+
+                parts: list[str] = [guard]
+                if str(sys_prompt or "").strip():
+                    parts.append("========== 酒馆 AI 管家系统协议 ==========\n" + str(sys_prompt).strip())
+                if messages:
+                    hist_lines: list[str] = ["========== 对话与工具执行记录 =========="]
+                    for m in messages:
+                        role = "玩家" if m.get("role") == "user" else "AI管家"
+                        content = str(m.get("content") or "").strip()
+                        if step_imgs and not staged_files:
+                            content = re.sub(
+                                r"（用户同时上传了\s*\d+\s*张图片，请结合图片内容直接回复或调用酒馆工具处理。）",
+                                "（用户尝试上传的图片格式无效或已损坏，无法读取画面内容，请礼貌提示用户重新上传 PNG/JPG/WebP/GIF 图片。）",
+                                content,
+                            )
+                        if content:
+                            hist_lines.append(f"【{role}】\n{content}")
+                    parts.append("\n\n".join(hist_lines))
+                if staged_files:
+                    listing = "\n".join(f"- {fn}" for fn in staged_files)
+                    parts.append(
+                        "========== 本轮沙盒暂存图片（请先用 read_file 查看） ==========\n"
+                        f"{listing}"
+                    )
+                prompt_text = "\n\n".join(parts)
+                for kind, delta in stream_agy_cli_events(
+                    bin_path=bin_path,
+                    prompt_text=prompt_text,
+                    model=req_model,
+                    effort=req_effort,
+                    conversation_id="",
+                    cwd=run_cwd,
+                    timeout=timeout_sec,
+                ):
+                    if kind == "thinking":
+                        yield ("thinking", delta)
+                    elif delta:
+                        yield ("content", delta)
+            finally:
+                if tmp_ctx is not None:
+                    try:
+                        tmp_ctx.cleanup()
+                    except Exception:
+                        pass
+
+        fake_profile: dict[str, Any] = {
+            "id": "agy_cli",
+            "name": "反重力直连",
+            "provider": "agy_cli",
+            "model": req_model or "antigravity",
+            "base_url": "",
+            "api_key": "",
+            "max_tokens": 6144,
+            "temperature": 0.6,
+        }
+
+        self._begin_sse_response()
+        try:
+            for ev in run_tavern_agent_stream(
+                store=store,
+                profile=fake_profile,
+                history=history,
+                user_message=message,
+                max_steps=max_steps,
+                attachments=attachments,
+                stream_fn=_agy_copilot_stream_fn,
             ):
                 self._send_sse_event(ev)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -1917,6 +3001,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 pass
 
     def do_POST(self) -> None:
+        global LAN_PIN_CODE, LAN_AUTH_TOKEN
         ok, reason = self._check_local_request(require_same_origin=True)
         if not ok:
             self._send_json({"error": reason}, 403)
@@ -1929,6 +3014,15 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
             store = self.store
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
             if path == "/api/lan/auth":
+                client_ip = str((self.client_address or ("", 0))[0] or "unknown")
+                locked_sec = _lan_auth_check_rate_limit(client_ip)
+                if locked_sec > 0:
+                    msg = f"尝试次数过多，请 {locked_sec} 秒后再试"
+                    if ctype == "application/json":
+                        self._send_json({"ok": False, "error": msg, "retry_after": locked_sec}, 429)
+                    else:
+                        self._send_bytes(_lan_pin_login_html(msg), "text/html; charset=utf-8", status=429)
+                    return
                 raw = self._read_raw_body(4096, label="PIN验证")
                 pin_val = ""
                 if ctype == "application/json":
@@ -1939,26 +3033,35 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 else:
                     qs_form = parse_qs(raw.decode("utf-8", errors="replace"))
                     pin_val = str((qs_form.get("pin") or [""])[0]).strip()
-                if LAN_MODE_ENABLED and LAN_PIN_CODE and secrets.compare_digest(pin_val, LAN_PIN_CODE):
+                pin_ok = bool(
+                    (LAN_MODE_ENABLED and LAN_PIN_CODE and secrets.compare_digest(pin_val, LAN_PIN_CODE))
+                    or COMPANION.verify_pin(pin_val)
+                )
+                if pin_ok:
+                    _lan_auth_clear_failure(client_ip)
+                    auth_tok = COMPANION.auth_token or LAN_AUTH_TOKEN
                     if ctype == "application/json":
                         self._send_bytes(
                             json.dumps({"ok": True}).encode("utf-8"),
                             "application/json; charset=utf-8",
-                            extra_headers={"Set-Cookie": f"agy_lan_token={LAN_AUTH_TOKEN}; Path=/; HttpOnly; SameSite=Lax"},
+                            extra_headers={"Set-Cookie": f"agy_lan_token={auth_tok}; Path=/; HttpOnly; SameSite=Lax"},
                         )
                     else:
                         self.send_response(302)
-                        self.send_header("Location", "/")
-                        self.send_header("Set-Cookie", f"agy_lan_token={LAN_AUTH_TOKEN}; Path=/; HttpOnly; SameSite=Lax")
+                        self.send_header("Location", "/m")
+                        self.send_header("Set-Cookie", f"agy_lan_token={auth_tok}; Path=/; HttpOnly; SameSite=Lax")
                         self.end_headers()
                 else:
+                    lock_now = _lan_auth_record_failure(client_ip)
+                    err_txt = f"口令错误次数过多，已锁定 {lock_now} 秒" if lock_now else "口令错误，请核对电脑端显示的 6 位 PIN"
+                    status_code = 429 if lock_now else 401
                     if ctype == "application/json":
-                        self._send_json({"ok": False, "error": "口令错误"}, 401)
+                        self._send_json({"ok": False, "error": err_txt}, status_code)
                     else:
-                        self._send_bytes(_lan_pin_login_html("口令错误，请核对电脑端显示的 6 位 PIN"), "text/html; charset=utf-8", status=401)
+                        self._send_bytes(_lan_pin_login_html(err_txt), "text/html; charset=utf-8", status=status_code)
                 return
 
-            if LAN_MODE_ENABLED and not self._is_lan_authenticated():
+            if _is_companion_active() and not self._is_lan_authenticated():
                 self._send_json({"error": "需要局域网 PIN 口令验证", "lan_auth_required": True}, 401)
                 return
 
@@ -1988,6 +3091,14 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 raw_bytes = self._read_raw_body(MAX_BG_UPLOAD_BYTES, label="背景图片")
                 info = _save_custom_bg_bytes(store, raw_bytes)
                 self._send_json({"ok": True, **info})
+                return
+
+            if path == "/api/novel/reader_cover" and ctype != "application/json":
+                qs = parse_qs(parsed.query)
+                nid = unquote(str((qs.get("novel_id") or [""])[0])).strip()
+                raw_bytes = self._read_raw_body(5 * 1024 * 1024, label="小说封面图片")
+                meta = _save_reader_cover_bytes(store, nid, raw_bytes)
+                self._send_json({"ok": True, "meta": meta})
                 return
 
             body = self._read_json_body()
@@ -2182,6 +3293,122 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     source_ids=list(body["source_ids"]) if isinstance(body.get("source_ids"), list) and body["source_ids"] else None,
                     use_llm_tags=bool(body.get("use_llm_tags", False)),
                     search_mode=str(body.get("search_mode") or "auto").strip(),
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/scenario/bind_novel":
+                res = bind_local_novel_to_scenario(
+                    store,
+                    scenario_id=str(body.get("scenario_id") or "").strip(),
+                    novel_id=str(body.get("novel_id") or "").strip(),
+                )
+                _invalidate_live_cache()
+                self._send_json(res)
+                return
+
+            if path == "/api/workshop/sources/save":
+                src_list = body.get("sources")
+                if not isinstance(src_list, list):
+                    self._send_json({"error": "sources 必须是列表"}, 400)
+                    return
+                saved = save_workshop_sources(store, src_list)
+                self._send_json({"ok": True, "sources": saved})
+                return
+
+            if path == "/api/workshop/install":
+                res = install_workshop_item(
+                    store,
+                    pack_id=str(body.get("pack_id") or "").strip(),
+                    download_url=str(body.get("download_url") or "").strip(),
+                    name=str(body.get("name") or "").strip(),
+                    version=str(body.get("version") or "1.0.0").strip(),
+                    registry_id=str(body.get("registry_id") or "official_agy_workshop").strip(),
+                    expected_sha256=str(body.get("sha256") or "").strip(),
+                    conflict_policy=str(body.get("conflict_policy") or "overwrite").strip(),
+                )
+                _invalidate_live_cache()
+                self._send_json(res)
+                return
+
+            if path == "/api/workshop/export_submission":
+                tags_raw = body.get("tags")
+                if isinstance(tags_raw, str):
+                    tags_list = [t.strip() for t in tags_raw.replace("，", ",").split(",") if t.strip()]
+                elif isinstance(tags_raw, list):
+                    tags_list = [str(t).strip() for t in tags_raw if str(t).strip()]
+                else:
+                    tags_list = []
+                cover_raw_bytes: bytes | None = None
+                cover_b64 = str(body.get("cover_base64") or "").strip()
+                if cover_b64:
+                    if "," in cover_b64 and cover_b64.lower().startswith("data:image/"):
+                        cover_b64 = cover_b64.split(",", 1)[1]
+                    try:
+                        cover_raw_bytes = base64.b64decode(cover_b64)
+                    except Exception:
+                        self._send_json({"error": "封面图片编码无效，请重新选择 PNG/JPG/WebP 图片"}, 400)
+                        return
+                fname, raw_zip, info = export_workshop_submission(
+                    store,
+                    pack_id=str(body.get("pack_id") or "").strip(),
+                    name=str(body.get("name") or "").strip(),
+                    category=str(body.get("category") or "scenario").strip(),
+                    author=str(body.get("author") or "").strip(),
+                    author_url=str(body.get("author_url") or "").strip(),
+                    version=str(body.get("version") or "1.0.0").strip(),
+                    description=str(body.get("description") or "").strip(),
+                    tags=tags_list,
+                    scenario_ids=list(body.get("scenario_ids") or []),
+                    character_ids=list(body.get("character_ids") or []),
+                    lorebook_ids=list(body.get("lorebook_ids") or []),
+                    persona_ids=list(body.get("persona_ids") or []),
+                    preset_ids=list(body.get("preset_ids") or []),
+                    directive_ids=list(body.get("directive_ids") or []),
+                    include_directives=bool(body.get("include_directives", False)),
+                    cover_bytes=cover_raw_bytes,
+                    auto_cover_from_avatar=bool(body.get("auto_cover_from_avatar", True)),
+                )
+                self._send_json({
+                    "ok": True,
+                    "filename": fname,
+                    "zip_base64": base64.b64encode(raw_zip).decode("ascii"),
+                    "size_bytes": len(raw_zip),
+                    **info,
+                })
+                return
+
+            if path == "/api/media/magius_unlock":
+                passphrase = str(body.get("passphrase") or "").strip()
+                ok_unlock = is_nsfw_passphrase_valid(passphrase)
+                self._send_json({
+                    "ok": ok_unlock,
+                    "unlocked": ok_unlock,
+                    "error": "" if ok_unlock else "暗号不正确，仍保持全年龄安全模式",
+                }, 200 if ok_unlock else 403)
+                return
+
+            if path == "/api/media/magius_search":
+                api_base = str(body.get("api_base") or "").strip() or get_magius_api_base(store)
+                res = magius_search_artworks(
+                    str(body.get("query") or "").strip(),
+                    kind=str(body.get("kind") or "sprite").strip().lower(),
+                    sub_source=str(body.get("source") or "pixiv").strip().lower(),
+                    include_tags=body.get("include_tags") if isinstance(body.get("include_tags"), list) else [],
+                    exclude_tags=body.get("exclude_tags") if isinstance(body.get("exclude_tags"), list) else [],
+                    order=str(body.get("order") or "popular_d").strip(),
+                    mode=str(body.get("mode") or "safe").strip(),
+                    s_mode=str(body.get("s_mode") or "s_tag").strip(),
+                    work_type=str(body.get("work_type") or "illust").strip(),
+                    ai_filter=str(body.get("ai_filter") or "all").strip(),
+                    min_bookmarks=max(0, int(body.get("min_bookmarks", 0) or 0)),
+                    page=max(1, int(body.get("page", 1) or 1)),
+                    chunk_pages=max(1, min(4, int(body.get("chunk_pages", 3) or 3))),
+                    limit=max(4, min(100, int(body.get("limit", 72) or 72))),
+                    auto_map_jp=bool(body.get("auto_map_jp", True)),
+                    api_base=api_base,
+                    nsfw_passphrase=str(body.get("nsfw_passphrase") or "").strip(),
+                    timeout=20.0,
                 )
                 self._send_json(res)
                 return
@@ -2731,9 +3958,48 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/novel/delete":
+                nid = str(body["novel_id"])
                 nw = NovelWorkshop(store.root)
-                nw.delete_novel(str(body["novel_id"]))
+                nw.delete_novel(nid)
+                _cleanup_reader_novel_records(store, nid)
                 self._send_json({"ok": True})
+                return
+
+            if path == "/api/novel/reader_meta":
+                nid = str(body.get("novel_id") or "").strip()
+                ct = body.get("custom_title") if "custom_title" in body else None
+                clear_cov = bool(body.get("clear_cover", False))
+                meta = _update_reader_meta(store, nid, custom_title=ct, clear_cover=clear_cov)
+                self._send_json({"ok": True, "meta": meta})
+                return
+
+            if path == "/api/novel/reader_cover":
+                nid = str(body.get("novel_id") or "").strip()
+                img_url = str(body.get("image_url") or "").strip()
+                if img_url:
+                    fb_url = str(body.get("fallback_url") or "").strip()
+                    try:
+                        raw_bytes, _ = fetch_remote_image_for_proxy(img_url, fallback_url=fb_url)
+                    except Exception:
+                        if fb_url and fb_url != img_url:
+                            raw_bytes, _ = fetch_remote_image_for_proxy(fb_url)
+                        else:
+                            raise
+                else:
+                    raw_b64 = str(body.get("data_base64") or "").strip()
+                    if raw_b64.startswith("data:"):
+                        raw_b64 = raw_b64.split(",", 1)[-1]
+                    raw_bytes = base64.b64decode(raw_b64) if raw_b64 else b""
+                meta = _save_reader_cover_bytes(store, nid, raw_bytes)
+                self._send_json({"ok": True, "meta": meta})
+                return
+
+            if path == "/api/novel/progress":
+                nid = str(body.get("novel_id") or "").strip()
+                ch_idx = int(body.get("chapter_index") or 1)
+                ratio = float(body.get("scroll_ratio") or 0.0)
+                prog = _save_reader_progress_entry(store, nid, ch_idx, ratio)
+                self._send_json({"ok": True, "progress": prog})
                 return
 
             if path == "/api/novel/direct_read_create":
@@ -2744,6 +4010,9 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     novel_id=str(body.get("novel_id") or "").strip(),
                     target_chars_per_act=int(body.get("target_chars_per_act") or 12000),
                     player_role=str(body.get("player_role") or ""),
+                    protagonist_name=str(body.get("protagonist_name") or ""),
+                    start_chapter=int(body.get("start_chapter") or 1),
+                    auto_start=bool(body.get("auto_start", False)),
                     extra_note=str(body.get("extra_note") or ""),
                     use_light_llm=bool(body.get("use_light_llm", False)),
                     profile_id=str(body.get("profile_id") or "").strip() or None,
@@ -3265,6 +4534,96 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 self._handle_llm_chat_stream(body)
                 return
 
+            if path == "/api/agy_cli/chat_stream":
+                agy_mgr = AgyCliManager(store)
+                if not self._is_agy_cli_allowed_for_client(agy_mgr):
+                    self._send_json({"error": "为保护宿主机安全，默认禁止非本机客户端调用 agy CLI"}, 403)
+                    return
+                self._handle_agy_cli_chat_stream(body)
+                return
+
+            if path == "/api/agy_cli/agent_stream":
+                agy_mgr = AgyCliManager(store)
+                if not self._is_agy_cli_allowed_for_client(agy_mgr):
+                    self._send_json({"error": "为保护宿主机安全，默认禁止非本机客户端调用 agy CLI"}, 403)
+                    return
+                self._handle_agy_cli_agent_stream(body)
+                return
+
+            if path == "/api/agy_cli/settings":
+                agy_mgr = AgyCliManager(store)
+                if not self._is_agy_cli_allowed_for_client(agy_mgr):
+                    self._send_json({"error": "为保护宿主机安全，默认禁止非本机客户端修改 agy CLI 配置"}, 403)
+                    return
+                agy_mgr.update_settings(body, allow_bin_path=self._is_loopback_client())
+                try:
+                    act_sess = store.get_session()
+                except Exception:
+                    act_sess = None
+                payload_cli = agy_mgr.get_public_payload(active_session=act_sess, include_models=False)
+                payload_cli["is_local_client"] = self._is_loopback_client()
+                payload_cli["lan_restricted"] = False
+                self._send_json({"ok": True, "agy_cli": payload_cli})
+                return
+
+            if path == "/api/agy_cli/thread/reset":
+                agy_mgr = AgyCliManager(store)
+                if not self._is_agy_cli_allowed_for_client(agy_mgr):
+                    self._send_json({"error": "为保护宿主机安全，默认禁止非本机客户端操作 agy CLI 线程"}, 403)
+                    return
+                sess = store.get_session(session_id=body.get("session_id") or None)
+                br = str(body.get("branch") or sess.get("active_branch") or "main")
+                self._send_json(agy_mgr.reset_thread(sess["id"], br))
+                return
+
+            if path == "/api/agy_cli/thread/compact":
+                agy_mgr = AgyCliManager(store)
+                if not self._is_agy_cli_allowed_for_client(agy_mgr):
+                    self._send_json({"error": "为保护宿主机安全，默认禁止非本机客户端操作 agy CLI 线程"}, 403)
+                    return
+                sess = store.get_session(session_id=body.get("session_id") or None)
+                br = str(body.get("branch") or sess.get("active_branch") or "main")
+                self._send_json(agy_mgr.compact_thread(sess["id"], br))
+                return
+
+            if path == "/api/companion/toggle":
+                if not self._is_loopback_client():
+                    self._send_json({"error": "为保护宿主机安全，局域网伴侣开关仅允许在电脑本机操作"}, 403)
+                    return
+                want_on = bool(body.get("enabled", True))
+                if want_on:
+                    pref_port = int(body["port"]) if body.get("port") else None
+                    custom_pin = str(body.get("pin") or "").strip()
+                    st = COMPANION.enable(preferred_port=pref_port, custom_pin=custom_pin)
+                else:
+                    st = COMPANION.disable()
+                if LAN_MODE_ENABLED:
+                    LAN_PIN_CODE = COMPANION.pin_code
+                    LAN_AUTH_TOKEN = COMPANION.auth_token
+                st["is_local_client"] = True
+                self._send_json({"ok": True, "companion": st})
+                return
+
+            if path == "/api/companion/rotate_pin":
+                if not self._is_loopback_client():
+                    self._send_json({"error": "刷新局域网 PIN 仅允许在电脑本机操作"}, 403)
+                    return
+                st = COMPANION.rotate_pin(str(body.get("pin") or "").strip())
+                if LAN_MODE_ENABLED:
+                    LAN_PIN_CODE = COMPANION.pin_code
+                    LAN_AUTH_TOKEN = COMPANION.auth_token
+                st["is_local_client"] = True
+                self._send_json({"ok": True, "companion": st})
+                return
+
+            if path == "/api/lan/logout":
+                self._send_bytes(
+                    json.dumps({"ok": True}).encode("utf-8"),
+                    "application/json; charset=utf-8",
+                    extra_headers={"Set-Cookie": "agy_lan_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"},
+                )
+                return
+
             if path == "/api/llm/novel_distill_stream":
                 self._handle_llm_novel_distill_stream(body)
                 return
@@ -3388,6 +4747,17 @@ def _probe_instance_id(host: str, port: int) -> str | None:
     return None
 
 
+class _TavernHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer that avoids Windows SO_REUSEADDR port-hijacking so bind() detects collisions in <1ms."""
+
+    allow_reuse_address = sys.platform != "win32"
+
+    def server_bind(self) -> None:
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def run_server(
     host: str = "127.0.0.1",
     port: int = 8765,
@@ -3408,26 +4778,36 @@ def run_server(
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
 
+    server: ThreadingHTTPServer | None = None
     chosen_port: int | None = None
+    probe_host = "127.0.0.1" if host == "0.0.0.0" else host
     for candidate in range(port, port + 20):
-        if _port_in_use(host, candidate):
-            if _probe_instance_id(host, candidate) == INSTANCE_ID:
-                url = f"http://{host}:{candidate}"
+        try:
+            server = _TavernHTTPServer((host, candidate), TavernRequestHandler)
+            chosen_port = candidate
+            break
+        except OSError:
+            if _probe_instance_id(probe_host, candidate) == INSTANCE_ID:
+                url = f"http://{probe_host}:{candidate}"
                 print(f"AGY-Tavern Web UI is already running for this folder at {url}", flush=True)
                 if open_browser:
                     webbrowser.open(url)
                 return
             continue
-        chosen_port = candidate
-        break
 
-    if chosen_port is None:
+    if server is None or chosen_port is None:
         raise RuntimeError(f"Ports {port}-{port + 19} are all occupied.")
 
     local_url = f"http://127.0.0.1:{chosen_port}"
     url = local_url if host == "0.0.0.0" else f"http://{host}:{chosen_port}"
-    server = ThreadingHTTPServer((host, chosen_port), TavernRequestHandler)
     server.daemon_threads = True
+    COMPANION.configure_main(
+        host=host,
+        port=chosen_port,
+        handler_cls=TavernRequestHandler,
+        lan_mode=LAN_MODE_ENABLED,
+        lan_pin=LAN_PIN_CODE,
+    )
     print("==================================================", flush=True)
     print(f"  AGY-Tavern v{APP_VERSION} Web UI running at {url}", flush=True)
     if LAN_MODE_ENABLED:
@@ -3444,13 +4824,19 @@ def run_server(
         print("    4) 手机连不上请确认与电脑在同一 Wi-Fi，关闭 VPN/加速器，并在防火墙放行当前端口。", flush=True)
     print("  Close this window (or press Ctrl+C) to stop.", flush=True)
     print("==================================================", flush=True)
+    AgyCliManager(TavernRequestHandler.store).warm_up_async(include_models=True)
     if open_browser:
-        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
+        threading.Thread(target=webbrowser.open, args=(url,), daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            if COMPANION.enabled and not COMPANION.get_status(include_secrets=False).get("bound_by_main"):
+                COMPANION.disable()
+        except Exception:
+            pass
         server.server_close()
 
 

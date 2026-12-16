@@ -452,8 +452,8 @@
     if (!silent) {
       var found = FONT_MODES.find(function (m) { return m.id === ok; });
       if (typeof toast === "function") toast("📖 正文阅读字号已切换为：" + (found ? found.label : ok));
-      if (typeof ACTIVE_TAB !== "undefined" && (ACTIVE_TAB === "settings" || ACTIVE_TAB === "stage") && typeof render === "function") {
-        render({ preserveScroll: true });
+      if (typeof ACTIVE_TAB !== "undefined" && (ACTIVE_TAB === "settings" || ACTIVE_TAB === "stage") && typeof renderAll === "function") {
+        renderAll({ preserveScroll: true });
       }
     }
   }
@@ -504,17 +504,83 @@
     );
   }
 
+  function _parseDispositionFilename(disp, fallback) {
+    if (!disp) return fallback;
+    var mUtf8 = /filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)/i.exec(disp);
+    if (mUtf8 && mUtf8[1]) {
+      try {
+        var dec = decodeURIComponent(mUtf8[1].trim().replace(/^["']|["']$/g, ""));
+        if (dec) return dec;
+      } catch (_) {}
+    }
+    var mPlain = /filename\s*=\s*"([^"\r\n]+)"/i.exec(disp) || /filename\s*=\s*([^;\r\n]+)/i.exec(disp);
+    if (mPlain && mPlain[1]) {
+      var nm = mPlain[1].trim().replace(/^["']|["']$/g, "");
+      if (nm) return nm;
+    }
+    return fallback;
+  }
+
+  function _triggerAnchorDownload(url, filename) {
+    var a = document.createElement("a");
+    a.href = url;
+    if (filename) a.download = filename;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(function () { a.remove(); }, 800);
+  }
+
   function exportFullBackup() {
     var chk = document.getElementById("backupIncludeSecretsChk");
     var inc = chk && chk.checked ? "1" : "0";
     var url = "/api/backup/export?include_secrets=" + inc;
     if (typeof toast === "function") toast("📦 正在打包你的全部本地存档与资产…");
-    var a = document.createElement("a");
-    a.href = url;
-    a.download = "AGY-Tavern_Backup.zip";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+
+    // Android APK: prefer native bridge (Base64 for standard backups, WebView DownloadListener stream for huge zips)
+    if (window.AgyAndroid && typeof window.AgyAndroid.saveBase64File === "function") {
+      fetch(url)
+        .then(function (res) {
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          var fname = _parseDispositionFilename(res.headers.get("Content-Disposition"), "AGY-Tavern_Backup.zip");
+          return res.blob().then(function (blob) { return { blob: blob, fname: fname }; });
+        })
+        .then(function (pack) {
+          if (pack.blob.size > 24 * 1024 * 1024) {
+            _triggerAnchorDownload(url, pack.fname);
+            return;
+          }
+          var reader = new FileReader();
+          reader.onload = function () {
+            var dataUrl = String(reader.result || "");
+            var idx = dataUrl.indexOf(",");
+            var b64 = idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl;
+            var ok = false;
+            try {
+              ok = !!window.AgyAndroid.saveBase64File(pack.fname, "application/zip", b64);
+            } catch (_) {
+              ok = false;
+            }
+            if (ok) {
+              if (typeof toast === "function") {
+                toast("📱 备份已存入系统「下载/AGY-Tavern」目录：" + pack.fname);
+              }
+            } else {
+              _triggerAnchorDownload(url, pack.fname);
+            }
+          };
+          reader.onerror = function () {
+            _triggerAnchorDownload(url, pack.fname);
+          };
+          reader.readAsDataURL(pack.blob);
+        })
+        .catch(function () {
+          _triggerAnchorDownload(url, "AGY-Tavern_Backup.zip");
+        });
+      return;
+    }
+
+    _triggerAnchorDownload(url, "AGY-Tavern_Backup.zip");
   }
 
   function triggerRestoreBackup() {

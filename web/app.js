@@ -13,6 +13,29 @@ let SELECTED_TREE_NODE = null;
 const TAB_SCROLL = {};
 let LAST_STAGE_KEY = "";
 let LAST_STAGE_MSG_COUNT = 0;
+
+/* Per-session input draft persistence (survives refresh, tab switch & network failure) */
+window._agyDraft = (function () {
+  const PREFIX = "agy_input_draft_v1:";
+  function _key(sid) { return PREFIX + (sid || "global"); }
+  function load(sid) {
+    try { return localStorage.getItem(_key(sid)) || ""; } catch { return ""; }
+  }
+  function save(sid, val) {
+    try {
+      const s = String(val == null ? "" : val);
+      if (s.trim()) {
+        localStorage.setItem(_key(sid), s.slice(0, 20000));
+      } else {
+        localStorage.removeItem(_key(sid));
+      }
+    } catch {}
+  }
+  function clear(sid) {
+    try { localStorage.removeItem(_key(sid)); } catch {}
+  }
+  return { load, save, clear };
+})();
 let STAGE_SHOW_ALL_FLOORS = false;
 let STAGE_WINDOW_KEY = "";
 
@@ -85,7 +108,13 @@ function isUserBusyEditing() {
   if (typeof API_STREAMING !== "undefined" && API_STREAMING) return true;
   if (typeof NOVEL_DISTILLING !== "undefined" && NOVEL_DISTILLING) return true;
   if (EDITING_FLOOR !== null) return true;
-  if (document.querySelector(".modal-backdrop.open")) return true;
+  if (
+    document.querySelector(
+      ".modal-backdrop.open, .av-modal.open, .sce-backdrop.open, .agy-ce-backdrop.open, .extc-backdrop.open, .wt-modal-backdrop.open, .agy-lm-modal-backdrop, .mp-modal.open"
+    )
+  ) {
+    return true;
+  }
   const ae = document.activeElement;
   if (ae && ["INPUT", "TEXTAREA", "SELECT"].includes(ae.tagName)) return true;
   return false;
@@ -139,6 +168,7 @@ async function refresh(force = false) {
     LAST_HASH = h;
     DATA = snap;
     window.DATA = DATA;
+    if (typeof window.syncUpdaterBadges === "function") window.syncUpdaterBadges();
     renderAll();
   } catch (e) {
     console.error(e);
@@ -171,11 +201,18 @@ function renderAll(opts = {}) {
   const modeCard = document.getElementById("modeCard");
   if (modeCard) modeCard.style.display = apiOn ? "none" : "flex";
   const footerText = document.getElementById("syncFooterText");
+  const agyDirectOn = typeof isAgyDirectActive === "function" && isAgyDirectActive();
   if (footerText) {
     const ap = typeof getActiveApiProfile === "function" ? getActiveApiProfile() : null;
+    const ac = DATA.agy_cli || {};
     footerText.textContent = apiOn
       ? `⚡ API 直连满血模式 · 当前模型：${ap ? ap.model : "未配置"}（反重力端完全隔离不受影响）`
-      : "与 Antigravity 实时同步中 · 在反重力聊天框回复剧情，这里自动刷新楼层与状态";
+      : (agyDirectOn
+          ? `🌌 反重力 CLI 直连模式 · 模型：${ac.model || "账号默认"}${ac.effort ? ` · 思考:${ac.effort}` : ""}（独立线程 · 不影响桌面端其他对话）`
+          : "与 Antigravity 实时同步中 · 在反重力聊天框回复剧情，这里自动刷新楼层与状态");
+  }
+  if (window.AgyCliUI && typeof window.AgyCliUI.syncCompanionSidebarBadge === "function") {
+    window.AgyCliUI.syncCompanionSidebarBadge(DATA.companion);
   }
 
   const modeOn = activeSess ? Boolean(activeSess.tavern_mode) : Boolean(DATA.config.tavern_mode);
@@ -226,6 +263,7 @@ function renderAll(opts = {}) {
     if (vb) vb.classList.remove("vn-mode-host");
     if (ACTIVE_TAB === "codex") renderCodex();
     else if (ACTIVE_TAB === "scenarios") renderScenarios();
+    else if (ACTIVE_TAB === "workshop" && typeof renderWorkshop === "function") renderWorkshop();
     else if (ACTIVE_TAB === "novels") renderNovels();
     else if (ACTIVE_TAB === "worldtree") renderWorldTree();
     else if (ACTIVE_TAB === "characters") renderCharacters();
@@ -265,6 +303,7 @@ function renderTopbar() {
     bar.innerHTML = `
       <div class="topbar-row">
         <div class="topbar-title-group">
+          <button type="button" class="btn sm layout-toggle-btn desktop-left-toggle" data-layout-toggle="left" title="收起 / 展开左侧菜单栏" onclick="window.LayoutUI && window.LayoutUI.toggleLeft()">◧</button>
           <strong class="topbar-title" title="${esc(sess.character_name)}">✦ ${esc(sess.character_name)}</strong>
           <span class="pill" style="flex-shrink:0;">F${sess.current_floor}</span>
         </div>
@@ -272,6 +311,8 @@ function renderTopbar() {
           <select class="topbar-sel branch-sel" title="切换时间线分支" onchange="checkoutBranch(this.value)">${branchOpts}</select>
           <button class="btn sm" onclick="forkBranchPrompt()">＋ 分支</button>
           <button class="btn sm primary" onclick="saveSlotPrompt()">💾 SL 存档</button>
+          <button type="button" class="btn sm layout-toggle-btn top-detail-toggle" data-layout-toggle="topDetail" title="收起 / 展开顶部人设、预设与作者注释栏" onclick="window.LayoutUI && window.LayoutUI.toggleTopDetail()">▴</button>
+          <button type="button" class="btn sm layout-toggle-btn desktop-right-toggle" data-layout-toggle="right" title="收起 / 展开右侧状态栏" onclick="window.LayoutUI && window.LayoutUI.toggleRight()">◨</button>
         </div>
       </div>
       <div class="topbar-row secondary">
@@ -305,6 +346,7 @@ function renderTopbar() {
       stage: "🎭 剧场大厅",
       codex: "🧭 角色图鉴（玩家栏 · 伙伴栏 · 子嗣栏 · 角色栏）",
       scenarios: "📜 剧本库（Omnimundia 导演主线 + 倒计时危机 + 自动收录新角色）",
+      workshop: "🎨 创意工坊（官方精选 + 社区自定义工坊源订阅 · 一键安全安装与打包投稿）",
       novels: "📚 小说工坊（拖入 .epub/.docx/.txt/.md/.html 零成本切片选卷 · 一键蒸馏四件套）",
       worldtree: "🌳 世界树（可视化全部分支与世界线节点，点击任意节点跳跃或分叉）",
       characters: "🪪 角色卡库（支持 SillyTavern V2/V3 PNG & JSON）",
@@ -330,11 +372,15 @@ function renderTopbar() {
       : ACTIVE_TAB === "settings"
       ? `<button class="btn" onclick="window.ExtCenterUI && window.ExtCenterUI.open()">🧩 扩展引擎</button> <button class="btn primary" onclick="openPersonaModal(null)">＋ 新建人设卡</button>`
       : "";
-    bar.innerHTML = `<div class="topbar-left"><strong>${titles[ACTIVE_TAB]}</strong></div><div class="topbar-right">${rightBtn}</div>`;
+    bar.innerHTML = `<div class="topbar-left"><button type="button" class="btn sm layout-toggle-btn desktop-left-toggle" data-layout-toggle="left" title="收起 / 展开左侧菜单栏" onclick="window.LayoutUI && window.LayoutUI.toggleLeft()">◧</button><strong>${titles[ACTIVE_TAB]}</strong></div><div class="topbar-right">${rightBtn}</div>`;
+  }
+  if (window.LayoutUI && typeof window.LayoutUI.syncToggleButtons === "function") {
+    window.LayoutUI.syncToggleButtons();
   }
 }
 
 function renderStage(opts = {}) {
+  if (ACTIVE_TAB !== "stage") return;
   const body = document.getElementById("viewBody");
   const prevTop = body ? body.scrollTop : 0;
   const sess = DATA.active_session;
@@ -399,24 +445,27 @@ function renderStage(opts = {}) {
           : (sess.persona_avatar
               ? `<img class="avatar" style="cursor:pointer;" title="点击更换或 AI 生成主角头像" onclick="openAvatarStudio('persona','${escJs(sess.persona_id)}','${escJs(sess.persona_name)}','${escJs(sess.persona_avatar)}')" src="${esc(sess.persona_avatar)}" />`
               : `<div class="avatar" style="cursor:pointer;" title="点击上传或 AI 生成主角头像" onclick="openAvatarStudio('persona','${escJs(sess.persona_id)}','${escJs(sess.persona_name)}','')">👤</div>`);
-        const apiOnNow = typeof isApiMode === "function" && isApiMode();
+        const apiOnNow = typeof isDirectPlayMode === "function" ? isDirectPlayMode() : (typeof isApiMode === "function" && isApiMode());
         const swipeCtrl = isLast && m.role === "assistant"
           ? `${m.swipe_count > 1
               ? `<button class="btn sm" onclick="selectSwipe(${(m.swipe_index - 1 + m.swipe_count) % m.swipe_count})">◀</button>
                  <span class="tag">${m.swipe_index + 1}/${m.swipe_count}</span>
                  <button class="btn sm" onclick="selectSwipe(${(m.swipe_index + 1) % m.swipe_count})">▶</button>`
-              : ""}${apiOnNow && m.floor > 0 ? `<button class="btn sm" title="使用 API 重新生成本楼（新增 Swipe 版本）" onclick="regenerateLastSwipeApi()">🔄 重生成</button>` : ""}`
+              : ""}${apiOnNow && m.floor > 0 ? `<button class="btn sm" title="重新生成本楼（新增 Swipe 版本）" onclick="regenerateLastSwipeApi()">🔄 重生成</button>` : ""}`
           : "";
         const loreTags = (m.triggered_lore && m.triggered_lore.length)
           ? (() => {
               const allL = m.triggered_lore;
               const MAX_SHOW = 6;
+              let innerHtml = "";
               if (allL.length <= MAX_SHOW) {
-                return `<div class="lore-tags">${allL.map(l => `<span class="tag accent">📖 ${esc(l)}</span>`).join("")}</div>`;
+                innerHtml = `<div class="lore-tags">${allL.map(l => `<span class="tag accent">📖 ${esc(l)}</span>`).join("")}</div>`;
+              } else {
+                const vis = allL.slice(0, MAX_SHOW).map(l => `<span class="tag accent">📖 ${esc(l)}</span>`).join("");
+                const hid = allL.slice(MAX_SHOW).map(l => `<span class="tag accent">📖 ${esc(l)}</span>`).join("");
+                innerHtml = `<div class="lore-tags">${vis}<span class="lore-tags-extra" style="display:none;gap:4px;flex-wrap:wrap;">${hid}</span><button type="button" class="tag" style="cursor:pointer;" onclick="const ex=this.previousElementSibling;const open=ex.style.display!=='none';ex.style.display=open?'none':'inline-flex';this.textContent=open?'＋${allL.length - MAX_SHOW} 条已触发':'▲ 收起';">＋${allL.length - MAX_SHOW} 条已触发</button></div>`;
               }
-              const vis = allL.slice(0, MAX_SHOW).map(l => `<span class="tag accent">📖 ${esc(l)}</span>`).join("");
-              const hid = allL.slice(MAX_SHOW).map(l => `<span class="tag accent">📖 ${esc(l)}</span>`).join("");
-              return `<div class="lore-tags">${vis}<span class="lore-tags-extra" style="display:none;gap:4px;flex-wrap:wrap;">${hid}</span><button type="button" class="tag" style="cursor:pointer;" onclick="const ex=this.previousElementSibling;const open=ex.style.display!=='none';ex.style.display=open?'none':'inline-flex';this.textContent=open?'＋${allL.length - MAX_SHOW} 条已触发':'▲ 收起';">＋${allL.length - MAX_SHOW} 条已触发</button></div>`;
+              return `<div class="lore-tags-wrap"><button type="button" class="tag accent lore-summary-chip" onclick="this.parentElement.classList.toggle('mobile-expanded')">📖 已触发 ${allL.length} 条世界书 <span class="lore-caret">▾</span></button>${innerHtml}</div>`;
             })()
           : "";
         const u = m.usage && Number(m.usage.prompt_tokens || 0) > 0 ? m.usage : null;
@@ -536,26 +585,46 @@ function renderStage(opts = {}) {
 
 function renderActionDock() {
   const dock = document.getElementById("actionDock");
-  const sess = DATA.active_session;
-  if (!sess || (ACTIVE_TAB === "stage" && typeof isVnStageMode === "function" && isVnStageMode())) {
+  if (!dock) return;
+  const sess = DATA && DATA.active_session;
+  if (ACTIVE_TAB !== "stage" || !sess || (typeof isVnStageMode === "function" && isVnStageMode())) {
     dock.style.display = "none";
+    const dBar = document.getElementById("dockCollapseBar");
+    if (dBar) dBar.style.display = "none";
+    if (window.MascotPetUI && typeof window.MascotPetUI.relayout === "function") window.MascotPetUI.relayout();
     return;
   }
   dock.style.display = "flex";
+  const dBar = document.getElementById("dockCollapseBar");
+  if (dBar) dBar.style.display = "flex";
   if (typeof isApiMode === "function" && isApiMode() && typeof renderApiActionDock === "function") {
     renderApiActionDock(dock, sess);
-    return;
-  }
-  const diceOn = Boolean(sess.dice_enabled);
-  const prevDraft = document.getElementById("freeActionInput")?.value || "";
+  } else if (typeof isAgyDirectActive === "function" && isAgyDirectActive() && typeof renderAgyDirectDock === "function") {
+    renderAgyDirectDock(dock, sess);
+  } else {
+    const diceOn = Boolean(sess.dice_enabled);
+    const agyReady = Boolean(DATA && DATA.agy_cli && DATA.agy_cli.ready);
+    const curInp = document.getElementById("freeActionInput");
+    const sameSess = curInp && curInp.getAttribute("data-draft-sid") === String(sess.id || "");
+    const prevDraft = sameSess
+      ? (curInp.value || "")
+      : (window._agyDraft ? window._agyDraft.load(sess.id) : "");
 
-  dock.innerHTML = `
-    <div class="dice-row">
-      <input id="freeActionInput" type="text" style="flex:1;min-width:180px;" placeholder="输入自由台词或行动（回车复制发往反重力；选项已内嵌在最新剧情末尾）..." value="${esc(prevDraft)}" onkeydown="if(event.key==='Enter')copyCustomAction()" />
-      <button class="btn sm primary" onclick="copyCustomAction()">📋 复制发往反重力</button>
-      ${diceOn ? `<span class="tag accent">🎲 后台掷骰:开</span>` : ""}
-    </div>
-  `;
+    dock.innerHTML = `
+      <div class="dice-row">
+        <input id="freeActionInput" data-draft-sid="${esc(sess.id || "")}" type="text" style="flex:1;min-width:180px;" placeholder="输入自由台词或行动（回车复制发往反重力；选项已内嵌在最新剧情末尾）..." value="${esc(prevDraft)}" oninput="if(window._agyDraft)window._agyDraft.save(this.getAttribute('data-draft-sid'),this.value)" onkeydown="if(event.key==='Enter'&&!event.isComposing&&event.keyCode!==229)copyCustomAction()" />
+        <button class="btn sm primary" onclick="copyCustomAction()">📋 复制发往反重力</button>
+        ${agyReady ? `<button class="btn sm" title="检测到本机已登录官方 agy CLI，点击切回网页端直连发消息模式" onclick="window.AgyCliUI && window.AgyCliUI.setDirectMode(true)">🌌 切直连</button>` : ""}
+        ${diceOn ? `<span class="tag accent">🎲 后台掷骰:开</span>` : ""}
+      </div>
+    `;
+  }
+  if (window.LayoutUI && typeof window.LayoutUI.syncDockUi === "function") {
+    window.LayoutUI.syncDockUi();
+  }
+  if (window.MascotPetUI && typeof window.MascotPetUI.relayout === "function") {
+    window.MascotPetUI.relayout();
+  }
 }
 
 async function toggleDiceMode(enabled) {
@@ -589,7 +658,11 @@ async function copyCustomAction() {
   if (!raw) return toast("请先输入你的行动或台词，或者点击上方选项");
   await _copyText(raw);
   const inp = document.getElementById("freeActionInput");
-  if (inp) inp.value = "";
+  if (inp) {
+    const sid = inp.getAttribute("data-draft-sid") || (DATA?.active_session?.id || "");
+    inp.value = "";
+    if (window._agyDraft) window._agyDraft.clear(sid);
+  }
   toast("已复制行动指令！切回 Antigravity 聊天框按 Ctrl+V 回车即可推进下一楼～");
 }
 
@@ -1837,6 +1910,24 @@ function renderScenarios() {
               </div>
             </div>
             <div style="font-size:12.5px;color:var(--text-body);line-height:1.55;">${esc(sc.summary || sc.description || "")}</div>
+            ${(() => {
+              const bb = sc.book_binding && typeof sc.book_binding === "object" ? sc.book_binding : null;
+              const nid = String(sc.source_novel_id || sc.source_novel || "").trim();
+              if (!bb && !sc.direct_read_mode && !nid) return "";
+              const novels = DATA.novels || [];
+              const matched = nid ? novels.find(n => n.id === nid) : null;
+              const recTitle = (bb && bb.recommended_book_title) || (matched && matched.title) || sc.name || "原著";
+              if (matched) {
+                return `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;padding:5px 8px;border-radius:8px;background:var(--badge-green-bg);border:1px solid var(--badge-green-bd);font-size:11.5px;color:var(--badge-green-fg);">
+                  <span>📚 已挂载本地原著：<strong>${esc(matched.title || nid)}</strong></span>
+                  <button class="btn sm" type="button" onclick="if(window.wsOpenBindNovelModal)wsOpenBindNovelModal('${escJs(sc.id)}')">更换</button>
+                </div>`;
+              }
+              return `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;padding:5px 8px;border-radius:8px;background:var(--badge-accent-bg);border:1px solid var(--badge-accent-bd);font-size:11.5px;color:var(--badge-accent-fg);">
+                <span>📚 支持挂载本地原著《${esc(recTitle)}》解锁原著直读（不挂也能直接玩）</span>
+                <button class="btn sm primary" type="button" onclick="if(window.wsOpenBindNovelModal)wsOpenBindNovelModal('${escJs(sc.id)}')">🔗 挂载原著</button>
+              </div>`;
+            })()}
             <div style="display:flex;flex-direction:column;gap:3px;max-height:145px;overflow-y:auto;background:var(--bg-sub);border:1px solid var(--border);border-radius:8px;padding:7px 9px;">
               <div style="font-size:11px;color:var(--accent);font-weight:600;margin-bottom:2px;">章节目录（顺序连载，自动收录沿途登场人物）</div>
               ${acts.map(a => `<div style="font-size:11.5px;color:var(--text-muted);">${esc(a.title)}</div>`).join("")}
@@ -2897,6 +2988,137 @@ if (window.ExtCenterUI && typeof window.ExtCenterUI.setHooks === "function") {
     }).catch(() => {});
   }
 }
+
+/* ---- Collapsible Layout Controller (Desktop Sidebars + Topbar/Details + Action Dock) ---- */
+(function () {
+  const KEY = "agy_layout_ui_v1";
+  const DEFAULT_STATE = {
+    leftCollapsed: false,
+    rightCollapsed: false,
+    topDetailCollapsed: false,
+    topAllCollapsed: false,
+    dockAllCollapsed: false,
+    dockCompactDesktop: false,
+    dockCompactMobile: true,
+  };
+  let st = Object.assign({}, DEFAULT_STATE);
+  try {
+    const saved = JSON.parse(localStorage.getItem(KEY) || "null");
+    if (saved && typeof saved === "object") Object.assign(st, saved);
+  } catch (_) {}
+
+  function isMob() {
+    return window.innerWidth <= 768;
+  }
+  function save() {
+    try { localStorage.setItem(KEY, JSON.stringify(st)); } catch (_) {}
+  }
+  function isDockCompact() {
+    return isMob() ? Boolean(st.dockCompactMobile) : Boolean(st.dockCompactDesktop);
+  }
+  function syncToggleButtons() {
+    document.querySelectorAll('[data-layout-toggle="left"]').forEach(btn => {
+      btn.classList.toggle("is-collapsed", Boolean(st.leftCollapsed));
+      btn.title = st.leftCollapsed ? "展开左侧菜单栏" : "收起左侧菜单栏";
+    });
+    document.querySelectorAll('[data-layout-toggle="right"]').forEach(btn => {
+      btn.classList.toggle("is-collapsed", Boolean(st.rightCollapsed));
+      btn.title = st.rightCollapsed ? "展开右侧状态栏" : "收起右侧状态栏";
+    });
+    document.querySelectorAll('[data-layout-toggle="topDetail"]').forEach(btn => {
+      const col = Boolean(st.topDetailCollapsed);
+      btn.classList.toggle("is-collapsed", col);
+      btn.textContent = col ? "▾" : "▴";
+      btn.title = col ? "展开顶部人设、预设与作者注释栏" : "收起顶部人设、预设与作者注释栏";
+    });
+    const topBtn = document.getElementById("topCollapseBtn");
+    if (topBtn) {
+      topBtn.textContent = st.topAllCollapsed ? "▾ 展开顶栏" : "▴ 收起顶栏";
+      topBtn.setAttribute("aria-expanded", st.topAllCollapsed ? "false" : "true");
+    }
+    const dockAllBtn = document.getElementById("dockCollapseBtn");
+    if (dockAllBtn) {
+      dockAllBtn.textContent = st.dockAllCollapsed ? "✍️ 展开输入栏" : "▾ 收起输入栏";
+      dockAllBtn.setAttribute("aria-expanded", st.dockAllCollapsed ? "false" : "true");
+    }
+  }
+  function syncDockUi() {
+    const dock = document.getElementById("actionDock");
+    if (!dock) return;
+    const hasComposer = Boolean(dock.querySelector(".api-composer"));
+    const compact = hasComposer && isDockCompact();
+    dock.classList.toggle("dock-compact", compact);
+    const btn = dock.querySelector('[data-dock-toggle="1"]');
+    if (btn) {
+      btn.textContent = compact ? "▴" : "▾";
+      btn.setAttribute("aria-expanded", compact ? "false" : "true");
+      btn.title = compact ? "展开快捷胶囊、模型与工具栏" : "收起为极简单行输入条";
+    }
+  }
+  function apply() {
+    const shell = document.getElementById("appShell");
+    if (shell) {
+      shell.classList.toggle("left-collapsed", Boolean(st.leftCollapsed));
+      shell.classList.toggle("right-collapsed", Boolean(st.rightCollapsed));
+    }
+    const stage = document.querySelector(".main-stage");
+    if (stage) {
+      stage.classList.toggle("top-detail-collapsed", Boolean(st.topDetailCollapsed));
+      stage.classList.toggle("top-all-collapsed", Boolean(st.topAllCollapsed));
+      stage.classList.toggle("dock-all-collapsed", Boolean(st.dockAllCollapsed));
+    }
+    syncToggleButtons();
+    syncDockUi();
+    if (window.MascotPetUI && typeof window.MascotPetUI.relayout === "function") {
+      requestAnimationFrame(() => window.MascotPetUI.relayout());
+    }
+  }
+  let _resizeTimer = null;
+  window.addEventListener("resize", () => {
+    clearTimeout(_resizeTimer);
+    _resizeTimer = setTimeout(() => {
+      syncDockUi();
+      if (window.MascotPetUI && typeof window.MascotPetUI.relayout === "function") {
+        window.MascotPetUI.relayout();
+      }
+    }, 80);
+  });
+
+  window.LayoutUI = {
+    apply,
+    syncToggleButtons,
+    syncDockUi,
+    isDockCompact,
+    toggleLeft() { st.leftCollapsed = !st.leftCollapsed; save(); apply(); },
+    toggleRight() { st.rightCollapsed = !st.rightCollapsed; save(); apply(); },
+    toggleTopDetail() { st.topDetailCollapsed = !st.topDetailCollapsed; save(); apply(); },
+    toggleTopAll() { st.topAllCollapsed = !st.topAllCollapsed; save(); apply(); },
+    toggleDockAll() { st.dockAllCollapsed = !st.dockAllCollapsed; save(); apply(); },
+    toggleDock(forceCompact) {
+      const next = typeof forceCompact === "boolean" ? forceCompact : !isDockCompact();
+      if (isMob()) st.dockCompactMobile = next;
+      else st.dockCompactDesktop = next;
+      save();
+      syncDockUi();
+      if (window.MascotPetUI && typeof window.MascotPetUI.relayout === "function") {
+        requestAnimationFrame(() => window.MascotPetUI.relayout());
+      }
+    },
+  };
+  apply();
+})();
+
+try {
+  const _initTab = new URLSearchParams(window.location.search).get("tab");
+  const _validTabs = new Set(["stage", "codex", "scenarios", "workshop", "novels", "worldtree", "characters", "lorebooks", "directives", "api", "settings"]);
+  if (_initTab && _validTabs.has(_initTab)) {
+    ACTIVE_TAB = _initTab;
+    document.querySelectorAll(".nav-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === _initTab));
+    if (window.history && typeof window.history.replaceState === "function") {
+      window.history.replaceState(null, "", window.location.pathname);
+    }
+  }
+} catch (_) {}
 
 refresh(true);
 setInterval(() => refresh(false), 1800);

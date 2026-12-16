@@ -1493,7 +1493,7 @@
             "</button>"
           );
         }).join("");
-        var apiMode = typeof isApiMode === "function" && isApiMode();
+        var apiMode = (typeof isDirectPlayMode === "function" && isDirectPlayMode()) || (typeof isApiMode === "function" && isApiMode());
         choicesEl.innerHTML =
           '<div class="vn-choices-stack" onmousedown="event.stopPropagation()" onclick="event.stopPropagation()">' +
           cHtml +
@@ -2227,7 +2227,7 @@
   async function vnPickChoice(idx, btnEl) {
     U._stopAutoPlay();
     if (typeof U._playPageFlipSfx === "function") U._playPageFlipSfx("choice");
-    var apiMode = typeof isApiMode === "function" && isApiMode();
+    var apiMode = (typeof isDirectPlayMode === "function" && isDirectPlayMode()) || (typeof isApiMode === "function" && isApiMode());
     var allBtns = document.querySelectorAll("#vnChoicesOverlay .vn-choice-bar");
     for (var i = 0; i < allBtns.length; i++) {
       allBtns[i].disabled = true;
@@ -2265,7 +2265,7 @@
     if (!txt) return U._notify("请先输入你的台词或行动");
     U._stopAutoPlay();
     if (typeof U._playPageFlipSfx === "function") U._playPageFlipSfx("choice");
-    var apiMode = typeof isApiMode === "function" && isApiMode();
+    var apiMode = (typeof isDirectPlayMode === "function" && isDirectPlayMode()) || (typeof isApiMode === "function" && isApiMode());
     if (btnEl) {
       btnEl.disabled = true;
       btnEl.textContent = apiMode ? "⏳ 发送中…" : "✓ 已复制";

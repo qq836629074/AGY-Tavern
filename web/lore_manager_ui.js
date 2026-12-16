@@ -72,70 +72,70 @@
       .agy-lm-root { display: flex; flex-direction: column; gap: 14px; }
       .agy-lm-toolbar {
         display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
-        padding: 12px 14px; border-radius: 12px;
-        background: var(--bg-panel, rgba(255,255,255,0.04));
-        border: 1px solid var(--border, rgba(255,255,255,0.1));
+        padding: 12px 14px; border-radius: 14px;
+        background: var(--bg-elev);
+        border: 1px solid var(--border);
       }
       .agy-lm-search {
-        flex: 1; min-width: 220px; padding: 8px 12px; border-radius: 8px;
-        border: 1px solid var(--border, rgba(255,255,255,0.14));
-        background: var(--bg-sub, rgba(0,0,0,0.22));
-        color: var(--text, #eef1f7); font-size: 13px;
+        flex: 1; min-width: 220px; padding: 8px 13px; border-radius: var(--radius-input, 12px);
+        border: 1px solid var(--border);
+        background: var(--bg-input, var(--bg-sub));
+        color: var(--text); font-size: 13px;
       }
-      .agy-lm-search:focus { outline: none; border-color: var(--accent, #7c9cff); }
+      .agy-lm-search:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
       .agy-lm-badge {
         display: inline-flex; align-items: center; gap: 4px;
         padding: 2px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
-        background: var(--bg-sub, rgba(255,255,255,0.08));
-        color: var(--text-muted, #aeb7c6);
+        background: var(--badge-chip-bg);
+        color: var(--badge-chip-fg);
       }
-      .agy-lm-badge.ok { background: rgba(74, 222, 128, 0.14); color: #4ade80; }
-      .agy-lm-badge.high { background: rgba(248, 113, 113, 0.16); color: #f87171; }
-      .agy-lm-badge.warn { background: rgba(250, 204, 21, 0.16); color: #facc15; }
-      .agy-lm-badge.accent { background: rgba(124, 156, 255, 0.16); color: #93b4ff; }
+      .agy-lm-badge.ok { background: var(--badge-green-bg); color: var(--badge-green-fg); }
+      .agy-lm-badge.high { background: var(--badge-red-bg); color: var(--badge-red-fg); }
+      .agy-lm-badge.warn { background: var(--badge-gold-bg); color: var(--badge-gold-fg); }
+      .agy-lm-badge.accent { background: var(--badge-accent-bg); color: var(--badge-accent-fg); }
 
       .agy-lm-conflict-box {
-        border-radius: 12px; padding: 12px 14px;
-        border: 1px solid var(--border, rgba(255,255,255,0.12));
-        background: var(--bg-panel, rgba(255,255,255,0.03));
+        border-radius: 14px; padding: 12px 14px;
+        border: 1px solid var(--border);
+        background: var(--bg-elev);
       }
-      .agy-lm-conflict-box.has-high { border-color: rgba(248, 113, 113, 0.45); background: rgba(248, 113, 113, 0.06); }
-      .agy-lm-conflict-box.has-warn { border-color: rgba(250, 204, 21, 0.4); background: rgba(250, 204, 21, 0.05); }
+      .agy-lm-conflict-box.has-high { border-color: var(--badge-red-bd); background: var(--badge-red-bg); }
+      .agy-lm-conflict-box.has-warn { border-color: var(--badge-gold-bd); background: var(--badge-gold-bg); }
       .agy-lm-conflict-head {
         display: flex; align-items: center; justify-content: space-between;
         flex-wrap: wrap; gap: 8px; cursor: pointer;
       }
       .agy-lm-conflict-list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
       .agy-lm-conflict-item {
-        padding: 9px 12px; border-radius: 8px; font-size: 12.5px; line-height: 1.5;
+        padding: 9px 12px; border-radius: 10px; font-size: 12.5px; line-height: 1.5;
         border-left: 3px solid transparent;
-        background: var(--bg-sub, rgba(0,0,0,0.22));
+        background: var(--bg-card);
       }
-      .agy-lm-conflict-item.high { border-left-color: #ef4444; }
-      .agy-lm-conflict-item.warn { border-left-color: #eab308; }
+      .agy-lm-conflict-item.high { border-left-color: var(--red); }
+      .agy-lm-conflict-item.warn { border-left-color: var(--gold); }
       .agy-lm-conflict-entries {
         display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px;
       }
       .agy-lm-chip {
-        font-size: 11px; padding: 2px 7px; border-radius: 6px;
-        background: rgba(255,255,255,0.07); color: var(--text-muted, #c4ccda);
+        font-size: 11px; padding: 2px 7px; border-radius: 7px;
+        background: var(--badge-chip-bg); color: var(--badge-chip-fg);
       }
 
       .agy-lm-embedded-box {
-        border-radius: 12px; padding: 12px 14px;
-        border: 1px dashed rgba(124, 156, 255, 0.35);
-        background: rgba(124, 156, 255, 0.05);
+        border-radius: 14px; padding: 12px 14px;
+        border: 1px dashed var(--badge-accent-bd);
+        background: var(--badge-accent-bg);
       }
       .agy-lm-embedded-row {
         display: flex; align-items: center; justify-content: space-between;
-        flex-wrap: wrap; gap: 10px; padding: 8px 10px; border-radius: 8px;
-        background: var(--bg-sub, rgba(0,0,0,0.2)); margin-top: 8px;
+        flex-wrap: wrap; gap: 10px; padding: 8px 10px; border-radius: 10px;
+        background: var(--bg-elev); margin-top: 8px;
       }
 
       .agy-lm-book {
-        border-radius: 12px;
-        border: 1px solid var(--border, rgba(255,255,255,0.1));
-        background: var(--bg-panel, rgba(255,255,255,0.03));
+        border-radius: 14px;
+        border: 1px solid var(--border);
+        background: var(--bg-elev);
         overflow: hidden;
       }
       .agy-lm-book-header {
@@ -143,23 +143,23 @@
         flex-wrap: wrap; gap: 10px; padding: 11px 14px; cursor: pointer;
         user-select: none; transition: background 0.15s ease;
       }
-      .agy-lm-book-header:hover { background: rgba(255,255,255,0.04); }
-      .agy-lm-book-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 14px; font-weight: 600; }
+      .agy-lm-book-header:hover { background: var(--bg-hover); }
+      .agy-lm-book-title { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 14px; font-weight: 600; color: var(--text-strong); }
       .agy-lm-caret { display: inline-block; width: 14px; font-size: 11px; opacity: 0.8; transition: transform 0.15s; }
       .agy-lm-book.expanded .agy-lm-caret { transform: rotate(90deg); }
       .agy-lm-book-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
       .agy-lm-book-body {
-        border-top: 1px solid var(--border, rgba(255,255,255,0.08));
+        border-top: 1px solid var(--border);
         padding: 10px 14px; display: flex; flex-direction: column; gap: 8px;
       }
       .agy-lm-entry {
-        padding: 10px 12px; border-radius: 9px;
-        border: 1px solid var(--border, rgba(255,255,255,0.08));
-        background: var(--bg-sub, rgba(0,0,0,0.18));
+        padding: 10px 12px; border-radius: 10px;
+        border: 1px solid var(--border);
+        background: var(--bg-card);
       }
       .agy-lm-entry.disabled { opacity: 0.52; }
       .agy-lm-entry-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 5px; }
-      .agy-lm-entry-keys { font-size: 11.5px; color: var(--text-muted, #9aa4b5); margin-bottom: 5px; }
+      .agy-lm-entry-keys { font-size: 11.5px; color: var(--text-muted); margin-bottom: 5px; }
       .agy-lm-entry-content.clamped {
         display: -webkit-box;
         -webkit-line-clamp: 3;
@@ -169,37 +169,37 @@
       .agy-lm-expand-btn {
         background: none;
         border: none;
-        color: var(--accent, #8b7dff);
+        color: var(--accent);
         font-size: 11.5px;
         padding: 2px 0;
         cursor: pointer;
         margin-top: 2px;
       }
-      .agy-lm-badge.danger { background: rgba(255, 92, 92, 0.18); color: #ff8585; border: 1px solid rgba(255, 92, 92, 0.35); }
-      .agy-lm-entry-content { font-size: 12.5px; color: var(--text-body, var(--text, #dce2ec)); line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
+      .agy-lm-badge.danger { background: var(--badge-red-bg); color: var(--badge-red-fg); border: 1px solid var(--badge-red-bd); }
+      .agy-lm-entry-content { font-size: 12.5px; color: var(--text-body); line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
 
       .agy-lm-modal-backdrop {
-        position: fixed; inset: 0; z-index: 9990;
-        background: rgba(0, 0, 0, 0.62); backdrop-filter: blur(4px);
+        position: fixed; inset: 0; z-index: var(--z-modal-ext, 1460);
+        background: var(--bg-backdrop); backdrop-filter: blur(6px);
         display: flex; align-items: center; justify-content: center; padding: 16px;
       }
       .agy-lm-modal {
-        width: 100%; max-width: 480px; border-radius: 14px; padding: 18px 20px;
-        background: var(--bg-panel, #181c26); color: var(--text, #eef1f7);
-        border: 1px solid var(--border, rgba(255,255,255,0.14));
-        box-shadow: 0 20px 50px rgba(0,0,0,0.45);
+        width: 100%; max-width: 480px; border-radius: var(--radius-modal, 18px); padding: 18px 20px;
+        background: var(--bg-elev); color: var(--text);
+        border: 1px solid var(--border-strong);
+        box-shadow: var(--shadow-modal);
       }
-      .agy-lm-modal h3 { margin: 0 0 10px; font-size: 15.5px; }
+      .agy-lm-modal h3 { margin: 0 0 12px; font-size: 15.5px; color: var(--text-strong); }
       .agy-lm-modal-field { margin-bottom: 12px; display: flex; flex-direction: column; gap: 5px; font-size: 12.5px; }
       .agy-lm-modal-field input[type="text"] {
-        padding: 8px 10px; border-radius: 8px;
-        border: 1px solid var(--border, rgba(255,255,255,0.14));
-        background: var(--bg-sub, rgba(0,0,0,0.28)); color: var(--text, #eef1f7);
+        padding: 8px 12px; border-radius: var(--radius-input, 12px);
+        border: 1px solid var(--border);
+        background: var(--bg-input, var(--bg-sub)); color: var(--text);
       }
       .agy-lm-modal-check {
         display: flex; align-items: flex-start; gap: 8px; font-size: 12.5px;
-        padding: 9px 10px; border-radius: 8px; margin-bottom: 10px;
-        background: rgba(250, 204, 21, 0.08); border: 1px solid rgba(250, 204, 21, 0.28);
+        padding: 9px 11px; border-radius: 10px; margin-bottom: 10px;
+        background: var(--badge-gold-bg); border: 1px solid var(--badge-gold-bd); color: var(--badge-gold-fg);
       }
       .agy-lm-modal-footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
     `;

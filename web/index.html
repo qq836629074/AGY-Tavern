@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>AGY-Tavern · Antigravity 本机酒馆控制台</title>
   <link rel="icon" type="image/x-icon" href="/favicon.ico?v=3" />
   <script>
@@ -11,7 +11,7 @@
       if (_t && _t !== "midnight") document.documentElement.dataset.theme = _t;
     } catch (_) {}
   </script>
-  <link rel="stylesheet" href="/styles.css?v=47" />
+  <link rel="stylesheet" href="/styles.css?v=64" />
 </head>
 <body>
   <div id="customBgLayer" class="custom-bg-layer" aria-hidden="true">
@@ -28,7 +28,7 @@
           <h1>AGY-Tavern</h1>
           <div class="brand-sub-row">
             <span>本机酒馆</span>
-            <button id="brandVerBadge" class="brand-ver-badge" type="button" title="点击检查 GitHub 新版本 / 一键无损热更新" onclick="if(typeof openUpdateModal==='function') openUpdateModal(false)">v0.5.0<span id="brandUpdateDot" class="update-dot" style="display:none;"></span></button>
+            <button id="brandVerBadge" class="brand-ver-badge" type="button" title="点击检查 GitHub 新版本 / 一键无损热更新" onclick="if(typeof openUpdateModal==='function') openUpdateModal(false)">v0.7.0<span id="brandUpdateDot" class="update-dot" style="display:none;"></span></button>
           </div>
         </div>
         <div class="brand-actions" style="gap:4px;flex-shrink:0;">
@@ -54,6 +54,7 @@
         <button class="nav-btn active" data-tab="stage">🎭 剧场大厅</button>
         <button class="nav-btn" data-tab="codex">🧭 角色图鉴</button>
         <button class="nav-btn" data-tab="scenarios">📜 剧本库</button>
+        <button class="nav-btn" data-tab="workshop">🎨 创意工坊</button>
         <button class="nav-btn" data-tab="novels">📚 小说工坊</button>
         <button class="nav-btn" data-tab="worldtree">🌳 世界树</button>
         <button class="nav-btn" data-tab="characters">🪪 角色卡库</button>
@@ -62,7 +63,27 @@
         <button class="nav-btn" data-tab="api">🔌 API 接入</button>
         <button class="nav-btn" data-tab="settings">⚙️ 预设与人设</button>
       </nav>
-      <button id="extCenterEntryBtn" class="btn sm" type="button" style="width:100%;justify-content:flex-start;margin-top:4px;" title="可选外部图像 / 语音扩展引擎（默认关闭 · 随插随用）" onclick="window.ExtCenterUI && window.ExtCenterUI.open()">🧩 扩展引擎</button>
+      <a id="readerModeEntryBtn" class="reader-hero-entry" href="/m" title="极简移动阅读与互动剧场：看小说、一键从本章穿书开团">
+        <span class="reader-hero-left">
+          <span class="reader-hero-ico">📖</span>
+          <span class="reader-hero-txt">
+            <strong>极简阅读版</strong>
+            <small>看小说 · 一键穿书开团</small>
+          </span>
+        </span>
+        <span class="reader-hero-arrow">→</span>
+      </a>
+      <details id="sidebarToolsBox" class="sidebar-tools-box">
+        <summary class="sidebar-tools-summary">
+          <span>🧰 扩展与联机工具</span>
+          <span class="sidebar-tools-caret">▾</span>
+        </summary>
+        <div class="sidebar-tools-body">
+          <button id="extCenterEntryBtn" class="btn sm" type="button" style="width:100%;justify-content:flex-start;" title="可选外部图像 / 语音扩展引擎（默认关闭 · 随插随用）" onclick="window.ExtCenterUI && window.ExtCenterUI.open()">🧩 扩展引擎</button>
+          <button id="companionEntryBtn" class="btn sm" type="button" style="width:100%;justify-content:flex-start;" title="局域网 / Tailscale 手机伴侣联机（默认关闭 · 6位PIN + 二维码）" onclick="window.AgyCliUI && window.AgyCliUI.openCompanionModal()">📱 手机伴侣联机</button>
+          <button id="mascotToggleSidebarBtn" class="btn sm" type="button" style="width:100%;justify-content:flex-start;display:none;" title="显示或隐藏桌面/手机浮动萌宠" onclick="window.MascotPetUI && window.MascotPetUI.toggleVisibleOnCurrentDevice()">🐱 召唤萌宠</button>
+        </div>
+      </details>
 
       <div class="section-title">剧场存档列表</div>
       <div id="sessionList" class="session-list"></div>
@@ -87,7 +108,13 @@
         <input id="anInput" type="text" placeholder="输入高优先级剧情引导（API 模式固定挂最新轮保缓存），如：这一幕节奏放慢，氛围偏悬疑暧昧..." />
         <button id="anSaveBtn" class="btn sm primary">保存</button>
       </div>
+      <div id="topCollapseBar" class="stage-collapse-bar top-collapse-bar">
+        <button id="topCollapseBtn" class="stage-collapse-pill" type="button" title="彻底收起或展开整个顶部栏与作者注释" onclick="window.LayoutUI && window.LayoutUI.toggleTopAll()">▴ 收起顶栏</button>
+      </div>
       <section id="viewBody" class="view-body"></section>
+      <div id="dockCollapseBar" class="stage-collapse-bar dock-collapse-bar" style="display:none">
+        <button id="dockCollapseBtn" class="stage-collapse-pill" type="button" title="彻底收起或展开整个底部输入栏" onclick="window.LayoutUI && window.LayoutUI.toggleDockAll()">▾ 收起输入栏</button>
+      </div>
       <div id="actionDock" class="action-dock" style="display:none"></div>
       <footer class="sync-footer">
         <div style="display:flex;align-items:center;gap:8px;">
@@ -398,19 +425,31 @@
     </div>
   </div>
 
-  <!-- Floating AI Copilot Widget (API mode only) -->
-  <button id="copilotFab" class="copilot-mascot" style="display:none" onclick="toggleCopilotDrawer()" title="点击呼出酒馆 AI 管家">
-    <span class="copilot-mascot-bubble" id="copilotMascotBubble">✨ AI 管家</span>
-    <img src="/gemini_copilot.png?v=1" alt="酒馆 AI 管家" class="copilot-mascot-img" draggable="false" />
-  </button>
+  <!-- Floating Chibi Desktop Pet & AI Copilot Mascot (dsh-whale-widget inspired, zero-frame transparent cutout) -->
+  <div id="copilotFab" class="mascot-pet" style="display:none" aria-label="酒馆桌宠 Gemini 娘（单击摸摸冒泡，双击呼出 AI 管家，可拖拽，右键设置）">
+    <div id="mascotBubble" class="mascot-thought" aria-live="polite">
+      <div id="mascotBubbleBody" class="mascot-thought-body">摸摸猫猫~ ✨</div>
+      <span class="mascot-thought-dot d1" aria-hidden="true"></span>
+      <span class="mascot-thought-dot d2" aria-hidden="true"></span>
+    </div>
+    <div class="mascot-stage" id="mascotStage">
+      <img id="mascotImg" src="/gemini_copilot.png?v=2" alt="Gemini 娘桌宠" class="mascot-img" draggable="false" />
+      <div id="mascotQuickBtns" class="mascot-menu-rail">
+        <button id="mascotMenuBtn" type="button" class="mascot-side-btn" title="桌宠自定义设置（右键小猫也可打开）" onclick="event.stopPropagation();window.MascotPetUI&&window.MascotPetUI.toggleSettings()">☰</button>
+        <button id="mascotChatBtn" type="button" class="mascot-side-btn chat" title="呼出酒馆 AI 管家（双击小猫也可打开）" onclick="event.stopPropagation();if(typeof toggleCopilotDrawer==='function')toggleCopilotDrawer()">💬</button>
+      </div>
+    </div>
+  </div>
+  <div id="mascotSettingsPanel" class="mascot-settings-pop" style="display:none" role="dialog" aria-label="桌宠自定义设置"></div>
   <aside id="copilotDrawer" class="copilot-drawer">
     <div class="copilot-head">
       <div style="display:flex;align-items:center;gap:8px;min-width:0;">
-        <img src="/gemini_copilot.png?v=1" alt="AI 管家" class="copilot-head-avatar" draggable="false" />
+        <img src="/gemini_copilot.png?v=2" alt="AI 管家" class="copilot-head-avatar" draggable="false" />
         <strong>酒馆 AI 管家</strong>
         <span id="copilotModelBadge" class="tag green" style="font-size:11px;">⚡ API</span>
       </div>
       <div style="display:flex;gap:5px;">
+        <button id="copilotMascotToggleBtn" class="btn sm" type="button" onclick="window.MascotPetUI && window.MascotPetUI.toggleVisibleOnCurrentDevice()" title="显示或隐藏浮动萌宠">🐱</button>
         <button class="btn sm" onclick="clearCopilotChat()" title="清空对话">🗑️</button>
         <button class="btn sm" onclick="toggleCopilotDrawer(false)" title="收起面板">✕</button>
       </div>
@@ -810,26 +849,30 @@
   <div id="themePopover" class="theme-popover" role="menu" aria-label="界面主题切换"></div>
   <div id="toast" class="toast"></div>
   <script src="/theme_ui.js?v=5"></script>
-  <script src="/updater_ui.js?v=7"></script>
+  <script src="/updater_ui.js?v=9"></script>
   <script src="/manage_actions.js?v=1"></script>
-  <script src="/pack_export_ui.js?v=4"></script>
-  <script src="/media_picker_ui.js?v=10"></script>
+  <script src="/pack_export_ui.js?v=8"></script>
+  <script src="/media_picker_ui.js?v=11"></script>
+  <script src="/magius_picker_ui.js?v=6"></script>
+  <script src="/workshop_ui.js?v=9"></script>
   <script src="/avatar_ui.js?v=5"></script>
-  <script src="/graph_ui.js?v=7"></script>
-  <script src="/lore_manager_ui.js?v=4"></script>
-  <script src="/scenario_editor_ui.js?v=1"></script>
-  <script src="/char_editor_ui.js?v=2"></script>
-  <script src="/ext_center_ui.js?v=2"></script>
+  <script src="/graph_ui.js?v=10"></script>
+  <script src="/lore_manager_ui.js?v=6"></script>
+  <script src="/scenario_editor_ui.js?v=5"></script>
+  <script src="/char_editor_ui.js?v=5"></script>
+  <script src="/ext_center_ui.js?v=4"></script>
   <script src="/ambiance_tts.js?v=6"></script>
-  <script src="/vn_stage_ui.js?v=14"></script>
-  <script src="/st_native_ui.js?v=2"></script>
+  <script src="/vn_stage_ui.js?v=15"></script>
+  <script src="/st_native_ui.js?v=4"></script>
   <script src="/quick_gen_ui.js?v=2"></script>
-  <script src="/api_chat.js?v=23"></script>
-  <script src="/novel_api.js?v=9"></script>
-  <script src="/copilot_ui.js?v=11"></script>
+  <script src="/agy_cli_ui.js?v=5"></script>
+  <script src="/api_chat.js?v=29"></script>
+  <script src="/novel_api.js?v=10"></script>
+  <script src="/copilot_ui.js?v=15"></script>
+  <script src="/mascot_pet_ui.js?v=5"></script>
   <script src="/inspector_custom.js?v=2"></script>
-  <script src="/onboarding.js?v=3"></script>
-  <script src="/app.js?v=57"></script>
-  <script src="/mobile_nav.js?v=3"></script>
+  <script src="/onboarding.js?v=4"></script>
+  <script src="/app.js?v=68"></script>
+  <script src="/mobile_nav.js?v=5"></script>
 </body>
 </html>

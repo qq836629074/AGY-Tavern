@@ -24,7 +24,7 @@ GROUNDING_CHAR_BUDGETS: dict[str, int] = {
 _ACT_ID_RANGE_RE = re.compile(r"ch0*(\d+)(?:[_\-～~]0*(\d+))?", re.IGNORECASE)
 _CN_OR_ARABIC_NUM_RE = r"[0-9零〇一二两三四五六七八九十百千]+"
 _ACT_TITLE_RANGE_RE = re.compile(
-    rf"第\s*({_CN_OR_ARABIC_NUM_RE})\s*(?:[\-—～~到至]\s*({_CN_OR_ARABIC_NUM_RE}))?\s*章"
+    rf"第\s*({_CN_OR_ARABIC_NUM_RE})\s*(?:[\-—～~到至]\s*({_CN_OR_ARABIC_NUM_RE}))?\s*[章回话节]"
 )
 _CN_DIGITS: dict[str, int] = {
     "零": 0,
@@ -85,10 +85,72 @@ def normalize_grounding_level(level: str | None) -> str:
     return lv if lv in GROUNDING_CHAR_BUDGETS else "full"
 
 
+def parse_chapter_range_text(text: Any, *, max_chapters: int = 200) -> list[int]:
+    """Parse flexible chapter specs like '1-4', '1, 2, 5-7', '第1~3章', or [1, 2, 3] into sorted positive ints."""
+    if text is None:
+        return []
+    if isinstance(text, (list, tuple, set)):
+        out_set: set[int] = set()
+        for item in text:
+            if isinstance(item, bool):
+                continue
+            if isinstance(item, int) and item > 0:
+                out_set.add(item)
+            else:
+                s = str(item or "").strip()
+                if s.isdigit() and int(s) > 0:
+                    out_set.add(int(s))
+        return sorted(out_set)[:max_chapters]
+
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    nums: set[int] = set()
+    # Try Chinese/Arabic '第X-Y章' style first if present
+    for m in _ACT_TITLE_RANGE_RE.finditer(raw):
+        s_val = _cn_num_to_int(m.group(1))
+        if s_val is not None:
+            e_val = _cn_num_to_int(m.group(2)) if m.group(2) else s_val
+            e_val = max(s_val, e_val) if e_val is not None else s_val
+            for ch in range(s_val, min(e_val, s_val + max_chapters - 1) + 1):
+                nums.add(ch)
+    if nums:
+        return sorted(nums)[:max_chapters]
+
+    # Plain numeric specs: '1-4', '1~4', '1,2,3', '5'
+    for part in re.split(r"[,，、;\s]+", raw):
+        part = part.strip()
+        if not part:
+            continue
+        m_rng = re.fullmatch(r"(\d+)\s*[\-—～~到至]\s*(\d+)", part)
+        if m_rng:
+            a, b = int(m_rng.group(1)), int(m_rng.group(2))
+            if a > 0 and b > 0:
+                lo, hi = (a, b) if a <= b else (b, a)
+                for ch in range(lo, min(hi, lo + max_chapters - 1) + 1):
+                    nums.add(ch)
+            continue
+        if part.isdigit() and int(part) > 0:
+            nums.add(int(part))
+    return sorted(nums)[:max_chapters]
+
+
 def parse_act_chapter_range(act: dict[str, Any] | None) -> tuple[int, int] | None:
-    """Extract inclusive `(start_ch, end_ch)` from an act's `id` or `title` (supports Arabic & Chinese numerals)."""
+    """Extract inclusive `(start_ch, end_ch)` from `source_chapters`, `chapter_range`, `id`, or `title`."""
     if not isinstance(act, dict):
         return None
+    src_chs = parse_chapter_range_text(act.get("source_chapters"))
+    if src_chs:
+        return src_chs[0], src_chs[-1]
+    raw_rng = act.get("chapter_range")
+    if isinstance(raw_rng, (list, tuple)) and len(raw_rng) >= 2:
+        rng_nums = parse_chapter_range_text(raw_rng)
+        if rng_nums:
+            return rng_nums[0], rng_nums[-1]
+    elif isinstance(raw_rng, str) and raw_rng.strip():
+        rng_nums = parse_chapter_range_text(raw_rng)
+        if rng_nums:
+            return rng_nums[0], rng_nums[-1]
     m_id = _ACT_ID_RANGE_RE.search(str(act.get("id") or ""))
     if m_id:
         s = max(1, int(m_id.group(1)))
@@ -109,19 +171,21 @@ def resolve_source_novel_id(
     scenario: dict[str, Any] | None,
     scenario_id: str | None = None,
 ) -> str | None:
-    """Resolve the local novel ID on disk for a scenario (returns None cleanly if novel files don't exist)."""
+    """Resolve the local novel ID on disk for a scenario (supports both `source_novel_id` & legacy `source_novel`)."""
     novels_dir = root / "data" / "novels"
     if not novels_dir.exists():
         return None
 
-    cand = str((scenario or {}).get("source_novel") or "").strip()
-    if cand:
-        try:
-            ndir = safe_id_path(novels_dir, cand, suffix="")
-            if (ndir / "chapters").is_dir():
-                return cand
-        except ValueError:
-            pass
+    sc_obj = scenario or {}
+    for key in ("source_novel_id", "source_novel"):
+        cand = str(sc_obj.get(key) or "").strip()
+        if cand:
+            try:
+                ndir = safe_id_path(novels_dir, cand, suffix="")
+                if (ndir / "chapters").is_dir():
+                    return cand
+            except ValueError:
+                pass
 
     target_sid = str(scenario_id or (scenario or {}).get("id") or "").strip()
     if not target_sid:

@@ -8,30 +8,119 @@ function _downloadUrl(url) {
   a.style.display = "none";
   document.body.appendChild(a);
   a.click();
-  setTimeout(() => a.remove(), 300);
+  setTimeout(() => a.remove(), 600);
+}
+
+function _sanitizeExportFilename(rawName, fallbackName) {
+  const base = String(rawName || "").replace(/^["']|["']$/g, "").trim();
+  const cleaned = base
+    .replace(/[\\/:*?"<>|\x00-\x1f]+/g, "_")
+    .replace(/^\.+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.slice(0, 140) || fallbackName || "AGY-Tavern_export.bin";
 }
 
 function _downloadBase64File(b64, filename, mime) {
+  const safeName = _sanitizeExportFilename(filename, "AGY-Tavern_export.bin");
+  const safeMime = mime || "application/octet-stream";
+  if (window.AgyAndroid && typeof window.AgyAndroid.saveBase64File === "function") {
+    try {
+      const ok = window.AgyAndroid.saveBase64File(safeName, safeMime, String(b64 || ""));
+      if (ok) {
+        if (typeof toast === "function") {
+          toast(`📱 已存入系统「下载/AGY-Tavern」目录：${safeName}`);
+        }
+        return "android";
+      }
+      if (typeof toast === "function") toast(`❌ 原生保存失败：${safeName}`);
+      return false;
+    } catch (e) {
+      if (typeof toast === "function") toast(`❌ 原生保存异常：${e && e.message ? e.message : e}`);
+      return false;
+    }
+  }
   const bin = atob(b64);
   const arr = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-  const blob = new Blob([arr], { type: mime || "application/octet-stream" });
+  const blob = new Blob([arr], { type: safeMime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = filename;
+  a.download = safeName;
   document.body.appendChild(a);
   a.click();
   setTimeout(() => {
     URL.revokeObjectURL(url);
     a.remove();
   }, 500);
+  return "browser";
+}
+
+const _ANDROID_BASE64_LIMIT_BYTES = 24 * 1024 * 1024;
+
+function _blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = String(reader.result || "");
+      const idx = dataUrl.indexOf(",");
+      resolve(idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl);
+    };
+    reader.onerror = () => reject(new Error("读取导出文件失败"));
+    reader.readAsDataURL(blob);
+  });
+}
+
+function _parseDispositionFilename(headerVal, fallbackName) {
+  const h = String(headerVal || "");
+  const utf8Match = h.match(/filename\*\s*=\s*(?:UTF-8|utf-8)''([^;\r\n]+)/i);
+  if (utf8Match && utf8Match[1]) {
+    try {
+      const dec = decodeURIComponent(utf8Match[1].trim().replace(/^["']|["']$/g, ""));
+      if (dec) return _sanitizeExportFilename(dec, fallbackName);
+    } catch (_) {}
+  }
+  const plainMatch = h.match(/filename\s*=\s*"([^"\r\n]+)"|filename\s*=\s*([^;\r\n]+)/i);
+  if (plainMatch) {
+    const raw = (plainMatch[1] || plainMatch[2] || "").trim();
+    if (raw) return _sanitizeExportFilename(raw, fallbackName);
+  }
+  return _sanitizeExportFilename(fallbackName, "AGY-Tavern_export.bin");
+}
+
+async function _downloadUrlSmart(url, fallbackName, fallbackMime) {
+  if (window.AgyAndroid && typeof window.AgyAndroid.saveBase64File === "function") {
+    try {
+      const resp = await fetch(url);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const mime = (resp.headers.get("Content-Type") || fallbackMime || "application/octet-stream").split(";")[0].trim();
+      const fname = _parseDispositionFilename(resp.headers.get("Content-Disposition"), fallbackName || "AGY-Tavern_export.bin");
+      const blob = await resp.blob();
+      if (blob.size > _ANDROID_BASE64_LIMIT_BYTES) {
+        _downloadUrl(url);
+        return;
+      }
+      const b64 = await _blobToBase64(blob);
+      const saved = _downloadBase64File(b64, fname, mime);
+      if (!saved) _downloadUrl(url);
+      return;
+    } catch (_) {
+      _downloadUrl(url);
+      return;
+    }
+  }
+  _downloadUrl(url);
 }
 
 function exportWorldPack(scenarioId) {
   if (!scenarioId) return;
   toast("📦 正在打包世界线整合包 (.agypack.zip)...");
-  _downloadUrl(`/api/pack/export?scenario_id=${encodeURIComponent(scenarioId)}`);
+  _downloadUrlSmart(
+    `/api/pack/export?scenario_id=${encodeURIComponent(scenarioId)}`,
+    `${scenarioId}.agypack.zip`,
+    "application/zip"
+  );
 }
 
 function _renderCanvasCardCoverBase64(card) {
@@ -122,15 +211,21 @@ async function exportCharacterPng(charId) {
   const card = (DATA && DATA.characters || []).find(c => c.id === charId);
   if (card && card.avatar) {
     toast(`🖼️ 正在导出「${card.name}」的 SillyTavern PNG 角色卡...`);
-    _downloadUrl(`/api/character/export_png?id=${encodeURIComponent(charId)}`);
+    _downloadUrlSmart(
+      `/api/character/export_png?id=${encodeURIComponent(charId)}`,
+      `${charId}_card.png`,
+      "image/png"
+    );
     return;
   }
   try {
     toast(`🖼️ 正在绘制封面并封装「${card ? card.name : charId}」的 PNG 角色卡...`);
     const cover_base64 = card ? _renderCanvasCardCoverBase64(card) : "";
     const res = await api("/api/character/export_png", { id: charId, cover_base64 });
-    _downloadBase64File(res.data_base64, res.filename || `${charId}_card.png`, "image/png");
-    toast(`✅ 已导出 SillyTavern V2 PNG 角色卡：${res.filename}`);
+    const mode = _downloadBase64File(res.data_base64, res.filename || `${charId}_card.png`, "image/png");
+    if (mode === "browser") {
+      toast(`✅ 已导出 SillyTavern V2 PNG 角色卡：${res.filename}`);
+    }
   } catch (e) {
     toast("导出 PNG 角色卡失败：" + e.message);
   }
@@ -167,10 +262,10 @@ async function inspectAndOpenPackModal(filename, b64) {
   }).filter(Boolean).join("");
 
   const conflictBanner = prev.has_conflicts
-    ? `<div style="padding:8px 10px;border-radius:8px;background:rgba(234,185,109,0.14);border:1px solid rgba(234,185,109,0.4);font-size:12px;color:#f3d296;margin-bottom:10px;">
+    ? `<div style="padding:8px 10px;border-radius:8px;background:var(--badge-gold-bg);border:1px solid var(--badge-gold-bd);font-size:12px;color:var(--badge-gold-fg);margin-bottom:10px;">
          ⚠️ 检测到 <strong>${prev.conflicts.length}</strong> 项与本地已有资产同 ID，请在下方选择冲突处理方式。
        </div>`
-    : `<div style="padding:8px 10px;border-radius:8px;background:rgba(90,210,157,0.12);border:1px solid rgba(90,210,157,0.35);font-size:12px;color:#8be4ba;margin-bottom:10px;">
+    : `<div style="padding:8px 10px;border-radius:8px;background:var(--badge-green-bg);border:1px solid var(--badge-green-bd);font-size:12px;color:var(--badge-green-fg);margin-bottom:10px;">
          ✅ 全部资产均无本地冲突，可安全一键导入！
        </div>`;
 
@@ -267,8 +362,10 @@ function downloadSessionBook(format) {
   closeModal("bookExportModal");
   const fmt = format === "md" ? "md" : "html";
   toast(fmt === "html" ? "📖 正在生成离线精装 HTML 典藏书..." : "📝 正在生成 Markdown 电子书稿...");
-  _downloadUrl(
-    `/api/session/export?format=${fmt}&session_id=${encodeURIComponent(sess.id)}&recover_agy=${recoverAgy}&include_player=${includePlayer}`
+  _downloadUrlSmart(
+    `/api/session/export?format=${fmt}&session_id=${encodeURIComponent(sess.id)}&recover_agy=${recoverAgy}&include_player=${includePlayer}`,
+    `${sess.id}_book.${fmt}`,
+    fmt === "html" ? "text/html" : "text/markdown"
   );
 }
 

@@ -15,20 +15,38 @@
       .replace(/"/g, "&quot;");
   }
 
-  function getCurrentAppVersion() {
+  function _getLiveAppVersion() {
     if (typeof DATA !== "undefined" && DATA && DATA.app_version) {
       return String(DATA.app_version);
+    }
+    if (window.DATA && window.DATA.app_version) {
+      return String(window.DATA.app_version);
     }
     if (typeof STATE !== "undefined" && STATE && STATE.app_version) {
       return String(STATE.app_version);
     }
-    return "0.4.2";
+    if (_UPDATE_INFO && _UPDATE_INFO.current_version) {
+      return String(_UPDATE_INFO.current_version);
+    }
+    return "";
+  }
+
+  function getCurrentAppVersion() {
+    var live = _getLiveAppVersion();
+    if (live) return live;
+    var badge = document.getElementById("brandVerBadge");
+    if (badge && badge.firstChild && badge.firstChild.nodeType === 3) {
+      var m = String(badge.firstChild.nodeValue || "").trim().match(/^v?(\d+\.\d+\.\d+(?:[-+][\w.]+)?)$/i);
+      if (m) return m[1];
+    }
+    return "0.7.0";
   }
 
   function _syncUpdateBadges() {
-    var ver = getCurrentAppVersion();
+    var liveVer = _getLiveAppVersion();
+    var ver = liveVer || getCurrentAppVersion();
     var badge = document.getElementById("brandVerBadge");
-    if (badge) {
+    if (badge && liveVer) {
       var dotEl = badge.querySelector("#brandUpdateDot");
       if (dotEl) {
         if (badge.firstChild && badge.firstChild.nodeType === 3) {

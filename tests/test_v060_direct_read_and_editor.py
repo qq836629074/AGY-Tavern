@@ -180,6 +180,48 @@ class TestV060DirectReadAndEditor(unittest.TestCase):
         self.assertEqual(len(loaded["alternate_greetings"]), 2)
         self.assertEqual(len(loaded["character_book"]["entries"]), 1)
 
+    def test_load_novel_chapters_ch_prefix_manifest_file_and_butterfly_effects(self) -> None:
+        from core.direct_read import _collect_butterfly_effects, _load_novel_chapters
+
+        n_dir = self.root / "data" / "novels" / "ch_prefix_novel"
+        ch_dir = n_dir / "chapters"
+        ch_dir.mkdir(parents=True, exist_ok=True)
+        # Ch1: explicit manifest file path; Ch2: ch_0002.txt fallback; Ch3: legacy 0003.txt fallback
+        (ch_dir / "custom_01.txt").write_text("第一章正文：星港钟楼的黎明。", encoding="utf-8")
+        (ch_dir / "ch_0002.txt").write_text("第二章正文：雪夜里的约定与蝴蝶效应。", encoding="utf-8")
+        (ch_dir / "0003.txt").write_text("第三章正文：旧式无前缀章节依然兼容。", encoding="utf-8")
+        manifest = {
+            "id": "ch_prefix_novel",
+            "title": "前缀直读测试书",
+            "chapters": [
+                {"index": 1, "title": "第1章 星港黎明", "file": "custom_01.txt", "chars": 16},
+                {"index": 2, "title": "第2章 雪夜约定", "chars": 19},
+                {"index": 3, "title": "第3章 兼容旧章", "chars": 16},
+            ],
+        }
+        (n_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+        loaded_manifest, chapters = _load_novel_chapters(self.root, "ch_prefix_novel")
+        self.assertIsNotNone(loaded_manifest)
+        self.assertEqual(len(chapters), 3)
+        self.assertIn("星港钟楼的黎明", chapters[0]["text"])
+        self.assertIn("雪夜里的约定", chapters[1]["text"])
+        self.assertIn("旧式无前缀章节", chapters[2]["text"])
+
+        # P1 #7: _collect_butterfly_effects reads top-level memory_summary & key_facts (both dict & str)
+        bf_text = _collect_butterfly_effects(
+            {
+                "memory_summary": "玩家改道楼道录歌，提前解锁隐藏支线。",
+                "key_facts": [
+                    {"floor": 4, "text": "已和林晚香达成音乐合作"},
+                    "未前往小龙虾夜市",
+                ],
+            }
+        )
+        self.assertIn("楼道录歌", bf_text)
+        self.assertIn("已和林晚香达成音乐合作", bf_text)
+        self.assertIn("未前往小龙虾夜市", bf_text)
+
 
 if __name__ == "__main__":
     unittest.main()

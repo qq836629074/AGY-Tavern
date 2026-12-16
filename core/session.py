@@ -3020,12 +3020,19 @@ class TavernStore:
                 added += 1
 
             sc_cur["acts"] = cur_acts
-            if tpl.get("source_novel") and not sc_cur.get("source_novel"):
-                sc_cur["source_novel"] = tpl["source_novel"]
-            elif not sc_cur.get("source_novel"):
+            tpl_nid = str(tpl.get("source_novel_id") or tpl.get("source_novel") or "").strip()
+            cur_nid = str(sc_cur.get("source_novel_id") or sc_cur.get("source_novel") or "").strip()
+            if tpl_nid and not cur_nid:
+                sc_cur["source_novel"] = tpl_nid
+                sc_cur["source_novel_id"] = tpl_nid
+            elif not cur_nid:
                 inferred = resolve_source_novel_id(self.root, sc_cur, scenario_id=str(sc_id))
                 if inferred:
                     sc_cur["source_novel"] = inferred
+                    sc_cur["source_novel_id"] = inferred
+            else:
+                sc_cur["source_novel"] = cur_nid
+                sc_cur["source_novel_id"] = cur_nid
             if tpl.get("name"):
                 sc_cur["name"] = tpl["name"]
             if tpl.get("summary"):

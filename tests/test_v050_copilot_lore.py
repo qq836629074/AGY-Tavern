@@ -600,6 +600,26 @@ class TestLorebookManager(unittest.TestCase):
         self.assertFalse(web_ui._is_private_lan_host("8.8.8.8"))
         self.assertFalse(web_ui._is_private_lan_host("evil.example.com"))
 
+    def test_create_lorebook_mounts_into_session_lorebook_ids(self) -> None:
+        from core.lore_manager import create_lorebook
+
+        self.store._write_json(
+            self.store.chars_dir / "demo_amiya.json",
+            {"id": "demo_amiya", "name": "阿米娅", "description": "罗德岛领袖", "first_mes": "博士，早上好。"},
+        )
+        sess = self.store.start_session(char_id="demo_amiya")
+        res = create_lorebook(
+            self.store,
+            name="测试挂载设定集",
+            description="用于验证 lorebook_ids 挂载修复",
+            mount_to_session=True,
+            session_id=sess["id"],
+        )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["mounted"])
+        reloaded = self.store.get_session(session_id=sess["id"])
+        self.assertIn(res["book_id"], reloaded.get("lorebook_ids") or [])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ Operates cleanly via `TavernStore` (`store._store_lock()`, `store._read_json()`,
 from __future__ import annotations
 
 import copy
+import json
 from pathlib import Path
 from typing import Any
 
@@ -58,10 +59,26 @@ def _normalize_act(
         "hints": str(raw_act.get("hints") or "").strip(),
         "status": status,
     }
-    for opt_field in ("location", "time", "opening"):
+    for opt_field in ("location", "time", "opening", "ending_condition", "butterfly_notes"):
         val = str(raw_act.get(opt_field) or "").strip()
         if val or opt_field in raw_act:
             act_obj[opt_field] = val
+    if "source_chapters" in raw_act or "chapter_range_text" in raw_act:
+        from .chapter_grounding import parse_chapter_range_text
+        raw_chs = raw_act.get("chapter_range_text") if "chapter_range_text" in raw_act else raw_act.get("source_chapters")
+        parsed_chs = parse_chapter_range_text(raw_chs)
+        if parsed_chs:
+            act_obj["source_chapters"] = parsed_chs
+    if isinstance(raw_act.get("key_beats"), list):
+        beats = [str(x).strip() for x in raw_act.get("key_beats") if str(x).strip()]
+        if beats:
+            act_obj["key_beats"] = beats
+    if isinstance(raw_act.get("initial_choices"), list):
+        ic = [str(x).strip() for x in raw_act.get("initial_choices") if str(x).strip()]
+        if ic:
+            act_obj["initial_choices"] = ic[:5]
+    if raw_act.get("micro_distilled"):
+        act_obj["micro_distilled"] = True
     return act_obj
 
 
@@ -141,11 +158,16 @@ def _sync_scenario_into_active_session_unlocked(
         if first_pending is not None:
             first_pending["status"] = "active"
 
-    for key in ("name", "world", "genre", "category", "summary", "opening", "director_rules", "cast_pool"):
+    for key in ("name", "world", "genre", "category", "summary", "opening", "director_rules", "cast_pool", "direct_read_mode", "book_binding"):
         if key in updated_sc:
             sess_sc[key] = copy.deepcopy(updated_sc[key])
-    if updated_sc.get("source_novel") and not sess_sc.get("source_novel"):
-        sess_sc["source_novel"] = updated_sc["source_novel"]
+    eff_nid = str(updated_sc.get("source_novel_id") or updated_sc.get("source_novel") or "").strip()
+    if eff_nid:
+        sess_sc["source_novel_id"] = eff_nid
+        sess_sc["source_novel"] = eff_nid
+    elif "source_novel_id" in updated_sc or "source_novel" in updated_sc:
+        sess_sc.pop("source_novel_id", None)
+        sess_sc.pop("source_novel", None)
     sess_sc["acts"] = merged_acts
     session["scenario"] = sess_sc
     head = store.current_head(session)
@@ -208,8 +230,34 @@ def update_scenario(
         elif "order" not in sc:
             sc["order"] = 99
 
-        if "source_novel" in patch and patch["source_novel"] is not None:
-            sc["source_novel"] = str(patch["source_novel"]).strip()
+        if "source_novel_id" in patch or "source_novel" in patch:
+            raw_nid = patch.get("source_novel_id") if "source_novel_id" in patch else patch.get("source_novel")
+            nid_s = str(raw_nid or "").strip()
+            if nid_s:
+                sc["source_novel_id"] = nid_s
+                sc["source_novel"] = nid_s
+                sc["direct_read_mode"] = True
+                bb = sc.get("book_binding") if isinstance(sc.get("book_binding"), dict) else {}
+                bb["direct_read_supported"] = True
+                if not bb.get("recommended_book_title"):
+                    try:
+                        nm_path = safe_id_path(store.data_dir / "novels", nid_s, "") / "manifest.json"
+                        if nm_path.is_file():
+                            bb["recommended_book_title"] = str(json.loads(nm_path.read_text(encoding="utf-8")).get("title") or nid_s).strip()
+                    except Exception:
+                        pass
+                sc["book_binding"] = bb
+            else:
+                sc.pop("source_novel_id", None)
+                sc.pop("source_novel", None)
+
+        if "direct_read_mode" in patch and patch["direct_read_mode"] is not None:
+            sc["direct_read_mode"] = bool(patch["direct_read_mode"])
+        if "book_binding" in patch:
+            if isinstance(patch["book_binding"], dict):
+                sc["book_binding"] = copy.deepcopy(patch["book_binding"])
+            elif patch["book_binding"] is None:
+                sc.pop("book_binding", None)
 
         if "clock" in patch:
             sc["clock"] = copy.deepcopy(patch["clock"]) if isinstance(patch["clock"], dict) else None

@@ -6,9 +6,16 @@ data/image_api_config.json
 data/image_sources.json
 data/voice_pack.json
 data/ext_engines.json
+data/agy_cli_config.json
+data/agy_cli_cache.json
+data/reader_progress.json
+data/reader_bookshelf_meta.json
+data/reader_covers/
+data/agy_cli_sandbox/
 data/sfx/
 data/cg/
 data/voice_cache_ext/
+data/workshop_cover_cache/
 data/drafts/
 data/logs/
 data/sessions/*
