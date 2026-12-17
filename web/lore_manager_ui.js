@@ -179,7 +179,7 @@
       .agy-lm-entry-content { font-size: 12.5px; color: var(--text-body); line-height: 1.55; white-space: pre-wrap; word-break: break-word; }
 
       .agy-lm-modal-backdrop {
-        position: fixed; inset: 0; z-index: var(--z-modal-ext, 1460);
+        position: fixed; top:0;right:0;bottom:0;left:0;inset:0; z-index: var(--z-modal-ext, 1460);
         background: var(--bg-backdrop); backdrop-filter: blur(6px);
         display: flex; align-items: center; justify-content: center; padding: 16px;
       }

@@ -138,7 +138,7 @@
     var style = document.createElement("style");
     style.id = "extCenterStyles";
     style.textContent = [
-      ".extc-backdrop{position:fixed;inset:0;z-index:var(--z-modal-ext,1460);background:var(--bg-backdrop);backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;padding:16px;}",
+      ".extc-backdrop{position:fixed;top:0;right:0;bottom:0;left:0;inset:0;z-index:var(--z-modal-ext,1460);background:var(--bg-backdrop);backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;padding:16px;}",
       ".extc-backdrop.open{display:flex;}",
       ".extc-modal{width:min(880px,96vw);max-height:90vh;background:var(--bg-elev);border:1px solid var(--border-strong);border-radius:var(--radius-modal,18px);box-shadow:var(--shadow-modal);color:var(--text);display:flex;flex-direction:column;overflow:hidden;font-size:13px;}",
       ".extc-head{min-height:54px;display:flex;align-items:center;justify-content:space-between;padding:14px 20px;border-bottom:1px solid var(--border);background:var(--bg-card);}",

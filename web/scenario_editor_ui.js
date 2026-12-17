@@ -39,7 +39,7 @@
     var st = document.createElement("style");
     st.id = STYLE_ID;
     st.textContent = [
-      ".sce-backdrop{position:fixed;inset:0;z-index:var(--z-modal,1450);background:var(--bg-backdrop);backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;padding:16px;}",
+      ".sce-backdrop{position:fixed;top:0;right:0;bottom:0;left:0;inset:0;z-index:var(--z-modal,1450);background:var(--bg-backdrop);backdrop-filter:blur(6px);display:none;align-items:center;justify-content:center;padding:16px;}",
       ".sce-backdrop.open{display:flex;}",
       ".sce-dialog{width:min(940px,96vw);max-height:90vh;display:flex;flex-direction:column;background:var(--bg-elev);color:var(--text);border:1px solid var(--border-strong);border-radius:var(--radius-modal,18px);box-shadow:var(--shadow-modal);overflow:hidden;}",
       ".sce-head{min-height:54px;display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 20px;border-bottom:1px solid var(--border);background:var(--bg-card);}",

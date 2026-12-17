@@ -1369,6 +1369,10 @@ body.vn-active #dockCollapseBar {
 
 .modal-backdrop {
   position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   background: var(--bg-backdrop);
   backdrop-filter: blur(6px);
@@ -2233,6 +2237,10 @@ code {
 /* One-time Onboarding Spotlight Tour */
 .ob-root {
   position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   z-index: 300;
   pointer-events: none;
@@ -2247,6 +2255,10 @@ code {
 }
 .ob-backdrop {
   position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   background: rgba(6, 8, 16, 0.76);
   backdrop-filter: blur(3px);
@@ -2732,6 +2744,10 @@ code {
 /* ---- Weather Ambiance Particle Canvas ---- */
 .ambiance-canvas {
   position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   width: 100vw;
   height: 100vh;
@@ -3053,6 +3069,10 @@ code {
 /* ---- Custom Background Wallpaper Layer & Frosted Surface Adaptation ---- */
 .custom-bg-layer {
   position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   z-index: 0;
   pointer-events: none;
@@ -3071,6 +3091,10 @@ code {
 }
 .custom-bg-scrim {
   position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   background: var(--bg);
   opacity: var(--bg-img-scrim, 0.45);
@@ -3359,6 +3383,10 @@ html.has-custom-bg .msg-card.user {
 
 .av-modal {
   position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   z-index: var(--z-modal-ext, 1460);
   display: none;
@@ -3434,6 +3462,10 @@ html.has-custom-bg .msg-card.user {
 }
 .vn-stage-root.vn-fullscreen {
   position: fixed !important;
+  top: 0 !important;
+  right: 0 !important;
+  bottom: 0 !important;
+  left: 0 !important;
   inset: 0 !important;
   width: 100vw !important;
   height: 100vh !important;
@@ -3468,6 +3500,10 @@ html.has-custom-bg .msg-card.user {
 
 .vn-bg-layer {
   position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   z-index: 1;
   overflow: hidden;
@@ -3475,6 +3511,10 @@ html.has-custom-bg .msg-card.user {
 
 .vn-bg-slot {
   position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   background-size: cover;
   background-position: center;
@@ -3492,6 +3532,10 @@ html.has-custom-bg .msg-card.user {
 
 .vn-time-tint {
   position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   pointer-events: none;
   transition: background 0.8s ease;
@@ -4037,6 +4081,10 @@ html.has-custom-bg .msg-card.user {
 /* Backlog Modal */
 .vn-backlog-modal {
   position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   z-index: 20;
   background: rgba(8, 10, 22, 0.72);
@@ -4262,6 +4310,10 @@ html.has-custom-bg .msg-card.user {
 /* Media Candidate Picker, Cropper & Source Health Tester Modals */
 .mp-modal {
   position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   z-index: var(--z-picker, 1480);
   display: none;
@@ -4461,6 +4513,10 @@ html.has-custom-bg .msg-card.user {
 }
 .mp-crop-loading {
   position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   display: flex;
   align-items: center;
@@ -5010,6 +5066,10 @@ html.has-custom-bg .msg-card.user {
 .mobile-drawer-scrim {
   display: none;
   position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 0;
   z-index: 235;
   background: rgba(6, 8, 18, 0.62);

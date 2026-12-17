@@ -39,7 +39,7 @@
       var m = String(badge.firstChild.nodeValue || "").trim().match(/^v?(\d+\.\d+\.\d+(?:[-+][\w.]+)?)$/i);
       if (m) return m[1];
     }
-    return "0.7.0";
+    return "0.7.3";
   }
 
   function _syncUpdateBadges() {
@@ -106,9 +106,8 @@
 
   function _getBestApkUrl() {
     if (!_UPDATE_INFO) return "";
-    var mirrors = Array.isArray(_UPDATE_INFO.apk_mirror_urls) ? _UPDATE_INFO.apk_mirror_urls : [];
-    if (mirrors.length) return String(mirrors[0] || "");
-    return String(_UPDATE_INFO.apk_download_url || "");
+    if (_UPDATE_INFO.apk_best_url) return String(_UPDATE_INFO.apk_best_url);
+    return String(_UPDATE_INFO.apk_download_url || _UPDATE_INFO.release_url || "");
   }
 
   function _renderUpdateModalBody() {
@@ -160,11 +159,25 @@
 
     var androidLinksHtml = "";
     if (onAndroid && (apkUrl || _UPDATE_INFO.release_url)) {
-      androidLinksHtml =
-        '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">' +
-        (apkUrl ? '<a class="btn sm primary" href="' + _esc(apkUrl) + '" target="_blank" rel="noopener">📱 镜像加速下载新版 APK</a>' : "") +
-        (apkDirect && apkDirect !== apkUrl ? '<a class="btn sm" href="' + _esc(apkDirect) + '" target="_blank" rel="noopener">🌐 GitHub 直链下载 APK</a>' : "") +
-        "</div>";
+      var bestLabel = String(_UPDATE_INFO.apk_best_label || "").trim();
+      var seen = {};
+      var links = [];
+      if (apkUrl) {
+        seen[apkUrl] = 1;
+        links.push('<a class="btn sm primary" href="' + _esc(apkUrl) + '" target="_blank" rel="noopener">📱 ' + _esc(bestLabel ? "推荐线路（" + bestLabel + "）" : "下载新版 APK") + '</a>');
+      }
+      var mirrorList = Array.isArray(_UPDATE_INFO.apk_mirror_urls) ? _UPDATE_INFO.apk_mirror_urls : [];
+      var n = 0;
+      mirrors_loop: for (var mi = 0; mi < mirrorList.length; mi++) {
+        var mu = String(mirrorList[mi] || "");
+        if (!mu || seen[mu] || mu === apkDirect) continue;
+        seen[mu] = 1; n++;
+        links.push('<a class="btn sm" href="' + _esc(mu) + '" target="_blank" rel="noopener">⚡ 备用镜像线路 ' + n + '</a>');
+      }
+      if (apkDirect && !seen[apkDirect]) {
+        links.push('<a class="btn sm" href="' + _esc(apkDirect) + '" target="_blank" rel="noopener">🌐 GitHub 直链下载 APK</a>');
+      }
+      androidLinksHtml = '<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">' + links.join("") + "</div>";
     }
 
     var linkHtml = _UPDATE_INFO.release_url

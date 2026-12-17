@@ -12,10 +12,11 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import concurrent.futures
 from pathlib import Path
 from typing import Any, Sequence
 
-APP_VERSION = "0.7.2"
+APP_VERSION = "0.7.3"
 GITHUB_REPO = "qq836629074/AGY-Tavern"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 MAX_UPDATE_ZIP_BYTES = 80 * 1024 * 1024
@@ -31,9 +32,9 @@ ALLOWED_UPDATE_URL_PREFIXES: tuple[str, ...] = (
 
 # Ordered mirror prefixes tried before direct GitHub download ("" = direct).
 DEFAULT_MIRROR_PREFIXES: tuple[str, ...] = (
-    "https://ghfast.top/",
     "https://gh-proxy.com/",
-    "https://ghp.ci/",
+    "https://ghproxy.net/",
+    "https://gh.llkk.cc/",
     "",
 )
 
@@ -214,6 +215,14 @@ def check_for_updates(
     latest_version = tag_name.lstrip("vV") if tag_name else current_version
     asset_name, download_url, asset_size = _pick_release_zip_asset(payload)
     apk_name, apk_url, apk_size = _pick_release_apk_asset(payload)
+    apk_candidates = build_download_candidates(apk_url) if apk_url else []
+    apk_best = ""
+    apk_best_label = ""
+    if apk_candidates and is_newer_version(str(payload.get("tag_name") or ""), current_version):
+        apk_best = pick_fastest_url(apk_candidates) or apk_url or ""
+        apk_best_label = "GitHub 直链" if apk_best == apk_url else "镜像加速"
+    elif apk_url:
+        apk_best, apk_best_label = apk_url, "GitHub 直链"
     has_update = bool(tag_name) and is_newer_version(latest_version, current_version)
     return {
         "ok": True,
@@ -235,8 +244,49 @@ def check_for_updates(
         "apk_asset_name": apk_name,
         "apk_download_url": apk_url,
         "apk_asset_size": apk_size,
-        "apk_mirror_urls": build_download_candidates(apk_url) if apk_url else [],
+        "apk_mirror_urls": apk_candidates,
+        "apk_best_url": apk_best,
+        "apk_best_label": apk_best_label,
     }
+
+
+def _probe_url(url: str, timeout: float = 2.0) -> bool:
+    """Lightweight reachability probe: Range 0-0 GET, True on 200/206/3xx."""
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *a, **k):
+            return None
+    try:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": f"AGY-Tavern/{APP_VERSION}", "Range": "bytes=0-0"}
+        )
+        opener = urllib.request.build_opener(_NoRedirect)
+        with opener.open(req, timeout=timeout) as resp:
+            return int(resp.status) in (200, 206, 301, 302, 303, 307, 308)
+    except urllib.error.HTTPError as exc:
+        return int(exc.code) in (301, 302, 303, 307, 308, 206)
+    except Exception:
+        return False
+
+
+def pick_fastest_url(candidates: Sequence[str], timeout: float = 2.0) -> str:
+    """Race candidate URLs concurrently; return the first reachable one, else ''."""
+    urls = [u for u in candidates if u]
+    if not urls:
+        return ""
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(urls)))
+    try:
+        futs = {pool.submit(_probe_url, u, timeout): u for u in urls}
+        for fut in concurrent.futures.as_completed(futs, timeout=timeout + 1.0):
+            try:
+                if fut.result():
+                    return futs[fut]
+            except Exception:
+                continue
+    except Exception:
+        pass
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return ""
 
 
 def build_download_candidates(
