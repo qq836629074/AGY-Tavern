@@ -15,7 +15,7 @@ import zipfile
 from pathlib import Path
 from typing import Any, Sequence
 
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.7.1"
 GITHUB_REPO = "qq836629074/AGY-Tavern"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 MAX_UPDATE_ZIP_BYTES = 80 * 1024 * 1024
@@ -63,6 +63,7 @@ PROTECTED_DIR_PREFIXES: tuple[str, ...] = (
     "data/reader_covers/",
     "data/workshop_cover_cache/",
     "data/agy_cli_sandbox/",
+    "data/.history/",
     "data/sfx/",
     "data/cg/",
     "data/voice_cache_ext/",

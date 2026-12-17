@@ -317,29 +317,31 @@ def normalize_lorebook(raw: dict[str, Any], default_name: str = "lorebook") -> d
         if isinstance(selective_logic, int):
             selective_logic = logic_map.get(selective_logic, "AND_ANY")
 
-        normalized_entries.append(
-            {
-                "uid": uid,
-                "comment": str(item.get("comment") or item.get("name") or f"entry_{uid}"),
-                "content": str(item.get("content") or "").strip(),
-                "keys": keys,
-                "secondary_keys": secondary_keys,
-                "selective": bool(item.get("selective", bool(secondary_keys))),
-                "selective_logic": str(selective_logic).upper(),
-                "constant": bool(item.get("constant", False)),
-                "enabled": enabled,
-                "order": int(item.get("order", item.get("insertion_order", 100))),
-                "position": str(item.get("position", "before_char")),
-                "depth": int(item.get("depth", 4)),
-                "sticky": int(item.get("sticky") or 0),
-                "cooldown": int(item.get("cooldown") or 0),
-                "delay": int(item.get("delay") or 0),
-                "probability": int(item.get("probability", 100)),
-                "case_sensitive": bool(item.get("caseSensitive", item.get("case_sensitive", False))),
-                "exclude_recursion": bool(item.get("excludeRecursion", item.get("exclude_recursion", False))),
-                "prevent_recursion": bool(item.get("preventRecursion", item.get("prevent_recursion", False))),
-            }
-        )
+        norm_entry: dict[str, Any] = {
+            "uid": uid,
+            "comment": str(item.get("comment") or item.get("name") or f"entry_{uid}"),
+            "content": str(item.get("content") or "").strip(),
+            "keys": keys,
+            "secondary_keys": secondary_keys,
+            "selective": bool(item.get("selective", bool(secondary_keys))),
+            "selective_logic": str(selective_logic).upper(),
+            "constant": bool(item.get("constant", False)),
+            "enabled": enabled,
+            "order": int(item.get("order", item.get("insertion_order", 100))),
+            "position": str(item.get("position", "before_char")),
+            "depth": int(item.get("depth", 4)),
+            "sticky": int(item.get("sticky") or 0),
+            "cooldown": int(item.get("cooldown") or 0),
+            "delay": int(item.get("delay") or 0),
+            "probability": int(item.get("probability", 100)),
+            "case_sensitive": bool(item.get("caseSensitive", item.get("case_sensitive", False))),
+            "exclude_recursion": bool(item.get("excludeRecursion", item.get("exclude_recursion", False))),
+            "prevent_recursion": bool(item.get("preventRecursion", item.get("prevent_recursion", False))),
+        }
+        state_cond = str(item.get("state_condition") or "").strip()
+        if state_cond:
+            norm_entry["state_condition"] = state_cond
+        normalized_entries.append(norm_entry)
 
     return {
         "id": slugify(name),

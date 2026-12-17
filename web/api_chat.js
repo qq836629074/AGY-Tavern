@@ -341,7 +341,6 @@ function _buildSimChatCardHtml(title, rawLines, isTerminal) {
       sess && sess.player_profile && sess.player_profile.basic && sess.player_profile.basic.name,
       "我",
       "你",
-      "博士",
       "主角",
     ]
       .filter(Boolean)
@@ -386,11 +385,13 @@ function _buildSimChatCardHtml(title, rawLines, isTerminal) {
   if (!bubbles.length) return "";
   const themeCls = isTerminal ? "terminal" : "phone";
   const icon = isTerminal ? "📡" : "📱";
-  const statusRight = isTerminal ? "PRTS · ENCRYPTED" : "5G · 98%";
+  const isPrts = isTerminal && /prts|罗德岛/i.test(String(title || ""));
+  const statusRight = isTerminal ? (isPrts ? "PRTS · ENCRYPTED" : "ENCRYPTED") : "5G · 98%";
+  const fallbackTitle = isTerminal ? (isPrts ? "PRTS 战术通讯" : "终端加密通讯") : "群聊消息";
   return `
     <div class="sim-chat-card ${themeCls}">
       <div class="sim-chat-top">
-        <span class="sim-chat-title">${icon} ${esc(title || (isTerminal ? "PRTS 战术通讯" : "群聊消息"))}</span>
+        <span class="sim-chat-title">${icon} ${esc(title || fallbackTitle)}</span>
         <span class="sim-chat-signal">${statusRight}</span>
       </div>
       <div class="sim-chat-body">${bubbles.join("")}</div>

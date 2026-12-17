@@ -247,7 +247,7 @@
       const prog = S.progressMap[nid];
       const meta = S.metaMap[nid] || {};
       const dispTitle = getNovelDisplayTitle(nid, nv.title || nid);
-      const totalCh = Number(nv.chapters_count || nv.total_chapters || 0);
+      const totalCh = Number(nv.chapter_count || nv.chapters_count || nv.total_chapters || (Array.isArray(nv.chapters) ? nv.chapters.length : 0));
       const lastCh = prog && prog.chapter_index ? Number(prog.chapter_index) : 0;
       const cover = h("div", { cls: "book-cover" });
       if (meta.cover_url) {
@@ -579,7 +579,7 @@
     const live = S.live || {};
     if (live.active_session && live.active_session.persona_name) return live.active_session.persona_name;
     const personas = Array.isArray(live.personas) ? live.personas : [];
-    const hit = personas.find((p) => p.id === (live.config && live.config.default_persona)) || personas[0];
+    const hit = personas.find((p) => p.id === (live.config && live.config.active_persona)) || personas[0];
     return (hit && hit.name) || "";
   }
 
@@ -587,7 +587,7 @@
     if (!S.novel) return;
     const nv = S.novel;
     openSheet("✨ 从本章穿书开团", (body) => {
-      const inp = h("input", { cls: "field-input", type: "text", maxLength: 40, placeholder: "留空则自动使用原著主角或默认人设", value: getDefaultProtagonistName() });
+      const inp = h("input", { cls: "field-input", type: "text", maxLength: 40, placeholder: "留空则自动识别原著主角或默认人设", value: "" });
       const goBtn = h("button", { cls: "btn-primary", type: "button" }, "🚀 立即穿书进入互动剧场");
       goBtn.addEventListener("click", async () => {
         goBtn.disabled = true;
@@ -755,6 +755,8 @@
     const eng = getActiveEngine();
     const endpoint = eng === "antigravity" ? "/api/agy_cli/chat_stream" : "/api/llm/chat_stream";
     if (eng === "antigravity" && S.live.agy_cli && S.live.agy_cli.lan_restricted) {
+      const inp = $("theaterInput");
+      if (!asSwipe && inp && !inp.value.trim()) inp.value = text;
       showToast("当前局域网伴侣未开放 AGY CLI，请先配置或切换为 API 引擎", 3400);
       openApiSheet();
       return;

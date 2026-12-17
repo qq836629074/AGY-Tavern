@@ -77,16 +77,13 @@ def _resolve_state_value(state: dict[str, Any], key_path: str) -> Any:
     cur: Any = state
     for idx, p in enumerate(parts):
         if isinstance(cur, dict):
-            if p in cur:
-                cur = cur[p]
-                continue
-            # Convenience lookup in state["custom"] on first hop
-            if idx == 0 and isinstance(cur.get("custom"), dict) and p in cur["custom"]:
-                cur = cur["custom"][p]
-                continue
-            # Convenience lookup for affection.<name> in state["entities"] or state["affection_map"]
+            # Convenience lookup for affection.<name> in state["entities"] BEFORE flat `p in cur`
+            # because state["affection"] is normally a scalar int (global affection).
             if idx == 0 and p == "affection" and len(parts) == 2:
                 target_name = parts[1]
+                aff_val = cur.get("affection")
+                if isinstance(aff_val, dict) and target_name in aff_val:
+                    return aff_val[target_name]
                 ents = cur.get("entities")
                 if isinstance(ents, dict):
                     for ev in ents.values():
@@ -96,6 +93,14 @@ def _resolve_state_value(state: dict[str, Any], key_path: str) -> Any:
                     for ev in ents:
                         if isinstance(ev, dict) and (ev.get("name") == target_name or ev.get("id") == target_name):
                             return ev.get("affection")
+                return None
+            if p in cur:
+                cur = cur[p]
+                continue
+            # Convenience lookup in state["custom"] on first hop
+            if idx == 0 and isinstance(cur.get("custom"), dict) and p in cur["custom"]:
+                cur = cur["custom"][p]
+                continue
             return None
         return None
     return cur

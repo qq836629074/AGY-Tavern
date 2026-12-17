@@ -414,7 +414,7 @@ def find_builtin_voice_ref(
         return None
 
     vp_cfg = load_voice_pack_config(store)
-    bindings = vp_cfg.get("bindings") if isinstance(vp_cfg.get("bindings"), dict) else {}
+    bindings = vp_cfg.get("actor_bindings") if isinstance(vp_cfg.get("actor_bindings"), dict) else {}
     tokens = _match_actor_tokens(actor_clean)
 
     # Include bound voice actor key (e.g. "ba:hina" or "ak:char_002_amiya")
@@ -474,13 +474,18 @@ def find_builtin_voice_ref(
 
 
 def _encode_ref_audio_b64(ref_path: str) -> tuple[str, str]:
-    """Read local reference audio file and return (base64_str, mime_type)."""
+    """Read local reference audio file (strict audio magic bytes check) and return (base64_str, mime_type)."""
     p = Path(str(ref_path or "").strip()).expanduser()
     if not ref_path or not p.is_file():
         return "", ""
-    if p.stat().st_size > MAX_REF_AUDIO_B64_BYTES:
+    try:
+        if p.stat().st_size > MAX_REF_AUDIO_B64_BYTES:
+            return "", ""
+        raw = p.read_bytes()
+    except OSError:
         return "", ""
-    raw = p.read_bytes()
+    if not _is_valid_audio_bytes(raw):
+        return "", ""
     _ext, mime = detect_audio_ext_and_mime(raw)
     return base64.b64encode(raw).decode("ascii"), mime
 

@@ -619,7 +619,7 @@ JSON 结构要求：
 必须严格遵循此 JSON 结构：
 {{
   "world_name": "《{title}》· 世界副标题",
-  "recommended_preset": "galgame_sweet 或 literary_immersion 或 trpg_adventure 或 arknights_story 之一",
+  "recommended_preset": "galgame_sweet 或 literary_immersion 或 trpg_adventure 之一",
   "world_card": {{
     "name": "🌏 《{title}》· 通用世界线",
     "description": "世界观总览、核心机制、主要势力与群像导演法则",
@@ -846,6 +846,14 @@ def _apply_distilled_result(
 
     # Full 4-piece creation
     preset_id = str(data.get("recommended_preset") or "galgame_sweet").strip()
+    if preset_id == "arknights_story":
+        ak_blob = (
+            f"{title} {data.get('world_name') or ''} "
+            f"{(data.get('world_card') or {}).get('description') or ''} "
+            f"{(data.get('scenario') or {}).get('summary') or ''}"
+        ).lower()
+        if not any(k in ak_blob for k in ("arknights", "明日方舟", "罗德岛", "泰拉", "源石技艺", "矿石病")):
+            preset_id = "literary_immersion"
     if not (store.presets_dir / f"{preset_id}.json").exists():
         preset_id = "galgame_sweet"
     world_label = str(data.get("world_name") or f"《{title}》").strip()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import ipaddress
 import json
 import os
@@ -12,6 +13,7 @@ import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -74,6 +76,111 @@ TOOL_CATALOG_PROMPT = """你拥有以下酒馆全功能操作工具（每次只�
 27. `apply_media_from_url` {"url":"https://...","target_type":"character|entity|persona|scene","target_id":"角色ID/实体ID或姓名/人设ID/场景名","media_type":"sprite|avatar|background","emotion":"normal|happy|angry|sad|shy|surprised|...(sprite时填)","session_id":"可选"} — 安全下载外部图片（强制 http/https + 防 SSRF 内网拦截 + 10MB 上限 + PNG/JPG/WEBP/GIF 魔数校验，失败绝不覆盖现有图），落盘到本地 data/avatars/ 或 data/scenes/ 并完成绑定
 28. `inspect_card_internals` {"id":"角色卡ID","max_entries_preview":30} — 结构化剖析大型角色卡内部构造（绝不输出原始整卡）：汇总内嵌 character_book 词条分组与体量、识别 regex_scripts / MVU 变量块 / 状态栏模板 / 脚本块，并自动推断可转换为 AGY 原生自定义右栏（customize_inspector）、状态字段与导演规则（save_directive）的迁移建议
 """.strip()
+
+
+def _is_non_empty_patch_value(val: Any) -> bool:
+    if val is None:
+        return False
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, (list, dict)):
+        return len(val) > 0
+    return True
+
+
+def _backup_existing_json(store: TavernStore, kind: str, obj_id: str, path: Path, keep: int = 10) -> None:
+    """Silently snapshot an existing JSON asset to data/.history/<kind>/ before overwrite, keeping latest N."""
+    if not path.exists():
+        return
+    try:
+        raw_bytes = path.read_bytes()
+        hist_dir = store.data_dir / ".history" / slugify(kind)
+        hist_dir.mkdir(parents=True, exist_ok=True)
+        safe_key = slugify(obj_id)
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        bak_path = hist_dir / f"{safe_key}_{ts}.json"
+        bak_path.write_bytes(raw_bytes)
+        snaps = sorted(hist_dir.glob(f"{safe_key}_*.json"), key=lambda p: p.name)
+        if len(snaps) > keep:
+            for stale in snaps[:-keep]:
+                try:
+                    stale.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _merge_existing_character(old_card: dict[str, Any], patch_args: dict[str, Any], card_id: str) -> dict[str, Any]:
+    """Incrementally merge non-empty fields from patch_args into an existing character card."""
+    merged = copy.deepcopy(old_card)
+    merged["id"] = card_id
+    src_data = patch_args.get("data") if isinstance(patch_args.get("data"), dict) else {}
+    combined_src: dict[str, Any] = {}
+    for k, v in patch_args.items():
+        if k != "data":
+            combined_src[k] = v
+    for k, v in src_data.items():
+        combined_src[k] = v
+
+    for k, v in combined_src.items():
+        if k == "id" or not _is_non_empty_patch_value(v):
+            continue
+        if k == "character_book" and isinstance(v, dict):
+            book_name = str(merged.get("name") or combined_src.get("name") or card_id).strip()
+            merged["character_book"] = normalize_lorebook(v, default_name=f"{book_name}_book")
+        elif k == "initial_state" and isinstance(v, dict):
+            old_st = merged.get("initial_state") if isinstance(merged.get("initial_state"), dict) else {}
+            merged["initial_state"] = {**old_st, **v}
+        elif k == "extensions" and isinstance(v, dict):
+            old_ext = merged.get("extensions") if isinstance(merged.get("extensions"), dict) else {}
+            merged["extensions"] = {**old_ext, **v}
+            if isinstance(v.get("regex_scripts"), list) and v["regex_scripts"]:
+                merged["regex_scripts"] = v["regex_scripts"]
+        elif k == "initial_choices" and isinstance(v, list):
+            cleaned = [str(c).strip() for c in v if str(c).strip()][:5]
+            if cleaned:
+                merged["initial_choices"] = cleaned
+        elif k in ("tags", "alternate_greetings") and isinstance(v, list):
+            cleaned = [str(x) for x in v if str(x).strip()]
+            if cleaned:
+                merged[k] = cleaned
+        elif isinstance(v, str):
+            merged[k] = v.strip()
+        else:
+            merged[k] = copy.deepcopy(v)
+    return merged
+
+
+def _merge_existing_lorebook(old_book: dict[str, Any], patch_args: dict[str, Any], book_id: str) -> dict[str, Any]:
+    """Incrementally merge non-empty fields from patch_args into an existing lorebook."""
+    merged = copy.deepcopy(old_book)
+    merged["id"] = book_id
+    raw_entries = patch_args.get("entries")
+    has_non_empty_entries = (
+        (isinstance(raw_entries, list) and len(raw_entries) > 0)
+        or (isinstance(raw_entries, dict) and len(raw_entries) > 0)
+    )
+    if has_non_empty_entries:
+        norm = normalize_lorebook(
+            patch_args,
+            default_name=str(patch_args.get("name") or old_book.get("name") or book_id),
+        )
+        merged["entries"] = norm["entries"]
+    for k in ("name",):
+        if _is_non_empty_patch_value(patch_args.get(k)):
+            merged[k] = str(patch_args[k]).strip()
+    for k in ("scan_depth", "max_recursion_steps", "token_budget"):
+        if k in patch_args and patch_args[k] is not None:
+            merged[k] = int(patch_args[k])
+    if "recursive_scanning" in patch_args and patch_args["recursive_scanning"] is not None:
+        merged["recursive_scanning"] = bool(patch_args["recursive_scanning"])
+    for k, v in patch_args.items():
+        if k in ("id", "name", "entries", "scan_depth", "recursive_scanning", "max_recursion_steps", "token_budget"):
+            continue
+        if _is_non_empty_patch_value(v):
+            merged[k] = copy.deepcopy(v)
+    return merged
 
 
 def _compact_json(obj: Any, max_chars: int = 3800) -> str:
@@ -1282,11 +1389,32 @@ def execute_agent_tool(
         return {"ok": True, "player_profile": store.update_player_profile(patch)}
 
     if t == "save_character":
-        card = normalize_character_card(a, card_id=a.get("id") or None)
-        if a.get("initial_choices"):
-            card["initial_choices"] = [str(c) for c in a["initial_choices"] if str(c).strip()][:5]
+        raw_id = str(a.get("id") or "").strip()
+        raw_name = str(
+            (a.get("data") or {}).get("name")
+            if isinstance(a.get("data"), dict) and (a.get("data") or {}).get("name")
+            else a.get("name") or "Unnamed"
+        ).strip()
+        target_id = raw_id or slugify(raw_name)
+        target_path = safe_id_path(store.chars_dir, target_id, ".json")
         with store._store_lock():
-            store._write_json(safe_id_path(store.chars_dir, card["id"], ".json"), card)
+            if target_path.exists():
+                try:
+                    old_card = json.loads(target_path.read_text(encoding="utf-8"))
+                except Exception:
+                    old_card = None
+                _backup_existing_json(store, "characters", target_id, target_path, keep=10)
+                if isinstance(old_card, dict):
+                    card = _merge_existing_character(old_card, a, target_id)
+                else:
+                    card = normalize_character_card(a, card_id=target_id)
+                    if a.get("initial_choices"):
+                        card["initial_choices"] = [str(c) for c in a["initial_choices"] if str(c).strip()][:5]
+            else:
+                card = normalize_character_card(a, card_id=target_id)
+                if a.get("initial_choices"):
+                    card["initial_choices"] = [str(c) for c in a["initial_choices"] if str(c).strip()][:5]
+            store._write_json(target_path, card)
         return {"ok": True, "id": card["id"], "name": card["name"]}
 
     if t == "delete_character":
@@ -1300,12 +1428,25 @@ def execute_agent_tool(
         return {"ok": store.delete_scenario(str(a["id"]))}
 
     if t == "save_lorebook":
-        book = normalize_lorebook(a, default_name=str(a.get("id") or a.get("name") or "lorebook"))
-        if a.get("id"):
-            book["id"] = slugify(str(a["id"]))
+        book_id = slugify(str(a.get("id") or a.get("name") or "lorebook"))
+        target_path = safe_id_path(store.lore_dir, book_id, ".json")
         with store._store_lock():
-            store._write_json(safe_id_path(store.lore_dir, book["id"], ".json"), book)
-        return {"ok": True, "id": book["id"], "name": book["name"], "entries": len(book["entries"])}
+            if target_path.exists():
+                try:
+                    old_book = json.loads(target_path.read_text(encoding="utf-8"))
+                except Exception:
+                    old_book = None
+                _backup_existing_json(store, "lorebooks", book_id, target_path, keep=10)
+                if isinstance(old_book, dict):
+                    book = _merge_existing_lorebook(old_book, a, book_id)
+                else:
+                    book = normalize_lorebook(a, default_name=str(a.get("id") or a.get("name") or "lorebook"))
+                    book["id"] = book_id
+            else:
+                book = normalize_lorebook(a, default_name=str(a.get("id") or a.get("name") or "lorebook"))
+                book["id"] = book_id
+            store._write_json(target_path, book)
+        return {"ok": True, "id": book["id"], "name": book["name"], "entries": len(book.get("entries") or [])}
 
     if t == "upsert_lore_entry":
         book_id = str(a["book_id"])

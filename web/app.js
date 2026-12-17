@@ -1987,7 +1987,7 @@ async function submitNewScenario() {
       clock = { label: parts[0], current: val, max: val, unit: parts[2] || "", direction: "down" };
     }
   }
-  const activePid = DATA.config.active_persona || "doctor";
+  const activePid = DATA.config.active_persona || "default_user";
   const pObj = (DATA.personas || []).find(p => p.id === activePid);
   await api("/api/scenario/save", {
     name,
@@ -1996,7 +1996,7 @@ async function submitNewScenario() {
     recommended_char: document.getElementById("scChar").value,
     recommended_persona: activePid,
     recommended_lorebooks: (pObj && pObj.default_lorebooks) || [],
-    recommended_preset: (pObj && pObj.default_preset) || DATA.config.default_preset || "arknights_story",
+    recommended_preset: (pObj && pObj.default_preset) || DATA.config.default_preset || "galgame_sweet",
     opening: document.getElementById("scOpening").value.trim(),
     clock,
     acts,
@@ -2385,7 +2385,16 @@ async function submitCustomOpen() {
   await refresh(true);
 }
 
+function _guardStreamingSwitch() {
+  if (typeof API_STREAMING !== "undefined" && API_STREAMING) {
+    toast("当前正在流式生成剧情，请先等待完成或点击停止后再操作");
+    return true;
+  }
+  return false;
+}
+
 async function resumeSession(sid) {
+  if (_guardStreamingSwitch()) return;
   await api("/api/session/resume", { session_id: sid });
   toast("已切换剧场会话");
   ACTIVE_TAB = "stage";
@@ -2394,6 +2403,7 @@ async function resumeSession(sid) {
 }
 
 async function deleteSession(sid) {
+  if (_guardStreamingSwitch()) return;
   if (!confirm(`确定删除剧场存档 ${sid} 吗？`)) return;
   await api("/api/session/delete", { session_id: sid });
   toast("已删除会话");
@@ -2401,12 +2411,14 @@ async function deleteSession(sid) {
 }
 
 async function checkoutBranch(name) {
+  if (_guardStreamingSwitch()) return;
   await api("/api/session/checkout", { name });
   toast(`已切换分支：${name}`);
   await refresh(true);
 }
 
 async function forkBranchPrompt() {
+  if (_guardStreamingSwitch()) return;
   const name = prompt("请输入新分支名称（例如 route_b）：");
   if (!name) return;
   await api("/api/session/branch", { name });
@@ -2415,6 +2427,7 @@ async function forkBranchPrompt() {
 }
 
 async function forkFromFloor(floor) {
+  if (_guardStreamingSwitch()) return;
   const name = prompt(`从第 F${floor} 楼分叉新分支，请输入分支名：`, `fork_f${floor}`);
   if (!name) return;
   await api("/api/session/branch", { name, from_floor: floor });
@@ -2438,6 +2451,7 @@ async function triggerFloorCgFromStage(floor) {
 }
 
 async function rewindToFloor(floor) {
+  if (_guardStreamingSwitch()) return;
   if (!confirm(`确定回溯当前分支到 F${floor} 吗？（旧分支节点仍保留在树中）`)) return;
   if (window.ExtCenterUI && typeof window.ExtCenterUI.stopVoice === "function") {
     window.ExtCenterUI.stopVoice();

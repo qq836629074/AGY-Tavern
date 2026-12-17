@@ -209,15 +209,17 @@ def detect_genre_id(
 ) -> str:
     """Automatically infer the best-fitting Codex genre template from active session metadata."""
     # 1. Explicit genre/schema id declared on scenario or character wins immediately
-    for obj in (scenario, character, persona):
+    # (Do not let a global persona override the world's genre when scenario/character is present.)
+    explicit_objs = (scenario, character) if (scenario or character) else (persona,)
+    for obj in explicit_objs:
         if isinstance(obj, dict):
             g = obj.get("genre") or (obj.get("codex_schema") or {}).get("id")
             if isinstance(g, str) and g in GENRE_SCHEMAS:
                 return g
 
-    # 2. Keyword scoring across world tags, names, descriptions, preset
+    # 2. Keyword scoring across world tags, names, descriptions, preset (exclude global persona to avoid genre bleed)
     blob_parts: list[str] = []
-    for obj in (scenario, character, persona, preset):
+    for obj in (scenario, character, preset):
         if isinstance(obj, dict):
             for k in ("id", "name", "world", "summary", "description", "scenario"):
                 val = obj.get(k)
@@ -231,7 +233,7 @@ def detect_genre_id(
             blob_parts.append(str(b.get("id", "")) + " " + str(b.get("name", "")))
     blob = " ".join(blob_parts).lower()
 
-    if any(k in blob for k in ("arknights", "明日方舟", "泰拉", "罗德岛", "源石", "切尔诺伯格", "龙门", "伦蒂尼姆")):
+    if any(k in blob for k in ("arknights", "明日方舟", "泰拉", "罗德岛", "源石技艺", "矿石病", "切尔诺伯格", "伦蒂尼姆")):
         return "arknights"
     if any(k in blob for k in ("修仙", "仙侠", "修真", "玄幻", "宗门", "筑基", "金丹", "灵气", "武侠", "江湖", "丹田", "渡劫")):
         return "xianxia"

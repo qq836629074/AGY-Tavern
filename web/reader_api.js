@@ -46,8 +46,10 @@
       const activeProf = profiles.find((p) => p && p.id === cfg.active_profile) || profiles[0] || null;
 
       let editId = activeProf ? activeProf.id : "";
+      let editOrigUrl = "";
       let editName = activeProf ? (activeProf.name || "") : "自定义 API";
       let curHasKey = Boolean(activeProf && activeProf.has_key);
+      const normUrl = (u) => String(u || "").trim().replace(/\/+$/, "").toLowerCase();
 
       // 1. Engine mode switcher
       const modeGroup = h("div", { cls: "pill-group" });
@@ -78,6 +80,7 @@
 
       const fillForm = (p, isNew) => {
         editId = isNew ? "" : (p && p.id ? String(p.id) : "");
+        editOrigUrl = isNew ? "" : normUrl(p && p.base_url);
         editName = (p && p.name) || "自定义 API";
         curHasKey = Boolean(!isNew && p && p.has_key);
         provSel.value = (p && p.provider) || "openai_compat";
@@ -124,8 +127,19 @@
         },
       }, "＋ 新建方案"));
 
+      // Guard against leaking saved profile API key when user manually edits Base URL
+      urlInp.addEventListener("input", () => {
+        if (editId && normUrl(urlInp.value) !== editOrigUrl) {
+          editId = "";
+          editOrigUrl = "";
+          curHasKey = false;
+          keyInp.placeholder = "sk-...（本地 Ollama 可留空）";
+          clearEl(modelChips);
+          syncProfActive();
+        }
+      });
+
       // 3. Quick provider presets
-      const normUrl = (u) => String(u || "").trim().replace(/\/+$/, "").toLowerCase();
       const presetGroup = h("div", { cls: "pill-group" });
       QUICK_PRESETS.forEach((pr) => {
         presetGroup.append(h("button", {
@@ -137,6 +151,7 @@
               const nextUrl = normUrl(pr.base_url);
               if (curUrl !== nextUrl) {
                 editId = "";
+                editOrigUrl = "";
                 curHasKey = false;
                 keyInp.value = "";
                 keyInp.placeholder = "sk-...（本地 Ollama 可留空）";

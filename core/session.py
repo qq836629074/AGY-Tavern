@@ -901,9 +901,9 @@ class TavernStore:
 
     @staticmethod
     def default_player_profile(persona: dict[str, Any], genre_id: str = "urban") -> dict[str, Any]:
-        pid = persona.get("id", "")
-        is_doc = pid == "doctor" or "博士" in str(persona.get("name", ""))
-        if genre_id == "arknights" or is_doc:
+        pid = str(persona.get("id") or "").strip()
+        pname = str(persona.get("name") or "").strip()
+        if pid == "doctor" or (genre_id == "arknights" and pname == "博士"):
             return {
                 "basic": {
                     "name": str(persona.get("name") or "博士"),
@@ -1125,7 +1125,13 @@ class TavernStore:
             if selected_act_obj is None and acts:
                 selected_act_obj = next((a for a in acts if a.get("status") == "active"), acts[0])
 
-            char_id = char_id or live_scenario.get("recommended_char") or "ak_amiya"
+            char_id = char_id or live_scenario.get("recommended_char")
+            if not char_id:
+                avail_chars = self.list_characters()
+                if avail_chars:
+                    char_id = avail_chars[0]["id"]
+                else:
+                    raise ValueError("剧本缺少 recommended_char 且当前没有可用的角色卡。")
             if not cast_ids and live_scenario.get("recommended_cast"):
                 cast_ids = list(live_scenario["recommended_cast"])
             if not persona_id and live_scenario.get("recommended_persona"):
@@ -1348,7 +1354,7 @@ class TavernStore:
             timed_effects=head.get("timed_effects") or {},
             budget_chars=cfg_lore_budget,
             freeze_probability=freeze_probability,
-            state=current_state,
+            state={**current_state, "entities": session.get("entities") or {}},
             diagnostics=lore_diag,
         )
 
@@ -1387,12 +1393,12 @@ class TavernStore:
                     continue
                 if int(entry.get("probability", 100)) <= 0:
                     continue
-                if int(entry.get("delay") or 0) > next_floor:
+                if int(entry.get("delay") or 0) > 0:
+                    continue
+                if str(entry.get("state_condition") or "").strip():
                     continue
                 is_const = bool(entry.get("constant", False))
                 if not is_const and not preload_all_lore:
-                    continue
-                if is_const and int(entry.get("delay") or 0) > 0:
                     continue
                 raw_content = str(entry.get("content") or "").strip()
                 if not raw_content:
@@ -1789,7 +1795,8 @@ class TavernStore:
         session = self.get_session(session_id=session_id, conv_id=conv_id)
         pending_chk = session.pop("pending_check", None)
         char = self.get_character(session["character_id"])
-        branch = session["active_branch"]
+        prep_branch = str(prep.get("branch") or "").strip() if isinstance(prep, dict) else ""
+        branch = prep_branch if (prep_branch and prep_branch in (session.get("branches") or {})) else session["active_branch"]
         head_id = session["branches"][branch]
         head = session["nodes"][head_id]
         if check_result is None and pending_chk:

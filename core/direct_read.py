@@ -734,6 +734,31 @@ def create_direct_read_world(
             "order": 100,
         }
     ]
+    # Preserve existing non-initial entries (e.g. micro-distilled or user-edited lore) when re-creating from another chapter
+    try:
+        existing_lore = store.get_lorebook(lore_id)
+    except Exception:
+        existing_lore = None
+    if isinstance(existing_lore, dict) and isinstance(existing_lore.get("entries"), list):
+        used_uids = {"1"}
+        base_comment = lore_entries[0]["comment"]
+        for old_e in existing_lore["entries"]:
+            if not isinstance(old_e, dict):
+                continue
+            old_uid = str(old_e.get("uid", "")).strip()
+            old_comment = str(old_e.get("comment") or "").strip()
+            if old_uid == "1" or old_comment == base_comment:
+                continue
+            entry_copy = dict(old_e)
+            if not old_uid or old_uid in used_uids:
+                new_uid = f"kept_{len(lore_entries) + 1}"
+                while new_uid in used_uids:
+                    new_uid += "_"
+                entry_copy["uid"] = new_uid
+                used_uids.add(new_uid)
+            else:
+                used_uids.add(old_uid)
+            lore_entries.append(entry_copy)
     lorebook = {
         "id": lore_id,
         "name": f"⚡ 《{title}》极速直读总纲",

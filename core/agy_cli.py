@@ -313,41 +313,39 @@ class AgyCliManager:
         return cfg
 
     def save_config(self, cfg: dict[str, Any]) -> dict[str, Any]:
-        self.cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.cfg_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, self.cfg_path)
+        self.store._write_json(self.cfg_path, cfg)
         return cfg
 
     def update_settings(self, patch: dict[str, Any], *, allow_bin_path: bool = True) -> dict[str, Any]:
-        cfg = self.load_config()
-        if "direct_mode" in patch:
-            cfg["direct_mode"] = bool(patch["direct_mode"])
-        if "model" in patch:
-            cfg["model"] = _validate_cli_arg(str(patch.get("model") or ""), "model", max_len=120)
-        if "effort" in patch:
-            eff = str(patch.get("effort") or "").strip().lower()
-            if eff not in AGY_EFFORT_LEVELS:
-                raise ValueError(f"不支持的思考深度：{eff}")
-            cfg["effort"] = eff
-        if "context_turns" in patch:
-            try:
-                cfg["context_turns"] = max(4, min(60, int(patch["context_turns"])))
-            except (TypeError, ValueError):
-                pass
-        if "enable_meta_sync" in patch:
-            cfg["enable_meta_sync"] = bool(patch["enable_meta_sync"])
-        if "timeout" in patch:
-            try:
-                cfg["timeout"] = max(30, min(900, int(patch["timeout"])))
-            except (TypeError, ValueError):
-                pass
-        if allow_bin_path and "custom_bin_path" in patch:
-            cfg["custom_bin_path"] = _validate_custom_bin_path(str(patch.get("custom_bin_path") or ""))
-        if allow_bin_path and "allow_lan_cli" in patch:
-            cfg["allow_lan_cli"] = bool(patch["allow_lan_cli"])
-        self.save_config(cfg)
-        return cfg
+        with self.store._store_lock():
+            cfg = self.load_config()
+            if "direct_mode" in patch:
+                cfg["direct_mode"] = bool(patch["direct_mode"])
+            if "model" in patch:
+                cfg["model"] = _validate_cli_arg(str(patch.get("model") or ""), "model", max_len=120)
+            if "effort" in patch:
+                eff = str(patch.get("effort") or "").strip().lower()
+                if eff not in AGY_EFFORT_LEVELS:
+                    raise ValueError(f"不支持的思考深度：{eff}")
+                cfg["effort"] = eff
+            if "context_turns" in patch:
+                try:
+                    cfg["context_turns"] = max(4, min(60, int(patch["context_turns"])))
+                except (TypeError, ValueError):
+                    pass
+            if "enable_meta_sync" in patch:
+                cfg["enable_meta_sync"] = bool(patch["enable_meta_sync"])
+            if "timeout" in patch:
+                try:
+                    cfg["timeout"] = max(30, min(900, int(patch["timeout"])))
+                except (TypeError, ValueError):
+                    pass
+            if allow_bin_path and "custom_bin_path" in patch:
+                cfg["custom_bin_path"] = _validate_custom_bin_path(str(patch.get("custom_bin_path") or ""))
+            if allow_bin_path and "allow_lan_cli" in patch:
+                cfg["allow_lan_cli"] = bool(patch["allow_lan_cli"])
+            self.save_config(cfg)
+            return cfg
 
     def get_status(self, force: bool = False, *, non_blocking: bool = False) -> dict[str, Any]:
         cfg = self.load_config()
@@ -498,33 +496,35 @@ class AgyCliManager:
         effort: str,
         turns: int,
     ) -> dict[str, Any]:
-        cfg = self.load_config()
-        threads = cfg.setdefault("threads", {})
-        rec = {
-            "conv_id": str(conv_id or "").strip(),
-            "last_node_id": str(last_node_id or "").strip(),
-            "floor": int(floor),
-            "model": str(model or "").strip(),
-            "effort": str(effort or "").strip(),
-            "turns": max(1, int(turns)),
-            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        }
-        threads[self.thread_key(session_id, branch)] = rec
-        # Keep thread table bounded (most recent 120 session branches)
-        if len(threads) > 120:
-            ordered = sorted(threads.items(), key=lambda kv: str((kv[1] or {}).get("updated_at") or ""))
-            for old_k, _ in ordered[: len(threads) - 120]:
-                threads.pop(old_k, None)
-        self.save_config(cfg)
-        return rec
+        with self.store._store_lock():
+            cfg = self.load_config()
+            threads = cfg.setdefault("threads", {})
+            rec = {
+                "conv_id": str(conv_id or "").strip(),
+                "last_node_id": str(last_node_id or "").strip(),
+                "floor": int(floor),
+                "model": str(model or "").strip(),
+                "effort": str(effort or "").strip(),
+                "turns": max(1, int(turns)),
+                "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            threads[self.thread_key(session_id, branch)] = rec
+            # Keep thread table bounded (most recent 120 session branches)
+            if len(threads) > 120:
+                ordered = sorted(threads.items(), key=lambda kv: str((kv[1] or {}).get("updated_at") or ""))
+                for old_k, _ in ordered[: len(threads) - 120]:
+                    threads.pop(old_k, None)
+            self.save_config(cfg)
+            return rec
 
     def reset_thread(self, session_id: str, branch: str) -> dict[str, Any]:
-        cfg = self.load_config()
-        threads = cfg.get("threads") or {}
-        removed = threads.pop(self.thread_key(session_id, branch), None)
-        cfg["threads"] = threads
-        self.save_config(cfg)
-        return {"ok": True, "cleared": bool(removed)}
+        with self.store._store_lock():
+            cfg = self.load_config()
+            threads = cfg.get("threads") or {}
+            removed = threads.pop(self.thread_key(session_id, branch), None)
+            cfg["threads"] = threads
+            self.save_config(cfg)
+            return {"ok": True, "cleared": bool(removed)}
 
     def compact_thread(self, session_id: str, branch: str) -> dict[str, Any]:
         rec = self.get_thread(session_id, branch)

@@ -236,6 +236,15 @@ def generate_ip_scenario(
         "严格遵循当前分幕节奏推进剧情，同时允许玩家自由破局引发蝴蝶效应。",
         "首次登场的重要角色自动收录进人物图鉴并保持原著口癖与性格底色。",
     ]
+    from .codex_schema import detect_genre_id
+
+    detected_genre = detect_genre_id(character=char_card, scenario={"name": sc_name, "world": world_name, "summary": summary})
+    neutral_preset = "galgame_sweet"
+    if detected_genre == "arknights" and (store.presets_dir / "arknights_story.json").exists():
+        neutral_preset = "arknights_story"
+    elif not (store.presets_dir / f"{neutral_preset}.json").exists():
+        neutral_preset = "literary_immersion"
+
     scenario_obj = {
         "id": scen_id,
         "name": sc_name,
@@ -245,6 +254,7 @@ def generate_ip_scenario(
         "description": summary,
         "recommended_char": char_id,
         "recommended_persona": persona_id,
+        "recommended_preset": neutral_preset,
         "recommended_lorebooks": [lore_id],
         "opening": opening,
         "initial_choices": choices,
@@ -256,7 +266,15 @@ def generate_ip_scenario(
 
     session_id = None
     if auto_start:
-        started = store.start_session(scenario_id=scen_id)
+        cfg = store.get_config()
+        start_persona = persona_id
+        start_preset = neutral_preset
+        if detected_genre != "arknights":
+            if start_persona == "doctor" or (not start_persona and cfg.get("active_persona") == "doctor"):
+                start_persona = "default_user"
+            if start_preset == "arknights_story" or (not start_preset and cfg.get("default_preset") == "arknights_story"):
+                start_preset = "galgame_sweet"
+        started = store.start_session(scenario_id=scen_id, persona_id=start_persona, preset_id=start_preset)
         session_id = started.get("session_id") or started.get("id")
 
     return {
@@ -369,7 +387,18 @@ def generate_ip_character(
 
     session_id = None
     if auto_start:
-        started = store.start_session(char_id=char_id)
+        from .codex_schema import detect_genre_id
+
+        char_genre = detect_genre_id(character=card)
+        cfg = store.get_config()
+        start_persona = None
+        start_preset = None
+        if char_genre != "arknights":
+            if cfg.get("active_persona") == "doctor":
+                start_persona = "default_user"
+            if cfg.get("default_preset") == "arknights_story":
+                start_preset = "galgame_sweet"
+        started = store.start_session(char_id=char_id, persona_id=start_persona, preset_id=start_preset)
         session_id = started.get("session_id") or started.get("id")
 
     return {

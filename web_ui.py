@@ -48,6 +48,25 @@ def _compute_instance_id() -> str:
 
 INSTANCE_ID = _compute_instance_id()
 
+
+def _is_same_url_origin(url_a: str, url_b: str) -> bool:
+    """Return True only when two HTTP(S) URLs share exact (scheme, hostname, effective_port)."""
+    try:
+        pa = urlparse(str(url_a or "").strip())
+        pb = urlparse(str(url_b or "").strip())
+    except ValueError:
+        return False
+    sa, sb = (pa.scheme or "").lower(), (pb.scheme or "").lower()
+    ha, hb = (pa.hostname or "").lower(), (pb.hostname or "").lower()
+    if sa not in ("http", "https") or sa != sb or not ha or ha != hb:
+        return False
+    try:
+        port_a = pa.port or (443 if sa == "https" else 80)
+        port_b = pb.port or (443 if sb == "https" else 80)
+    except ValueError:
+        return False
+    return port_a == port_b
+
 from core.agy_cli import (
     AGY_EFFORT_LEVELS,
     AgyCliManager,
@@ -2042,14 +2061,20 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
         return bool(re.search(action_pat, t))
 
     @staticmethod
-    def _infer_roll_stat(user_input: str) -> str:
+    def _infer_roll_stat(user_input: str, genre_id: str = "") -> str:
         t = user_input or ""
+        g = str(genre_id or "").strip().lower()
+        magic_stat = {
+            "arknights": "源石技艺",
+            "xianxia": "灵力/术法",
+            "fantasy": "魔法",
+        }.get(g, "法术/超凡")
         rules = (
             ("说服|交涉|劝说|谈话|套话|表白|撒娇|道歉|讨价|沟通|聊", "交涉"),
             ("观察|查看|检查|搜查|寻找|打量|留意|侦察|看清|线索", "观察"),
             ("潜行|躲藏|悄悄|偷听|跟踪|隐蔽|溜进", "潜行"),
             ("战术|指挥|部署|布局|策略|破解|分析|推理", "战术"),
-            ("源石|法术|施法|灵力|魔法", "源石技艺"),
+            ("源石|法术|施法|灵力|魔法|术法", magic_stat),
             ("闪避|格斗|冲锋|奔跑|攀爬|挡住|拉住|体能|力气", "体能"),
         )
         for pat, stat in rules:
@@ -2079,7 +2104,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
 
         dice_check = None
         if bool(sess.get("dice_enabled", False)) and not as_swipe and (body.get("roll_stat") or self._should_auto_roll(user_input)):
-            stat = str(body.get("roll_stat") or self._infer_roll_stat(user_input))
+            stat = str(body.get("roll_stat") or self._infer_roll_stat(user_input, str(sess.get("codex_genre") or "")))
             dc = int(body.get("roll_dc") or 45)
             dice_check = store.perform_check(
                 action=user_input[:24],
@@ -2473,7 +2498,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
 
         dice_check = None
         if bool(sess.get("dice_enabled", False)) and not as_swipe and (body.get("roll_stat") or self._should_auto_roll(user_input)):
-            stat = str(body.get("roll_stat") or self._infer_roll_stat(user_input))
+            stat = str(body.get("roll_stat") or self._infer_roll_stat(user_input, str(sess.get("codex_genre") or "")))
             dc = int(body.get("roll_dc") or 45)
             dice_check = store.perform_check(
                 action=user_input[:24],
@@ -3081,6 +3106,9 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/backup/restore":
+                if not self._is_loopback_client():
+                    self._send_json({"error": "为保护宿主机安全，恢复备份仅允许电脑本机操作"}, 403)
+                    return
                 from core.backup import MAX_BACKUP_RESTORE_BYTES, restore_full_backup_zip
 
                 qs = parse_qs(parsed.query)
@@ -3119,6 +3147,9 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
             body = self._read_json_body()
 
             if path == "/api/update/apply":
+                if not self._is_loopback_client():
+                    self._send_json({"error": "为保护宿主机安全，版本更新仅允许电脑本机操作"}, 403)
+                    return
                 # Ignore untrusted client-supplied arbitrary URLs unless strictly verified against official repo
                 prefer_git = bool(body.get("prefer_git", False))
                 res = apply_hot_update(ROOT, download_url=None, prefer_git=prefer_git)
@@ -3481,6 +3512,9 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/voice_pack/mount":
+                if not self._is_loopback_client():
+                    self._send_json({"error": "为保护宿主机安全，挂载本机目录仅允许电脑本机操作"}, 403)
+                    return
                 folder = str(body.get("folder_path") or "").strip()
                 self._send_json(mount_local_voice_dir(store, folder))
                 return
@@ -4506,9 +4540,15 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 req_id = str(body.get("id") or "").strip()
                 cfg_all = mgr.get_config()
                 existing = next((p for p in cfg_all["profiles"] if p.get("id") == req_id), None) if req_id else None
-                # Security: ONLY inherit saved api_key when testing an explicitly saved profile ID;
-                # never leak active profile's key to a brand-new unsaved base_url!
+                # Security: ONLY inherit saved api_key when testing an explicitly saved profile ID
+                # AND the requested base_url matches the saved profile's origin (prevents cross-domain key exfiltration).
+                req_base_url = str(body.get("base_url") or "").strip()
+                same_origin = bool(existing) and (
+                    not req_base_url or _is_same_url_origin(str(existing.get("base_url") or ""), req_base_url)
+                )
                 merged = dict(existing) if existing else {"provider": "openai_compat", "base_url": "", "api_key": "", "model": ""}
+                if not same_origin:
+                    merged["api_key"] = ""
                 for k in (
                     "provider",
                     "base_url",
@@ -4535,7 +4575,13 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 req_id = str(body.get("id") or "").strip()
                 cfg_all = mgr.get_config()
                 existing = next((p for p in cfg_all["profiles"] if p.get("id") == req_id), None) if req_id else None
+                req_base_url = str(body.get("base_url") or "").strip()
+                same_origin = bool(existing) and (
+                    not req_base_url or _is_same_url_origin(str(existing.get("base_url") or ""), req_base_url)
+                )
                 merged = dict(existing) if existing else {"provider": "openai_compat", "base_url": "", "api_key": ""}
+                if not same_origin:
+                    merged["api_key"] = ""
                 for k in ("provider", "base_url"):
                     if body.get(k) not in (None, ""):
                         merged[k] = body[k]
@@ -4649,6 +4695,9 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
 
             # ---- v0.5.0 Optional External Engine Extension Center POST Routes ----
             if path == "/api/ext/config":
+                if not self._is_loopback_client():
+                    self._send_json({"error": "为保护宿主机安全，修改扩展引擎配置仅允许电脑本机操作"}, 403)
+                    return
                 saved = save_ext_config(store, body)
                 self._send_json(
                     {
@@ -4660,6 +4709,9 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/ext/probe":
+                if not self._is_loopback_client():
+                    self._send_json({"error": "为保护宿主机安全，探测本机外部引擎仅允许电脑本机操作"}, 403)
+                    return
                 self._send_json(probe_all_engines(store))
                 return
 
@@ -4714,13 +4766,14 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/ext/voice/speak":
+                ref_audio_ov = str(body.get("ref_audio") or "") if self._is_loopback_client() else ""
                 res = synthesize_speech(
                     store,
                     text=str(body.get("text") or ""),
                     actor=str(body.get("actor") or ""),
                     mood=str(body.get("mood") or "normal"),
                     speaker_override=str(body.get("speaker") or ""),
-                    ref_audio_override=str(body.get("ref_audio") or ""),
+                    ref_audio_override=ref_audio_ov,
                     prompt_text_override=str(body.get("prompt_text") or ""),
                     text_lang=str(body.get("text_lang") or ""),
                     bypass_quotes_filter=bool(body.get("bypass_quotes_filter", False)),

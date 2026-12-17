@@ -289,7 +289,7 @@ async function runCustomInspectorButton(btnId) {
   }
   if (act === "ui_action") {
     const code = String(btn.payload || "").trim();
-    if (code === "toggle_galgame" && typeof toggleVnStageMode === "function") return toggleVnStageMode();
+    if (code === "toggle_galgame" && typeof toggleStageDisplayMode === "function") return toggleStageDisplayMode();
     if (code === "open_codex" && typeof switchTab === "function") return switchTab("codex");
     if (code === "quick_save" && typeof saveSlot === "function") return saveSlot();
     if (code === "auto_visuals" && typeof runAutoPopulateVisuals === "function") return runAutoPopulateVisuals();

@@ -647,11 +647,13 @@ def download_and_install_voice_pack(
     else:
         urls_to_try.append(url)
 
+    from .image_sources import _open_public_url
+
     last_err = ""
     for candidate_url in urls_to_try:
         req = urllib.request.Request(candidate_url, headers={"User-Agent": USER_AGENT})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _open_public_url(req, timeout=timeout) as resp:
                 data = resp.read(MAX_VOICE_PACK_BYTES + 1)
             if len(data) > MAX_VOICE_PACK_BYTES:
                 raise ValueError("远程语音包超过 50MB 限制，请先下载到本机后用「本机文件夹直连挂载」")

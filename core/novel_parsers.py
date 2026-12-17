@@ -502,7 +502,11 @@ def parse_epub_bytes(raw_bytes: bytes) -> dict[str, Any]:
             all_parts.append(body_text)
 
     full_text = "\n\n".join(all_parts).strip()
-    chapters = _normalize_chapters(raw_chapters) if raw_chapters else split_chapters(full_text)
+    if len(raw_chapters) <= 2 and len(full_text) >= 12000:
+        resplit = split_chapters(full_text)
+        chapters = resplit if len(resplit) > len(raw_chapters) else _normalize_chapters(raw_chapters)
+    else:
+        chapters = _normalize_chapters(raw_chapters) if raw_chapters else split_chapters(full_text)
     return {
         "format": "epub",
         "encoding": "epub/utf-8",

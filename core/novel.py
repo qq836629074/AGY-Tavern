@@ -15,8 +15,8 @@ from .models import safe_id_path, slugify
 
 CHAPTER_RE = re.compile(
     r"^\s*(?:"
-    r"(?:第[零一二三四五六七八九十百千万两0-9]{1,8}[章节回卷集部篇话](?:[ \t　:：\-—·、].{0,42})?)"
-    r"|(?:(?:序章|楔子|引子|前言|终章|尾声|后记|番外[零一二三四五六七八九十0-9]*)(?:[ \t　:：\-—·].{0,36})?)"
+    r"(?:第[零〇一二三四五六七八九十百千万两0-9]{1,8}[章节回卷集部篇话](?:[ \t　:：\-—·、].{0,42})?)"
+    r"|(?:(?:序章|楔子|引子|前言|终章|尾声|后记|番外[零〇一二三四五六七八九十0-9]*)(?:[ \t　:：\-—·].{0,36})?)"
     r"|(?:(?:Chapter|CHAPTER|Episode|EP|Prologue|Epilogue)[ \t._\-]*[0-9IVX]+(?:[ \t:：\-—].{0,42})?)"
     r")\s*$",
     re.MULTILINE,
@@ -43,10 +43,50 @@ def estimate_tokens(char_count: int) -> int:
 
 
 def decode_novel_bytes(raw: bytes) -> tuple[str, str]:
-    """Decode uploaded Chinese/English TXT bytes cleanly without mojibake."""
-    for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk", "utf-16"):
+    """Decode uploaded Chinese/English TXT bytes cleanly without mojibake (BOM & BOM-less UTF-16 aware)."""
+    # 1. Explicit BOM detection first
+    if raw.startswith(b"\xef\xbb\xbf"):
+        try:
+            text = raw.decode("utf-8-sig")
+            return text.replace("\r\n", "\n").replace("\r", "\n"), "utf-8-sig"
+        except UnicodeDecodeError:
+            pass
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        try:
+            text = raw.decode("utf-16")
+            return text.replace("\r\n", "\n").replace("\r", "\n"), "utf-16"
+        except UnicodeDecodeError:
+            pass
+
+    # 2. Heuristic detection for BOM-less UTF-16LE / UTF-16BE (prevents decoding as NUL-ridden UTF-8/GBK)
+    if len(raw) >= 4 and len(raw) % 2 == 0:
+        sample = raw[:4096]
+        even_zeros = sample[0::2].count(0)
+        odd_zeros = sample[1::2].count(0)
+        pairs = max(1, len(sample) // 2)
+        prefer_u16: list[str] = []
+        if (odd_zeros >= max(2, pairs // 8) and odd_zeros > even_zeros * 2) or (
+            b"\n\x00" in sample and b"\x00\n" not in sample
+        ):
+            prefer_u16 = ["utf-16-le", "utf-16-be"]
+        elif (even_zeros >= max(2, pairs // 8) and even_zeros > odd_zeros * 2) or (
+            b"\x00\n" in sample and b"\n\x00" not in sample
+        ):
+            prefer_u16 = ["utf-16-be", "utf-16-le"]
+        for enc in prefer_u16:
+            try:
+                text = raw.decode(enc)
+                if "\x00" not in text:
+                    return text.replace("\r\n", "\n").replace("\r", "\n"), enc
+            except UnicodeDecodeError:
+                continue
+
+    # 3. Standard single/multi-byte encodings (reject NUL-polluted decodes)
+    for enc in ("utf-8-sig", "utf-8", "gb18030", "gbk", "utf-16-le", "utf-16-be", "utf-16"):
         try:
             text = raw.decode(enc)
+            if "\x00" in text and enc not in ("utf-16-le", "utf-16-be", "utf-16"):
+                continue
             return text.replace("\r\n", "\n").replace("\r", "\n"), enc
         except UnicodeDecodeError:
             continue

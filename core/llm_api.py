@@ -1288,6 +1288,8 @@ def _build_stream_request(
             gem_budgets = {"none": 0, "minimal": 0, "low": 1024, "medium": 4096, "high": 8192, "max": 16384}
             budget = gem_budgets[effort]
             gen_cfg["thinkingConfig"] = {"thinkingBudget": budget, "includeThoughts": budget > 0}
+            if budget > 0:
+                gen_cfg["maxOutputTokens"] = max(max_tokens, budget + 4096)
         payload = {
             "system_instruction": {"parts": [{"text": system_prompt}]},
             "contents": contents,
@@ -1371,15 +1373,21 @@ def _build_stream_request(
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         if is_trial:
-            headers["X-AGY-Client"] = "AGY-Tavern/0.7.0"
+            headers["X-AGY-Client"] = "AGY-Tavern/0.7.1"
         base_low = base.lower()
         model_low = model.lower()
         is_glm = ("bigmodel.cn" in base_low) or ("z.ai" in base_low) or model_low.startswith("glm-")
         is_deepseek = ("deepseek" in base_low) or model_low.startswith("deepseek")
-        is_reasoning_model = ("reasoner" in model_low) or ("r1" in model_low) or model_low.startswith(("o1", "o3", "o4"))
+        is_reasoning_model = (
+            ("reasoner" in model_low)
+            or ("r1" in model_low)
+            or ("qwq" in model_low)
+            or ("glm-5.3" in model_low)
+            or model_low.startswith(("o1", "o3", "o4"))
+        )
 
         # In OpenAI-compat / DeepSeek / GLM APIs, max_tokens is SHARED between reasoning_content and final prose!
-        # Auto-boost max_tokens when high/max reasoning is enabled so thinking never starves story output.
+        # Auto-boost max_tokens when high/max reasoning is enabled or on native reasoning models so thinking never starves story output.
         eff_max_tokens = min(max_tokens, 2048) if is_trial else max_tokens
         if not profile.get("_max_tokens_clamped") and not is_trial:
             if effort == "max":
@@ -2203,7 +2211,7 @@ def fetch_available_models(profile: dict[str, Any]) -> list[str]:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         if is_community_trial_profile(profile):
-            headers["X-AGY-Client"] = "AGY-Tavern/0.7.0"
+            headers["X-AGY-Client"] = "AGY-Tavern/0.7.1"
 
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
@@ -2418,15 +2426,17 @@ def summarize_overflow_history(
             status_out["ok"] = True
         return existing_summary, []
 
-    fast_prof = _make_fast_aux_profile(profile, max_tokens=1800, temperature=0.25, timeout=45)
+    fast_prof = _make_fast_aux_profile(profile, max_tokens=4096, temperature=0.25, timeout=75)
+    fast_prof["timeout"] = max(75, int(fast_prof.get("timeout", 75)))
     fast_prof["frequency_penalty"] = 0.0
     fast_prof["presence_penalty"] = 0.0
     sys_p = (
         "你是互动小说的长期记忆归档员。将即将滑出上下文窗口的早期剧情与已有长期摘要合并，防止长局（200+轮）失忆。\n"
         "只输出严格合法的 JSON：{\"summary\": \"...\", \"facts\": [\"...\", ...]}，严禁输出 Markdown 代码块或多余解释。\n"
         "归档原则：\n"
-        "1) `summary` 控制在 600~1100 字内，按时间线忠实保留：主线阶段、主角关键决定、重要人物关系与立场变化、资金/道具/技能精确数值与当前去向，绝不丢失早期主线脉络；\n"
-        "2) `facts` 提取 1~5 条**不可逆硬事实**（已消耗的一次性道具/机会、已完成的作品/任务、精确资金与奖励、重大誓言/关系转折），防止后续重复触发或改写历史！"
+        "1) 滚动归并旧事实、精简琐碎流水账与重复对话细节，合并同类阶段性事件，**总输出严格控制在 1000 字以内**（`summary` 约 500~850 字），避免长剧情无限膨胀；\n"
+        "2) 按时间线忠实保留：主线阶段、主角关键决定、重要人物关系与立场变化、资金/道具/技能精确数值与当前去向，绝不丢失早期主线脉络；\n"
+        "3) `facts` 提取 1~5 条**不可逆硬事实**（已消耗的一次性道具/机会、已完成的作品/任务、精确资金与奖励、重大誓言/关系转折），防止后续重复触发或改写历史！"
     )
     user_parts = [f"玩家主角：{persona_name} | 世界/角色卡：{character_name}"]
     if existing_summary:
@@ -2443,27 +2453,62 @@ def summarize_overflow_history(
         if isinstance(status_out, dict):
             status_out["ok"] = False
             status_out["error"] = str(exc)[:200]
+            status_out["warning"] = f"自动摘要请求异常（保留原有摘要）：{str(exc)[:120]}"
         return existing_summary, []
 
     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", "".join(chunks).strip(), flags=re.IGNORECASE).strip()
+
+    def _recover_truncated_summary(text: str) -> tuple[str, list[str]]:
+        """Best-effort recovery when a summary JSON response was truncated before closing brace."""
+        rec_sum = ""
+        m_full = re.search(r'"summary"\s*:\s*"((?:\\.|[^"\\])*)"', text, flags=re.DOTALL)
+        if m_full:
+            try:
+                rec_sum = json.loads('"' + m_full.group(1) + '"').strip()
+            except Exception:
+                rec_sum = m_full.group(1).replace("\\n", "\n").replace('\\"', '"').strip()
+        else:
+            m_part = re.search(r'"summary"\s*:\s*"([\s\S]{40,})', text)
+            if m_part:
+                frag = m_part.group(1).rstrip('\\ \t\r\n"}')
+                frag = re.sub(r'",\s*"facts"[\s\S]*$', "", frag).strip()
+                rec_sum = frag.replace("\\n", "\n").replace('\\"', '"').strip()
+        rec_facts: list[str] = []
+        m_facts = re.search(r'"facts"\s*:\s*\[([\s\S]*?)(?:\]|$)', text)
+        if m_facts:
+            for fm in re.finditer(r'"((?:\\.|[^"\\]){2,})"', m_facts.group(1)):
+                try:
+                    item = json.loads('"' + fm.group(1) + '"').strip()
+                except Exception:
+                    item = fm.group(1).replace('\\"', '"').strip()
+                if item:
+                    rec_facts.append(item)
+        return rec_sum, rec_facts[:5]
+
     m = re.search(r"\{[\s\S]*\}", raw)
-    if not m:
-        if isinstance(status_out, dict):
-            status_out["ok"] = False
-            status_out["error"] = "no_json_object"
-        return existing_summary, []
-    try:
-        obj = _safe_json_loads(m.group(0))
-    except json.JSONDecodeError as exc:
-        if isinstance(status_out, dict):
-            status_out["ok"] = False
-            status_out["error"] = f"json_decode:{exc}"
-        return existing_summary, []
+    obj: Any = None
+    parse_err = ""
+    if m:
+        try:
+            obj = _safe_json_loads(m.group(0))
+        except json.JSONDecodeError as exc:
+            parse_err = f"json_decode:{exc}"
+    else:
+        parse_err = "no_json_object"
+
     if not isinstance(obj, dict):
+        rec_sum, rec_facts = _recover_truncated_summary(raw)
+        if rec_sum:
+            if isinstance(status_out, dict):
+                status_out["ok"] = True
+                status_out["warning"] = f"自动摘要 JSON 解析不完整（{parse_err or 'not_dict'}），已容错提取正文并继续归档"
+            return rec_sum, rec_facts
         if isinstance(status_out, dict):
             status_out["ok"] = False
-            status_out["error"] = "not_dict"
+            status_out["error"] = parse_err or "not_dict"
+            status_out["warning"] = f"自动摘要解析失败（{parse_err or 'not_dict'}），暂保留旧摘要待后续重试"
         return existing_summary, []
+
     new_sum = str(obj.get("summary") or "").strip() or existing_summary
     new_facts = [
         str(x).strip()
