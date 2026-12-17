@@ -5,8 +5,22 @@
   const PREFS_KEY = "agy_reader_prefs_v1";
   const GUIDE_KEY = "agy_reader_guide_v1";
   const THEMES = [
-    { id: "midnight", label: "🌌 午夜" }, { id: "dusk", label: "🌆 暮灰" },
-    { id: "parchment", label: "📜 羊皮纸" }, { id: "daylight", label: "☀️ 日间" }, { id: "matcha", label: "🌿 抹茶" },
+    { id: "midnight", label: "午夜", swatch: "#0c0e17", night: true },
+    { id: "dusk", label: "暮灰", swatch: "#1c1f2b", night: true },
+    { id: "parchment", label: "羊皮纸", swatch: "#f3ede0", night: false },
+    { id: "daylight", label: "日间", swatch: "#f2f5fb", night: false },
+    { id: "matcha", label: "抹茶", swatch: "#e8f0e7", night: false },
+  ];
+  const PAGE_MODES = [
+    { id: "scroll", label: "上下滚动" },
+    { id: "slide", label: "左右平移" },
+    { id: "cover", label: "左右覆盖" },
+    { id: "none", label: "无动画" },
+  ];
+  const FONT_FAMILIES = [
+    { id: "sans", label: "黑体" },
+    { id: "serif", label: "宋体" },
+    { id: "kaiti", label: "楷体" },
   ];
   const COVER_PALETTES = [
     ["#3e366b", "#1d1836"], ["#2f4c68", "#162536"], ["#5a3b52", "#2a1927"],
@@ -15,9 +29,13 @@
 
   const S = {
     view: "shelf", shelfTab: "theaters", live: null, progressMap: {}, metaMap: {},
-    coverTargetNovelId: "", novel: null, novelReqSeq: 0, tocCache: {}, menuVisible: false,
+    coverTargetNovelId: "", novel: null, novelReqSeq: 0, tocCache: {}, menuVisible: false, moreOpen: false,
     streaming: false, abortCtrl: null, toastTimer: null, saveTimer: null, lastScrollY: 0, isComposing: false,
-    prefs: { fontSize: 18, customFontSize: false, lineHeight: 1.75, fontFamily: "sans", moyu: false },
+    prefs: {
+      fontSize: 18, customFontSize: false, lineHeight: 1.75, fontFamily: "sans", moyu: false,
+      pageMode: "scroll", brightness: 100, eyeCare: false,
+      lastDayTheme: "parchment", lastNightTheme: "midnight", tocOrder: "asc",
+    },
   };
   const defaultFontSize = () => (window.matchMedia && window.matchMedia("(min-width: 900px) and (hover: hover)").matches ? 17 : 18);
 
@@ -60,10 +78,16 @@
       const p = JSON.parse(localStorage.getItem(PREFS_KEY) || "null");
       if (p && typeof p === "object") {
         S.prefs.customFontSize = Boolean(p.customFontSize);
-        if (S.prefs.customFontSize) S.prefs.fontSize = clampNum(p.fontSize, 14, 24, S.prefs.fontSize);
+        if (S.prefs.customFontSize) S.prefs.fontSize = clampNum(p.fontSize, 14, 36, S.prefs.fontSize);
         S.prefs.lineHeight = clampNum(p.lineHeight, 1.5, 2.2, 1.75);
-        S.prefs.fontFamily = p.fontFamily === "serif" ? "serif" : "sans";
+        S.prefs.fontFamily = FONT_FAMILIES.some((f) => f.id === p.fontFamily) ? p.fontFamily : "sans";
         S.prefs.moyu = Boolean(p.moyu);
+        S.prefs.pageMode = PAGE_MODES.some((m) => m.id === p.pageMode) ? p.pageMode : "scroll";
+        S.prefs.brightness = clampNum(p.brightness, 35, 100, 100);
+        S.prefs.eyeCare = Boolean(p.eyeCare);
+        if (THEMES.some((t) => t.id === p.lastDayTheme && !t.night)) S.prefs.lastDayTheme = p.lastDayTheme;
+        if (THEMES.some((t) => t.id === p.lastNightTheme && t.night)) S.prefs.lastNightTheme = p.lastNightTheme;
+        S.prefs.tocOrder = p.tocOrder === "desc" ? "desc" : "asc";
       }
     } catch (_) {}
     applyPrefs();
@@ -71,14 +95,25 @@
 
   function applyPrefs() {
     const root = document.documentElement;
-    if (S.prefs.customFontSize) root.style.setProperty("--reader-font-size", S.prefs.fontSize + "px");
+    if (S.prefs.customFontSize) root.style.setProperty("--reader-font-size", clampNum(S.prefs.fontSize, 14, 36, 18) + "px");
     else root.style.removeProperty("--reader-font-size");
     root.style.setProperty("--reader-line-height", String(S.prefs.lineHeight));
-    if (S.prefs.fontFamily === "serif") root.dataset.readerFont = "serif";
+    if (S.prefs.fontFamily === "serif" || S.prefs.fontFamily === "kaiti") root.dataset.readerFont = S.prefs.fontFamily;
     else delete root.dataset.readerFont;
     if (S.prefs.moyu) root.dataset.moyu = "1";
     else delete root.dataset.moyu;
+    const baseDim = (100 - clampNum(S.prefs.brightness, 35, 100, 100)) / 100;
+    const totalDim = S.prefs.eyeCare ? Math.min(0.75, baseDim + 0.16) : baseDim;
+    root.style.setProperty("--reader-dim-opacity", totalDim.toFixed(3));
+    if (S.prefs.eyeCare) root.dataset.eyeCare = "1";
+    else delete root.dataset.eyeCare;
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(S.prefs)); } catch (_) {}
+    if (window.ReaderPager && S.view === "novel") window.ReaderPager.relayoutPreserve();
+  }
+
+  function isNightTheme(themeId) {
+    const found = THEMES.find((t) => t.id === themeId);
+    return found ? Boolean(found.night) : true;
   }
 
   function getCurrentTheme() {
@@ -90,10 +125,24 @@
   }
 
   function setTheme(themeId) {
-    if (!THEMES.some((x) => x.id === themeId)) return;
+    const found = THEMES.find((x) => x.id === themeId);
+    if (!found) return;
     if (themeId === "midnight") delete document.documentElement.dataset.theme;
     else document.documentElement.dataset.theme = themeId;
-    try { localStorage.setItem(THEME_KEY, themeId); } catch (_) {}
+    if (found.night) S.prefs.lastNightTheme = themeId;
+    else S.prefs.lastDayTheme = themeId;
+    try {
+      localStorage.setItem(THEME_KEY, themeId);
+      localStorage.setItem(PREFS_KEY, JSON.stringify(S.prefs));
+    } catch (_) {}
+    if (S.view === "novel") renderReaderBottomBar();
+  }
+
+  function toggleDayNightTheme() {
+    const cur = getCurrentTheme();
+    const next = isNightTheme(cur) ? S.prefs.lastDayTheme : S.prefs.lastNightTheme;
+    setTheme(next);
+    showToast(isNightTheme(next) ? "已切换夜间护眼主题" : "已切换日间阅读主题", 1600);
   }
 
   function paletteFor(seed) {
@@ -168,6 +217,8 @@
 
   function renderShelf() {
     S.view = "shelf";
+    if (window.ReaderTTS) window.ReaderTTS.stop(true);
+    if (window.ReaderPager) window.ReaderPager.setActive(false);
     closeSheet();
     setMenuVisible(false);
     $("shelfView").classList.remove("hidden");
@@ -291,23 +342,72 @@
     }
   }
 
+  function closeMorePopover() {
+    S.moreOpen = false;
+    const pop = $("morePopover");
+    if (pop) { pop.classList.add("hidden"); pop.setAttribute("aria-hidden", "true"); }
+  }
+  function toggleMorePopover() {
+    const pop = $("morePopover");
+    if (!pop) return;
+    if (S.moreOpen) { closeMorePopover(); return; }
+    clearEl(pop);
+    const items = S.view === "novel"
+      ? [
+          { text: "✨ 从本章穿书开团", action: "open-isekai" },
+          { text: "📖 管理本书（封面/改名）", action: "manage-current-novel" },
+          { text: "⚡ 接入或切换 AI", action: "open-api" },
+          { text: "⚙️ 切回完整控制台", href: "/" },
+        ]
+      : [
+          { text: "🧭 人物与状态速览", action: "open-status" },
+          { text: "⚡ 切换驱动引擎", action: "open-engine" },
+          { text: "⚙️ 切回完整控制台", href: "/" },
+        ];
+    items.forEach((it) => {
+      if (it.href) pop.append(h("a", { cls: "more-item", href: it.href, role: "menuitem" }, it.text));
+      else pop.append(h("button", { cls: "more-item", type: "button", role: "menuitem", data: { action: it.action } }, it.text));
+    });
+    S.moreOpen = true;
+    pop.classList.remove("hidden");
+    pop.setAttribute("aria-hidden", "false");
+  }
   function setMenuVisible(flag) {
     S.menuVisible = Boolean(flag);
+    if (!S.menuVisible) closeMorePopover();
     ["readerTopBar", "readerBottomBar"].forEach((id) => { $(id).classList.toggle("visible", S.menuVisible); $(id).setAttribute("aria-hidden", String(!S.menuVisible)); });
+    if (S.menuVisible && S.view === "novel") renderReaderBottomBar();
   }
-  function openSheet(title, renderFn) {
+  function openSheet(title, renderFn, extraClass) {
     setMenuVisible(false);
     $("sheetTitle").textContent = title;
+    const panel = $("sheetPanel");
+    if (panel) {
+      panel.classList.remove("toc-half-sheet");
+      if (extraClass) panel.classList.add(extraClass);
+    }
     const body = $("sheetBody");
     clearEl(body);
     if (typeof renderFn === "function") renderFn(body);
     $("sheetBackdrop").classList.remove("hidden");
   }
-  const closeSheet = () => $("sheetBackdrop").classList.add("hidden");
+  const closeSheet = () => {
+    $("sheetBackdrop").classList.add("hidden");
+    const panel = $("sheetPanel");
+    if (panel) panel.classList.remove("toc-half-sheet");
+  };
   function getScrollRatio() {
+    if (S.view === "novel" && window.ReaderPager && window.ReaderPager.isPaged()) return window.ReaderPager.getRatio();
     const y = window.scrollY || document.documentElement.scrollTop || (document.body ? document.body.scrollTop : 0) || 0;
     const maxS = Math.max(0, document.documentElement.scrollHeight - window.innerHeight);
     return maxS <= 10 ? 0 : clampNum(y / maxS, 0, 1, 0);
+  }
+  function formatCharsCount(n) {
+    const num = Math.max(0, Number(n || 0));
+    if (!num) return "";
+    if (num >= 10000) return (num / 10000).toFixed(1) + "万字";
+    if (num >= 1000) return (num / 1000).toFixed(1) + "千字";
+    return num + "字";
   }
 
   async function handleUploadCoverFile(file) {
@@ -462,15 +562,82 @@
   function renderReaderBottomBar() {
     const bar = $("readerBottomBar");
     clearEl(bar);
-    const items = S.view === "novel"
-      ? [{ ico: "📑", text: "目录", action: "open-toc" }, { ico: "✨", text: "穿书开团", action: "open-isekai" }, { ico: "Aa", text: "排版", action: "open-settings" }, { ico: "📚", text: "书架", action: "back-shelf" }]
-      : [{ ico: "🧭", text: "人物状态", action: "open-status" }, { ico: "Aa", text: "排版", action: "open-settings" }, { ico: "⚡", text: "引擎", action: "open-engine" }, { ico: "📚", text: "书架", action: "back-shelf" }];
-    items.forEach((it) => bar.append(h("button", { cls: "float-nav-btn", type: "button", data: { action: it.action } }, h("span", { cls: "float-nav-ico" }, it.ico), h("span", null, it.text))));
+    if (S.view === "novel" && S.novel) {
+      const nv = S.novel;
+      const toc = S.tocCache[nv.novel_id] || [];
+      const total = Math.max(1, Number(nv.total_chapters || toc.length || 1));
+      const curPos = toc.length ? Math.max(0, toc.findIndex((c) => Number(c.index) === Number(nv.index))) : Math.max(0, Number(nv.index || 1) - 1);
+      const hasPrev = nv.prev_index !== null && nv.prev_index !== undefined;
+      const hasNext = nv.next_index !== null && nv.next_index !== undefined;
+
+      const prevTitleEl = h("span", { cls: "chapter-scrub-preview-title" }, nv.chapter_title);
+      const prevPctEl = h("span", { cls: "chapter-scrub-preview-pct" }, Math.round(((curPos + 1) / total) * 100) + "%");
+      const scrub = h("input", {
+        cls: "chapter-scrub-range", type: "range", min: "1", max: String(total), step: "1", value: String(curPos + 1),
+        on: {
+          input: (e) => {
+            const p = clampNum(e.target.value, 1, total, 1);
+            const item = toc[p - 1];
+            prevTitleEl.textContent = item ? item.title : ("第 " + p + " 章");
+            prevPctEl.textContent = Math.round((p / total) * 100) + "%";
+          },
+          change: (e) => {
+            const p = clampNum(e.target.value, 1, total, 1);
+            const item = toc[p - 1];
+            const targetIdx = item ? Number(item.index) : p;
+            if (targetIdx !== Number(nv.index)) openNovel(nv.novel_id, targetIdx, "first");
+          },
+        },
+      });
+      bar.append(
+        h("div", { cls: "chapter-scrub-wrap" },
+          h("div", { cls: "chapter-scrub-preview" }, prevTitleEl, prevPctEl),
+          h("div", { cls: "chapter-scrub-row" },
+            h("button", { cls: "scrub-step-btn", type: "button", disabled: !hasPrev, data: hasPrev ? { action: "goto-chapter", chapterIndex: String(nv.prev_index) } : null }, "上一章"),
+            scrub,
+            h("button", { cls: "scrub-step-btn", type: "button", disabled: !hasNext, data: hasNext ? { action: "goto-chapter", chapterIndex: String(nv.next_index) } : null }, "下一章")
+          )
+        )
+      );
+      const nightNow = isNightTheme(getCurrentTheme());
+      const navRow = h("div", { cls: "float-bottom-nav" });
+      [
+        { ico: "📑", text: "目录", action: "open-toc" },
+        { ico: "🎧", text: "听书", action: "toggle-tts" },
+        { ico: nightNow ? "☀️" : "🌙", text: nightNow ? "日间" : "夜间", action: "toggle-day-night" },
+        { ico: "Aa", text: "设置", action: "open-settings" },
+      ].forEach((it) => navRow.append(h("button", { cls: "float-nav-btn", type: "button", data: { action: it.action } }, h("span", { cls: "float-nav-ico" }, it.ico), h("span", null, it.text))));
+      bar.append(navRow);
+      return;
+    }
+
+    const navRow = h("div", { cls: "float-bottom-nav" });
+    [
+      { ico: "🧭", text: "人物状态", action: "open-status" },
+      { ico: "Aa", text: "设置", action: "open-settings" },
+      { ico: "⚡", text: "引擎", action: "open-engine" },
+      { ico: "📚", text: "书架", action: "back-shelf" },
+    ].forEach((it) => navRow.append(h("button", { cls: "float-nav-btn", type: "button", data: { action: it.action } }, h("span", { cls: "float-nav-ico" }, it.ico), h("span", null, it.text))));
+    bar.append(navRow);
   }
 
-  async function openNovel(novelId, chapterIndex, restoreScroll) {
+  function locateKeywordInChapter(query) {
+    const q = String(query || "").trim().toLowerCase();
+    if (!q) return;
+    const paras = Array.from(document.querySelectorAll("#readerArticle .novel-para, #readerArticle .chapter-heading"));
+    const hit = paras.find((el) => (el.textContent || "").toLowerCase().includes(q));
+    if (!hit) return;
+    if (window.ReaderPager && window.ReaderPager.isPaged()) window.ReaderPager.revealElement(hit);
+    else { try { hit.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (_) { hit.scrollIntoView(); } }
+    hit.classList.add("tts-active");
+    setTimeout(() => hit.classList.remove("tts-active"), 2200);
+  }
+
+  async function openNovel(novelId, chapterIndex, restoreSpec, opts) {
     if (!novelId) return;
+    const options = opts || {};
     if (S.saveTimer) { clearTimeout(S.saveTimer); S.saveTimer = null; }
+    if (window.ReaderTTS && !options.autoContinueTts) window.ReaderTTS.stop(false);
     const reqSeq = ++S.novelReqSeq;
     if (document.activeElement && typeof document.activeElement.blur === "function") document.activeElement.blur();
     const prog = S.progressMap[novelId];
@@ -484,19 +651,35 @@
       S.novel = data; S.view = "novel";
       closeSheet(); setMenuVisible(false);
       $("shelfView").classList.add("hidden"); $("readerView").classList.remove("hidden");
-      $("novelStatusStrip").classList.remove("hidden"); $("novelFooterNav").classList.remove("hidden");
       $("theaterDock").classList.add("hidden");
       $("readerScroll").classList.remove("theater-mode", "dock-expanded");
+      const topSearch = $("topSearchBtn");
+      if (topSearch) topSearch.classList.remove("hidden");
+      if (window.ReaderPager) {
+        window.ReaderPager.setActive(true);
+        window.ReaderPager.setMode(S.prefs.pageMode, 0);
+      }
       renderReaderBottomBar(); renderNovelChapter();
-      const ratio = restoreScroll && prog && prog.chapter_index === data.index ? Number(prog.scroll_ratio || 0) : 0;
-      const applyScroll = () => {
-        if (ratio > 0.01) scrollPageTo(Math.round(Math.max(0, document.documentElement.scrollHeight - window.innerHeight) * ratio));
-        else scrollPageTo(0);
+
+      const savedRatio = (restoreSpec === true && prog && prog.chapter_index === data.index) ? Number(prog.scroll_ratio || 0) : (restoreSpec === "last" ? 1 : 0);
+      const applyPos = () => {
+        if (window.ReaderPager && window.ReaderPager.isPaged()) {
+          const spec = restoreSpec === "last" ? "last" : (restoreSpec === true && savedRatio > 0.01 ? savedRatio : "first");
+          window.ReaderPager.layout(spec);
+        } else {
+          if (restoreSpec === "last") scrollPageTo(document.documentElement.scrollHeight);
+          else if (savedRatio > 0.01) scrollPageTo(Math.round(Math.max(0, document.documentElement.scrollHeight - window.innerHeight) * savedRatio));
+          else scrollPageTo(0);
+        }
         updateNovelStatusStrip();
+        if (options.highlightQuery) locateKeywordInChapter(options.highlightQuery);
       };
-      applyScroll();
-      requestAnimationFrame(() => requestAnimationFrame(applyScroll));
-      persistNovelProgress(data.novel_id, data.index, ratio);
+      applyPos();
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        applyPos();
+        if (window.ReaderTTS && window.ReaderTTS.isOpen()) window.ReaderTTS.onChapterChanged(Boolean(options.autoContinueTts));
+      }));
+      persistNovelProgress(data.novel_id, data.index, savedRatio);
     } catch (err) {
       if (reqSeq === S.novelReqSeq) showToast("加载章节失败：" + err.message, 3200);
     }
@@ -509,8 +692,9 @@
     const pct = Math.min(100, Math.max(1, Math.round((Number(S.novel.index || 1) / total) * 100)));
     $("stripBookTitle").textContent = dispTitle + " · " + S.novel.chapter_title;
     $("stripChapterMeta").textContent = S.novel.index + "/" + total + " · " + pct + "%";
-    $("readerTitle").textContent = dispTitle;
-    $("readerSub").textContent = S.novel.chapter_title;
+    $("readerTitle").textContent = S.novel.chapter_title;
+    $("readerSub").textContent = dispTitle + " · " + pct + "%";
+    if (window.ReaderPager && window.ReaderPager.isPaged()) window.ReaderPager.updateFooter();
   }
 
   function renderNovelChapter() {
@@ -537,6 +721,78 @@
       ),
       h("button", { cls: "btn-primary", type: "button", data: { action: "open-isekai" } }, "✨ 从本章穿书开团")
     );
+    const isPaged = window.ReaderPager && window.ReaderPager.isPaged();
+    $("novelStatusStrip").classList.toggle("hidden", isPaged);
+    nav.classList.toggle("hidden", isPaged);
+  }
+
+  function renderHighlightedSnippet(text, query) {
+    const frag = document.createDocumentFragment();
+    const str = String(text || "");
+    const q = String(query || "").trim();
+    if (!q) { frag.append(document.createTextNode(str)); return frag; }
+    const low = str.toLowerCase();
+    const qLow = q.toLowerCase();
+    let pos = 0;
+    while (pos < str.length) {
+      const hit = low.indexOf(qLow, pos);
+      if (hit === -1) { frag.append(document.createTextNode(str.slice(pos))); break; }
+      if (hit > pos) frag.append(document.createTextNode(str.slice(pos, hit)));
+      frag.append(h("span", { cls: "search-hit-mark" }, str.slice(hit, hit + q.length)));
+      pos = hit + q.length;
+    }
+    return frag;
+  }
+
+  async function runNovelSearchInto(novelId, query, container) {
+    const q = String(query || "").trim();
+    clearEl(container);
+    if (!q) { container.append(h("div", { cls: "entity-sub" }, "输入关键词后可搜索全书正文与章节名。")); return; }
+    container.append(h("div", { cls: "entity-sub" }, "正在全书检索「" + q + "」…"));
+    try {
+      const res = await apiGet("/api/novel/search?novel_id=" + encodeURIComponent(novelId) + "&q=" + encodeURIComponent(q) + "&limit=40");
+      clearEl(container);
+      const matches = Array.isArray(res.matches) ? res.matches : [];
+      if (!matches.length) { container.append(h("div", { cls: "entity-sub" }, "全书未找到包含「" + q + "」的内容")); return; }
+      container.append(h("div", { cls: "entity-sub" }, "找到 " + (res.total_matches || matches.length) + " 处匹配（展示前 " + matches.length + " 章），点击直达："));
+      matches.forEach((m) => {
+        const snip = h("div", { cls: "search-hit-snippet" });
+        snip.append(renderHighlightedSnippet(m.snippet || "", q));
+        const item = h("button", {
+          cls: "search-hit-item", type: "button",
+          on: { click: () => openNovel(novelId, Number(m.index), "first", { highlightQuery: q }) },
+        },
+          h("div", { cls: "search-hit-head" }, h("span", null, m.title), h("span", { cls: "toc-item-badge" }, m.count + " 处")),
+          snip
+        );
+        container.append(item);
+      });
+    } catch (_) {
+      clearEl(container);
+      const toc = S.tocCache[novelId] || [];
+      const hits = toc.filter((c) => String(c.title).toLowerCase().includes(q.toLowerCase()));
+      if (!hits.length) { container.append(h("div", { cls: "entity-sub" }, "未找到匹配章节")); return; }
+      hits.slice(0, 50).forEach((ch) => {
+        container.append(h("button", {
+          cls: "toc-item", type: "button",
+          on: { click: () => openNovel(novelId, Number(ch.index), "first", { highlightQuery: q }) },
+        }, h("span", null, ch.title), h("span", { cls: "toc-item-badge" }, "#" + ch.index)));
+      });
+    }
+  }
+
+  function openSearchSheet() {
+    if (!S.novel) return;
+    const nv = S.novel;
+    openSheet("🔍 全文搜索", (body) => {
+      const results = h("div", { cls: "toc-list" });
+      const inp = h("input", { cls: "field-input", type: "search", placeholder: "输入人名、台词或关键词搜索全书…" });
+      const goBtn = h("button", { cls: "pill-opt active", type: "button", on: { click: () => runNovelSearchInto(nv.novel_id, inp.value, results) } }, "搜索");
+      inp.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); runNovelSearchInto(nv.novel_id, inp.value, results); } });
+      body.append(h("div", { cls: "toc-search-row" }, inp, goBtn), results);
+      results.append(h("div", { cls: "entity-sub" }, "支持全书正文与章节名检索，命中后点击直接定位到对应段落。"));
+      requestAnimationFrame(() => inp.focus());
+    }, "toc-half-sheet");
   }
 
   async function openTocSheet() {
@@ -552,27 +808,73 @@
       }
     }
     const toc = S.tocCache[nid] || [];
-    openSheet("章节目录（共 " + toc.length + " 章）", (body) => {
+    const dispTitle = getNovelDisplayTitle(nid, S.novel.title);
+    const total = Math.max(1, toc.length || Number(S.novel.total_chapters || 1));
+    const curPos = Math.max(0, toc.findIndex((c) => Number(c.index) === Number(S.novel.index)));
+    const curPct = Math.min(100, Math.max(1, Math.round(((curPos + 1) / total) * 100)));
+    const curChars = Number(S.novel.chars || String(S.novel.content || "").replace(/\s+/g, "").length || 0);
+
+    openSheet("章节目录", (body) => {
       const list = h("div", { cls: "toc-list" });
-      const draw = (qRaw) => {
+      const orderBtn = h("button", { cls: "toc-order-btn", type: "button" }, S.prefs.tocOrder === "desc" ? "⇅ 倒序" : "⇅ 正序");
+      const search = h("input", { cls: "field-input", type: "search", placeholder: "筛章节名 / 回车搜全书正文…" });
+      const fullBtn = h("button", { cls: "pill-opt", type: "button" }, "搜全文");
+
+      const drawToc = (qRaw) => {
         clearEl(list);
         const q = String(qRaw || "").trim().toLowerCase();
-        const filtered = q ? toc.filter((c) => String(c.title).toLowerCase().includes(q) || String(c.index).includes(q)) : toc;
-        const limit = q ? 200 : 300;
+        const ordered = S.prefs.tocOrder === "desc" ? toc.slice().reverse() : toc;
+        const filtered = q ? ordered.filter((c) => String(c.title).toLowerCase().includes(q) || String(c.index).includes(q)) : ordered;
+        const limit = q ? 200 : 350;
         filtered.slice(0, limit).forEach((ch) => {
+          const isCur = Number(ch.index) === Number(S.novel.index);
+          const chChars = isCur ? (curChars || Number(ch.chars || 0)) : Number(ch.chars || 0);
+          const charLabel = formatCharsCount(chChars);
+          const subText = isCur ? ("正在读 · 进度 " + curPct + "%" + (charLabel ? " · " + charLabel : "")) : (charLabel || ("第 " + ch.index + " 章"));
           list.append(h("button", {
-            cls: "toc-item" + (ch.index === S.novel.index ? " active" : ""),
+            cls: "toc-item" + (isCur ? " active" : ""),
             type: "button", data: { action: "goto-chapter", chapterIndex: String(ch.index) },
-          }, h("span", null, ch.title), h("span", { cls: "book-time" }, "#" + ch.index)));
+          },
+            h("div", { cls: "toc-item-main" },
+              h("span", { cls: "toc-item-title" }, ch.title),
+              h("span", { cls: "toc-item-sub" }, subText)
+            ),
+            h("span", { cls: "toc-item-badge" }, isCur ? (curPct + "%") : ("#" + ch.index))
+          ));
         });
-        if (!filtered.length) list.append(h("div", { cls: "entity-sub" }, "没有找到匹配的章节"));
+        if (!filtered.length) list.append(h("div", { cls: "entity-sub" }, "没有匹配的章节标题，可点击「搜全文」在全书正文中检索"));
         else if (filtered.length > limit) list.append(h("div", { cls: "entity-sub" }, "共 " + filtered.length + " 章匹配，输入更具体关键词可精准定位"));
       };
-      const search = h("input", { cls: "field-input", type: "search", placeholder: "搜索章节名或章号…", on: { input: (e) => draw(e.target.value) } });
-      body.append(search, list);
-      draw("");
+
+      orderBtn.addEventListener("click", () => {
+        S.prefs.tocOrder = S.prefs.tocOrder === "desc" ? "asc" : "desc";
+        applyPrefs();
+        orderBtn.textContent = S.prefs.tocOrder === "desc" ? "⇅ 倒序" : "⇅ 正序";
+        drawToc(search.value);
+      });
+      search.addEventListener("input", (e) => drawToc(e.target.value));
+      search.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.isComposing && search.value.trim()) {
+          e.preventDefault();
+          runNovelSearchInto(nid, search.value, list);
+        }
+      });
+      fullBtn.addEventListener("click", () => runNovelSearchInto(nid, search.value, list));
+
+      body.append(
+        h("div", { cls: "toc-meta-bar" },
+          h("div", { cls: "toc-book-info" },
+            h("div", { cls: "toc-book-name" }, dispTitle),
+            h("div", { cls: "toc-book-stats" }, "共 " + total + " 章 · 已读 " + curPct + "%" + (curChars ? " · 本章 " + formatCharsCount(curChars) : ""))
+          ),
+          orderBtn
+        ),
+        h("div", { cls: "toc-search-row" }, search, fullBtn),
+        list
+      );
+      drawToc("");
       requestAnimationFrame(() => { const act = list.querySelector(".toc-item.active"); if (act) act.scrollIntoView({ block: "center" }); });
-    });
+    }, "toc-half-sheet");
   }
 
   function getDefaultProtagonistName() {
@@ -651,6 +953,8 @@
     const sess = S.live && S.live.active_session;
     if (!sess) { showToast("未找到有效剧场存档"); renderShelf(); return; }
     S.view = "theater";
+    if (window.ReaderTTS) window.ReaderTTS.stop(true);
+    if (window.ReaderPager) window.ReaderPager.setActive(false);
     closeSheet();
     setMenuVisible(false);
     $("shelfView").classList.add("hidden");
@@ -659,6 +963,8 @@
     $("novelFooterNav").classList.add("hidden");
     $("theaterDock").classList.remove("hidden");
     $("readerScroll").classList.add("theater-mode");
+    const topSearch = $("topSearchBtn");
+    if (topSearch) topSearch.classList.add("hidden");
     renderReaderBottomBar();
     renderTheaterMessages(true);
   }
@@ -830,37 +1136,105 @@
   }
 
   function openSettingsSheet() {
-    openSheet("排版与外观", (body) => {
-      const curTheme = getCurrentTheme();
-      const tGroup = h("div", { cls: "pill-group" });
-      THEMES.forEach((th) => {
-        const b = h("button", { cls: "pill-opt" + (th.id === curTheme ? " active" : ""), type: "button" }, th.label);
-        b.addEventListener("click", () => { setTheme(th.id); tGroup.querySelectorAll(".pill-opt").forEach((x) => x.classList.remove("active")); b.classList.add("active"); });
-        tGroup.append(b);
+    openSheet("阅读设置", (body) => {
+      const curFs = () => clampNum(S.prefs.customFontSize ? S.prefs.fontSize : defaultFontSize(), 14, 36, 18);
+      const fsVal = h("span", { cls: "stepper-val" }, curFs() + "px");
+      const minusBtn = h("button", { cls: "stepper-btn", type: "button", "aria-label": "减小字号" }, "A-");
+      const plusBtn = h("button", { cls: "stepper-btn", type: "button", "aria-label": "增大字号" }, "A+");
+      const syncFsBtns = () => {
+        const v = curFs();
+        fsVal.textContent = v + "px";
+        minusBtn.disabled = v <= 14;
+        plusBtn.disabled = v >= 36;
+      };
+      const stepFs = (delta) => {
+        S.prefs.customFontSize = true;
+        S.prefs.fontSize = clampNum(curFs() + delta, 14, 36, 18);
+        applyPrefs();
+        syncFsBtns();
+      };
+      minusBtn.addEventListener("click", () => stepFs(-1));
+      plusBtn.addEventListener("click", () => stepFs(1));
+      syncFsBtns();
+
+      const ffGroup = h("div", { cls: "seg-group" });
+      FONT_FAMILIES.forEach((f) => {
+        const b = h("button", { cls: "seg-btn" + (S.prefs.fontFamily === f.id ? " active" : ""), type: "button" }, f.label);
+        b.addEventListener("click", () => {
+          S.prefs.fontFamily = f.id;
+          applyPrefs();
+          ffGroup.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+          b.classList.add("active");
+        });
+        ffGroup.append(b);
       });
 
-      const curFs = S.prefs.customFontSize ? S.prefs.fontSize : defaultFontSize();
-      const fsVal = h("span", { cls: "range-val" }, curFs + "px");
-      const fsRange = h("input", { type: "range", min: "14", max: "24", step: "1", value: String(curFs), on: { input: (e) => { S.prefs.customFontSize = true; S.prefs.fontSize = Number(e.target.value); fsVal.textContent = S.prefs.fontSize + "px"; applyPrefs(); } } });
       const lhVal = h("span", { cls: "range-val" }, S.prefs.lineHeight.toFixed(2));
-      const lhRange = h("input", { type: "range", min: "1.5", max: "2.2", step: "0.05", value: String(S.prefs.lineHeight), on: { input: (e) => { S.prefs.lineHeight = Number(e.target.value); lhVal.textContent = S.prefs.lineHeight.toFixed(2); applyPrefs(); } } });
+      const lhRange = h("input", {
+        type: "range", min: "1.5", max: "2.2", step: "0.05", value: String(S.prefs.lineHeight),
+        on: { input: (e) => { S.prefs.lineHeight = Number(e.target.value); lhVal.textContent = S.prefs.lineHeight.toFixed(2); applyPrefs(); } },
+      });
 
-      const ffGroup = h("div", { cls: "pill-group" });
-      [{ id: "sans", label: "系统无衬线" }, { id: "serif", label: "衬线宋体" }].forEach((f) => {
-        const b = h("button", { cls: "pill-opt" + (S.prefs.fontFamily === f.id ? " active" : ""), type: "button" }, f.label);
-        b.addEventListener("click", () => { S.prefs.fontFamily = f.id; applyPrefs(); ffGroup.querySelectorAll(".pill-opt").forEach((x) => x.classList.remove("active")); b.classList.add("active"); });
-        ffGroup.append(b);
+      const brVal = h("span", { cls: "range-val" }, Math.round(S.prefs.brightness) + "%");
+      const brRange = h("input", {
+        type: "range", min: "35", max: "100", step: "5", value: String(S.prefs.brightness),
+        on: { input: (e) => { S.prefs.brightness = clampNum(e.target.value, 35, 100, 100); brVal.textContent = Math.round(S.prefs.brightness) + "%"; applyPrefs(); } },
+      });
+      const eyeBtn = h("button", { cls: "pill-opt" + (S.prefs.eyeCare ? " active" : ""), type: "button" }, S.prefs.eyeCare ? "已开启" : "已关闭");
+      eyeBtn.addEventListener("click", () => {
+        S.prefs.eyeCare = !S.prefs.eyeCare;
+        applyPrefs();
+        eyeBtn.classList.toggle("active", S.prefs.eyeCare);
+        eyeBtn.textContent = S.prefs.eyeCare ? "已开启" : "已关闭";
+      });
+
+      const curTheme = getCurrentTheme();
+      const tRow = h("div", { cls: "theme-dots-row" });
+      THEMES.forEach((th) => {
+        const b = h("button", { cls: "theme-dot-btn" + (th.id === curTheme ? " active" : ""), type: "button", title: th.label },
+          h("span", { cls: "theme-swatch", style: { background: th.swatch } }),
+          h("span", { cls: "theme-dot-label" }, th.label)
+        );
+        b.addEventListener("click", () => {
+          setTheme(th.id);
+          tRow.querySelectorAll(".theme-dot-btn").forEach((x) => x.classList.remove("active"));
+          b.classList.add("active");
+        });
+        tRow.append(b);
+      });
+
+      const pmGroup = h("div", { cls: "seg-group" });
+      PAGE_MODES.forEach((pm) => {
+        const b = h("button", { cls: "seg-btn" + (S.prefs.pageMode === pm.id ? " active" : ""), type: "button" }, pm.label);
+        b.addEventListener("click", () => {
+          const prevRatio = getScrollRatio();
+          S.prefs.pageMode = pm.id;
+          applyPrefs();
+          pmGroup.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+          b.classList.add("active");
+          if (S.view === "novel" && window.ReaderPager) {
+            window.ReaderPager.setMode(pm.id, prevRatio);
+            if (pm.id === "scroll") {
+              requestAnimationFrame(() => scrollPageTo(Math.round(Math.max(0, document.documentElement.scrollHeight - window.innerHeight) * prevRatio)));
+            }
+          }
+        });
+        pmGroup.append(b);
       });
 
       const moyuBtn = h("button", { cls: "pill-opt" + (S.prefs.moyu ? " active" : ""), type: "button" }, S.prefs.moyu ? "已开启" : "已关闭");
       moyuBtn.addEventListener("click", () => { S.prefs.moyu = !S.prefs.moyu; applyPrefs(); moyuBtn.classList.toggle("active", S.prefs.moyu); moyuBtn.textContent = S.prefs.moyu ? "已开启" : "已关闭"; });
 
       body.append(
-        h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "配色主题（与完整版共享）"), tGroup),
-        h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "正文字号（14px ~ 24px）"), h("div", { cls: "range-row" }, fsRange, fsVal)),
-        h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "段落行距（1.5 ~ 2.2）"), h("div", { cls: "range-row" }, lhRange, lhVal)),
-        h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "正文字体"), ffGroup),
-        h("div", { cls: "set-row-inline" }, h("div", { cls: "set-label" }, "🐟 纯文字摸鱼模式（隐藏所有插画）"), moyuBtn)
+        h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "字号与字体（14px ~ 36px）"), h("div", { cls: "stepper-pill" }, minusBtn, fsVal, plusBtn), ffGroup),
+        h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "行距（1.5 ~ 2.2）"), h("div", { cls: "range-row" }, lhRange, lhVal)),
+        h("div", { cls: "set-row" },
+          h("div", { cls: "set-row-inline" }, h("div", { cls: "set-label" }, "软件亮度 / 护眼压暗"), eyeBtn),
+          h("div", { cls: "range-row" }, brRange, brVal)
+        ),
+        h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "配色主题（与完整版共享）"), tRow),
+        h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "翻页模式"), pmGroup),
+        h("div", { cls: "set-row-inline" }, h("div", { cls: "set-label" }, "🐟 纯文字摸鱼模式（隐藏插画）"), moyuBtn)
       );
     });
   }
@@ -936,12 +1310,17 @@
     if (action === "open-session") { await openSession(target.dataset.sessionId, false); return; }
     if (action === "open-novel") { await openNovel(target.dataset.novelId, null, true); return; }
     if (action === "manage-novel") { openManageNovelSheet(target.dataset.novelId); return; }
-    if (action === "goto-chapter") { if (S.novel) await openNovel(S.novel.novel_id, Number(target.dataset.chapterIndex || 1), false); return; }
-    if (action === "back-shelf") { if (S.abortCtrl) S.abortCtrl.abort(); S.novelReqSeq++; await flushNovelProgressNow(); await Promise.all([refreshLiveState().catch(() => {}), refreshProgressMap().catch(() => {}), refreshMetaMap().catch(() => {})]); renderShelf(); return; }
+    if (action === "manage-current-novel") { closeMorePopover(); if (S.novel) openManageNovelSheet(S.novel.novel_id); return; }
+    if (action === "goto-chapter") { if (S.novel) await openNovel(S.novel.novel_id, Number(target.dataset.chapterIndex || 1), "first"); return; }
+    if (action === "back-shelf") { if (window.ReaderTTS) window.ReaderTTS.stop(true); if (S.abortCtrl) S.abortCtrl.abort(); S.novelReqSeq++; await flushNovelProgressNow(); await Promise.all([refreshLiveState().catch(() => {}), refreshProgressMap().catch(() => {}), refreshMetaMap().catch(() => {})]); renderShelf(); return; }
     if (action === "open-toc") { await openTocSheet(); return; }
-    if (action === "open-isekai") { openIsekaiSheet(); return; }
+    if (action === "open-search") { openSearchSheet(); return; }
+    if (action === "toggle-more") { toggleMorePopover(); return; }
+    if (action === "toggle-day-night") { toggleDayNightTheme(); return; }
+    if (action === "toggle-tts") { setMenuVisible(false); if (window.ReaderTTS) window.ReaderTTS.toggle(); return; }
+    if (action === "open-isekai") { closeMorePopover(); openIsekaiSheet(); return; }
     if (action === "open-settings") { openSettingsSheet(); return; }
-    if (action === "open-status") { openStatusSheet(); return; }
+    if (action === "open-status") { closeMorePopover(); openStatusSheet(); return; }
     if (action === "close-sheet") { closeSheet(); return; }
     if (action === "pick-choice") { const inp = $("theaterInput"); inp.value = target.dataset.choiceText || ""; inp.focus(); return; }
     if (action === "send-turn") { const inp = $("theaterInput"); const val = inp.value.trim(); if (!val || S.streaming) return; inp.value = ""; await runStreamTurn(val, false); return; }
@@ -953,14 +1332,24 @@
 
   function bindEvents() {
     document.addEventListener("click", (e) => {
+      if (S.moreOpen && !e.target.closest("#morePopover") && !e.target.closest("#topMoreBtn")) closeMorePopover();
       const tabBtn = e.target.closest("[data-shelf-tab]");
       if (tabBtn) { S.shelfTab = tabBtn.dataset.shelfTab === "novels" ? "novels" : "theaters"; renderShelf(); return; }
       if (e.target === $("sheetBackdrop")) { closeSheet(); return; }
       const actEl = e.target.closest("[data-action]");
       if (actEl) { if (actEl !== $("sheetBackdrop")) handleAction(actEl); return; }
-      if (S.view !== "shelf" && e.target.closest("#readerScroll") && !e.target.closest("button,a,input,textarea")) {
-        const sel = window.getSelection ? String(window.getSelection()) : "";
-        if (!sel) { setMenuVisible(!S.menuVisible); if (S.view === "theater") setDockExpanded(false); }
+      if (S.view !== "shelf" && e.target.closest("#readerScroll") && !e.target.closest("button,a,input,textarea,select,label")) {
+        const sel = window.getSelection ? String(window.getSelection()).trim() : "";
+        if (sel) return;
+        if (S.menuVisible) { setMenuVisible(false); return; }
+        if (S.view === "novel" && window.ReaderPager) {
+          const zone = window.ReaderPager.handleTap(e.clientX);
+          if (zone === "center") setMenuVisible(true);
+        } else {
+          const w = Math.max(1, window.innerWidth || 360);
+          const rx = e.clientX / w;
+          if (rx >= 0.30 && rx <= 0.70) { setMenuVisible(true); if (S.view === "theater") setDockExpanded(false); }
+        }
       }
     });
     $("novelFileInput").addEventListener("change", (e) => { const f = e.target.files && e.target.files[0]; e.target.value = ""; if (f) handleImportNovelFile(f); });
@@ -985,7 +1374,49 @@
   }
 
   async function init() {
-    loadPrefs(); bindEvents();
+    loadPrefs();
+    if (window.ReaderPager) {
+      window.ReaderPager.init({
+        getChapterInfo: () => S.novel ? { chapterTitle: S.novel.chapter_title, chapterIndex: S.novel.index, totalChapters: S.novel.total_chapters } : null,
+        isModalOpen: () => !$("sheetBackdrop").classList.contains("hidden") || S.moreOpen,
+        closeMenusIfOpen: () => { if (S.menuVisible) setMenuVisible(false); if (S.moreOpen) closeMorePopover(); },
+        onPageChange: () => scheduleSaveNovelProgress(),
+        onNextChapter: () => {
+          if (!S.novel) return;
+          if (S.novel.next_index !== null && S.novel.next_index !== undefined) openNovel(S.novel.novel_id, S.novel.next_index, "first");
+          else showToast("已经是最后一章啦");
+        },
+        onPrevChapter: () => {
+          if (!S.novel) return;
+          if (S.novel.prev_index !== null && S.novel.prev_index !== undefined) openNovel(S.novel.novel_id, S.novel.prev_index, "last");
+          else showToast("已经是第一章啦");
+        },
+      });
+    }
+    if (window.ReaderTTS) {
+      window.ReaderTTS.init({
+        showToast,
+        openSheet,
+        closeSheet,
+        getMeta: () => S.view === "novel" && S.novel
+          ? { bookTitle: getNovelDisplayTitle(S.novel.novel_id, S.novel.title), chapterTitle: S.novel.chapter_title }
+          : { bookTitle: "AGY-Tavern", chapterTitle: $("readerTitle") ? $("readerTitle").textContent : "互动剧场" },
+        onChapterEnd: () => {
+          if (S.view === "novel" && S.novel && S.novel.next_index !== null && S.novel.next_index !== undefined) {
+            openNovel(S.novel.novel_id, S.novel.next_index, "first", { autoContinueTts: true });
+          } else {
+            showToast("本章已朗读完毕");
+            if (window.ReaderTTS) window.ReaderTTS.stop(false);
+          }
+        },
+        onPrevChapter: () => {
+          if (S.view === "novel" && S.novel && S.novel.prev_index !== null && S.novel.prev_index !== undefined) {
+            openNovel(S.novel.novel_id, S.novel.prev_index, "first", { autoContinueTts: true });
+          }
+        },
+      });
+    }
+    bindEvents();
     try { await Promise.all([refreshLiveState(), refreshProgressMap(), refreshMetaMap()]); renderShelf(); }
     catch (err) { showToast("初始化失败：" + err.message, 4000); renderShelf(); }
     try { if (!localStorage.getItem(GUIDE_KEY)) openGuideSheet(); } catch (_) {}

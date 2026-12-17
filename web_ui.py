@@ -1698,6 +1698,28 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, **data})
                 return
 
+            if path == "/api/novel/search":
+                from core.direct_read import search_novel_text
+
+                qs = parse_qs(parsed.query)
+                nid = str((qs.get("novel_id") or [""])[0]).strip()
+                q = str((qs.get("q") or [""])[0]).strip()
+                raw_lim = str((qs.get("limit") or ["40"])[0]).strip()
+                try:
+                    lim = int(raw_lim) if raw_lim else 40
+                except ValueError:
+                    lim = 40
+                try:
+                    data = search_novel_text(self.store.root, nid, q, limit=lim)
+                except ValueError as exc:
+                    self._send_json({"error": _sanitize_error_msg(exc)}, 400)
+                    return
+                except FileNotFoundError as exc:
+                    self._send_json({"error": _sanitize_error_msg(exc)}, 404)
+                    return
+                self._send_json({"ok": True, **data})
+                return
+
             if path == "/api/novel/progress":
                 self._send_json({"ok": True, "progress": _load_reader_progress(self.store)})
                 return

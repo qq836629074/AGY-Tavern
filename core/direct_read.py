@@ -175,6 +175,7 @@ def load_single_novel_chapter(
         "total_chapters": len(raw_items),
         "index": actual_idx,
         "chapter_title": str(item.get("title") or f"第{actual_idx}章").strip(),
+        "chars": int(item.get("chars") or len(re.sub(r"\s+", "", content))),
         "content": content,
         "prev_index": idx_list[pos - 1] if pos > 0 else None,
         "next_index": idx_list[pos + 1] if pos + 1 < len(raw_items) else None,
@@ -184,10 +185,72 @@ def load_single_novel_chapter(
             {
                 "index": int(it["index"]),
                 "title": str(it.get("title") or f"第{int(it['index'])}章").strip(),
+                "chars": int(it.get("chars") or 0),
             }
             for it in raw_items
         ]
     return result
+
+
+def search_novel_text(
+    root: Path,
+    novel_id: str,
+    query: str,
+    *,
+    limit: int = 40,
+) -> dict[str, Any]:
+    """Search keyword across all chapters of a local novel with safe path validation."""
+    nid = str(novel_id or "").strip()
+    q = str(query or "").strip()
+    if not nid:
+        raise ValueError("缺少 novel_id 参数")
+    safe_id_path(root / "data" / "novels", nid, "")
+    if not q:
+        return {"novel_id": nid, "query": "", "matches": [], "total_matches": 0}
+    manifest, chapters = _load_novel_chapters(root, nid)
+    if manifest is None:
+        raise FileNotFoundError(f"未找到小说：{nid}")
+    q_low = q.lower()
+    cap = max(1, min(int(limit or 40), 100))
+    matches: list[dict[str, Any]] = []
+    total_hits = 0
+    for ch in chapters:
+        idx = int(ch.get("index") or 0)
+        title = str(ch.get("title") or f"第{idx}章").strip()
+        text = str(ch.get("text") or "")
+        low = text.lower()
+        title_hit = q_low in title.lower()
+        pos = low.find(q_low)
+        if pos == -1 and not title_hit:
+            continue
+        cnt = low.count(q_low) + (1 if title_hit and pos == -1 else 0)
+        total_hits += cnt
+        if len(matches) < cap:
+            if pos >= 0:
+                s = max(0, pos - 28)
+                e = min(len(text), pos + len(q) + 52)
+                snippet = re.sub(r"\s+", " ", text[s:e]).strip()
+                if s > 0:
+                    snippet = "…" + snippet
+                if e < len(text):
+                    snippet = snippet + "…"
+            else:
+                snippet = re.sub(r"\s+", " ", text[:72]).strip()
+            matches.append(
+                {
+                    "index": idx,
+                    "title": title,
+                    "snippet": snippet,
+                    "count": cnt,
+                    "chars": int(ch.get("chars") or len(text)),
+                }
+            )
+    return {
+        "novel_id": nid,
+        "query": q,
+        "matches": matches,
+        "total_matches": total_hits,
+    }
 
 
 def _load_novel_chapters(root: Path, novel_id: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:

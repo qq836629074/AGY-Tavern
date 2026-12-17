@@ -14,17 +14,33 @@
         if (raw) {
           var p = JSON.parse(raw);
           var root = document.documentElement;
-          if (p && p.customFontSize && p.fontSize) root.style.setProperty("--reader-font-size", p.fontSize + "px");
-          if (p && p.lineHeight) root.style.setProperty("--reader-line-height", String(p.lineHeight));
-          if (p && p.fontFamily === "serif") root.dataset.readerFont = "serif";
+          if (p && p.customFontSize && p.fontSize) {
+            var fs = Math.min(36, Math.max(14, Number(p.fontSize) || 18));
+            root.style.setProperty("--reader-font-size", fs + "px");
+          }
+          if (p && p.lineHeight) {
+            var lh = Math.min(2.2, Math.max(1.5, Number(p.lineHeight) || 1.75));
+            root.style.setProperty("--reader-line-height", String(lh));
+          }
+          if (p && (p.fontFamily === "serif" || p.fontFamily === "kaiti")) root.dataset.readerFont = p.fontFamily;
           if (p && p.moyu) root.dataset.moyu = "1";
+          var br = p && Number.isFinite(Number(p.brightness)) ? Math.min(100, Math.max(35, Number(p.brightness))) : 100;
+          var dim = (100 - br) / 100;
+          if (p && p.eyeCare) {
+            root.dataset.eyeCare = "1";
+            dim = Math.min(0.75, dim + 0.16);
+          }
+          root.style.setProperty("--reader-dim-opacity", dim.toFixed(3));
         }
       } catch (_) {}
     })();
   </script>
-  <link rel="stylesheet" href="/reader.css?v=7" />
+  <link rel="stylesheet" href="/reader.css?v=9" />
 </head>
 <body>
+  <!-- Software Brightness & Eye-Care Overlay (never blocks clicks) -->
+  <div id="readerDimOverlay" class="reader-dim-overlay" aria-hidden="true"></div>
+
   <!-- View 1: Unified Bookshelf -->
   <div id="shelfView" class="view shelf-view">
     <header class="shelf-header">
@@ -50,29 +66,47 @@
 
   <!-- View 2: Immersive Reader (Dual Mode: Novel / Theater) -->
   <div id="readerView" class="view reader-view hidden">
-    <!-- Ultra-thin Top Status Bar (Novel Mode) -->
+    <!-- Ultra-thin Top Status Bar (Novel Scroll Mode) -->
     <div id="novelStatusStrip" class="status-strip hidden">
       <span id="stripBookTitle" class="strip-title"></span>
       <span id="stripChapterMeta" class="strip-meta"></span>
     </div>
 
-    <!-- Floating Top Menu Bar (toggled by tapping body) -->
+    <!-- Floating Top Menu Bar (toggled by tapping center 40%) -->
     <header id="readerTopBar" class="float-bar float-top" aria-hidden="true">
-      <button class="bar-btn" type="button" data-action="back-shelf" aria-label="返回书架">← 书架</button>
+      <button class="bar-btn bar-back" type="button" data-action="back-shelf" aria-label="返回书架">‹ 书架</button>
       <div class="bar-center">
         <div id="readerTitle" class="bar-title"></div>
         <div id="readerSub" class="bar-sub"></div>
       </div>
-      <a class="bar-btn" href="/" title="切回完整控制台">⚙️</a>
+      <div class="bar-right">
+        <button id="topTtsBtn" class="bar-icon-btn" type="button" data-action="toggle-tts" title="语音听书" aria-label="语音听书">🎧</button>
+        <button id="topSearchBtn" class="bar-icon-btn" type="button" data-action="open-search" title="全文搜索" aria-label="全文搜索">🔍</button>
+        <button id="topMoreBtn" class="bar-icon-btn" type="button" data-action="toggle-more" title="更多操作" aria-label="更多操作">⋮</button>
+      </div>
     </header>
 
-    <!-- Main Scrollable Content -->
+    <!-- Top More Menu Popover -->
+    <div id="morePopover" class="more-popover hidden" role="menu" aria-hidden="true"></div>
+
+    <!-- Main Scrollable / Paged Content -->
     <main id="readerScroll" class="reader-scroll">
-      <article id="readerArticle" class="reader-article"></article>
+      <div id="pagedViewport" class="paged-viewport">
+        <article id="readerArticle" class="reader-article"></article>
+      </div>
       <div id="novelFooterNav" class="novel-footer-nav hidden"></div>
     </main>
 
-    <!-- Floating Bottom Menu Bar (toggled by tapping body) -->
+    <!-- Persistent Minimal Footer (Novel Paged Mode Only) -->
+    <footer id="readerPagerFoot" class="pager-foot hidden" aria-hidden="true">
+      <span id="pagerFootTitle" class="pager-foot-title"></span>
+      <span id="pagerFootMeta" class="pager-foot-meta"></span>
+    </footer>
+
+    <!-- Floating TTS Mini Control Bar -->
+    <div id="ttsDock" class="tts-dock hidden" aria-hidden="true"></div>
+
+    <!-- Floating Bottom Menu Bar (toggled by tapping center 40%) -->
     <nav id="readerBottomBar" class="float-bar float-bottom" aria-hidden="true"></nav>
 
     <!-- Persistent Bottom Action Bar (Theater Mode Only) -->
@@ -100,7 +134,9 @@
   <!-- Toast -->
   <div id="readerToast" class="reader-toast hidden" role="status" aria-live="polite"></div>
 
+  <script src="/reader_pager.js?v=1"></script>
+  <script src="/reader_tts.js?v=2"></script>
   <script src="/reader_api.js?v=3"></script>
-  <script src="/reader.js?v=9"></script>
+  <script src="/reader.js?v=11"></script>
 </body>
 </html>
