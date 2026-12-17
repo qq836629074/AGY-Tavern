@@ -3625,6 +3625,8 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/session/start":
+                raw_lores = body.get("lorebook_ids") if "lorebook_ids" in body else None
+                raw_cast = body.get("cast_ids") if "cast_ids" in body else None
                 sess = store.start_session(
                     char_id=body.get("char_id") or None,
                     greeting_index=int(body.get("greeting_index", 0)),
@@ -3632,12 +3634,14 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     custom_time=body.get("custom_time") or None,
                     custom_location=body.get("custom_location") or None,
                     save_as_greeting=bool(body.get("save_as_greeting", False)),
-                    lorebook_ids=body.get("lorebook_ids") or [],
-                    cast_ids=body.get("cast_ids") or [],
+                    lorebook_ids=list(raw_lores) if isinstance(raw_lores, list) else None,
+                    cast_ids=list(raw_cast) if isinstance(raw_cast, list) else None,
                     persona_id=body.get("persona_id") or None,
                     preset_id=body.get("preset_id") or None,
                     scenario_id=body.get("scenario_id") or None,
                     start_act=body.get("start_act") or None,
+                    prefer_char_greeting=bool(body.get("prefer_char_greeting", False)),
+                    dice_enabled=bool(body.get("dice_enabled", False)),
                 )
                 self._send_json({"ok": True, "session_id": sess["id"]})
                 return

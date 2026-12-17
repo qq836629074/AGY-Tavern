@@ -1110,6 +1110,8 @@ class TavernStore:
         start_act: str | None = None,
         session_id: str | None = None,
         conv_id: str | None = None,
+        prefer_char_greeting: bool = False,
+        dice_enabled: bool = False,
     ) -> dict[str, Any]:
         cfg = self.get_config()
         live_scenario = copy.deepcopy(self.get_scenario(scenario_id)) if scenario_id else None
@@ -1132,15 +1134,15 @@ class TavernStore:
                     char_id = avail_chars[0]["id"]
                 else:
                     raise ValueError("剧本缺少 recommended_char 且当前没有可用的角色卡。")
-            if not cast_ids and live_scenario.get("recommended_cast"):
+            if cast_ids is None and live_scenario.get("recommended_cast"):
                 cast_ids = list(live_scenario["recommended_cast"])
             if not persona_id and live_scenario.get("recommended_persona"):
                 persona_id = live_scenario["recommended_persona"]
             if not preset_id and live_scenario.get("recommended_preset"):
                 preset_id = live_scenario["recommended_preset"]
-            if not lorebook_ids and live_scenario.get("recommended_lorebooks"):
+            if lorebook_ids is None and live_scenario.get("recommended_lorebooks"):
                 lorebook_ids = list(live_scenario["recommended_lorebooks"])
-            if not custom_opening:
+            if not custom_opening and not prefer_char_greeting:
                 if selected_act_obj and selected_act_obj.get("opening"):
                     custom_opening = selected_act_obj["opening"]
                 elif live_scenario.get("opening"):
@@ -1246,9 +1248,9 @@ class TavernStore:
             "scenario_id": live_scenario["id"] if live_scenario else None,
             "scenario": live_scenario,
             "codex_genre": detected_genre,
-            "dice_enabled": False,
+            "dice_enabled": bool(dice_enabled),
             "player_profile": self.default_player_profile(persona, genre_id=detected_genre),
-            "lorebook_ids": lorebook_ids or [],
+            "lorebook_ids": list(lorebook_ids) if lorebook_ids is not None else [],
             "bound_conv_id": conv_id,
             "author_note": "",
             "author_note_depth": 2,

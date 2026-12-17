@@ -8,14 +8,14 @@
 
 *纯 Python 3.10+ 标准库 + 原生 HTML/CSS/JS · 免安装开箱即玩 · 100% 隐私留存本机*
 
-[![Version](https://img.shields.io/badge/Release-v0.7.1-7c5cff?style=for-the-badge)](https://github.com/qq836629074/AGY-Tavern/releases)
+[![Version](https://img.shields.io/badge/Release-v0.7.2-7c5cff?style=for-the-badge)](https://github.com/qq836629074/AGY-Tavern/releases)
 [![Android](https://img.shields.io/badge/Android-APK%20Ready-3ddc84?style=for-the-badge&logo=android&logoColor=white)](https://github.com/qq836629074/AGY-Tavern/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B%20Stdlib%20Only-3776ab?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero-00c896?style=for-the-badge)](#-为什么选择-agy-tavern)
 [![Tests](https://img.shields.io/badge/Unit%20Tests-169%2F169%20Passing-2ea44f?style=for-the-badge)](#-运行单元测试)
 [![License](https://img.shields.io/badge/License-MIT-f5a623?style=for-the-badge)](LICENSE)
 
-[✨ 视觉特性](#-视觉与玩法一览) · [🆕 v0.7.1 更新](#-v071-稳定性与体验精修) · [🚀 30秒开玩](#-快速开始) · [🌌 CLI 协同](#-antigravity-协同-cli) · [🧪 单元测试](#-运行单元测试)
+[✨ 视觉特性](#-视觉与玩法一览) · [🆕 v0.7.2 更新](#-v072-二步开局配置与移动端精修) · [🚀 30秒开玩](#-快速开始) · [🌌 CLI 协同](#-antigravity-协同-cli) · [🧪 单元测试](#-运行单元测试)
 
 <br />
 
@@ -63,11 +63,21 @@
 
 ---
 
+## 🆕 v0.7.2 二步开局配置与移动端精修
+
+- **🚀 剧本库 & 角色卡库统一「二步开局配置弹窗」**：点击「▶ 开始主线」或「▶ 开局」不再一把梭强吃默认绑定，开局前可可视化单选**剧本/分幕默认开场、驱动角色卡的全部主/备选开场白或手写自定义开场白**（支持一键存为备用开场），并自由搭配玩家人设、文风预设、多选世界书芯片（支持全不选）、初始时空、舞台模式、d100 掷骰与同台群聊配角。
+- **📱 手机端布局细节精修**：`<=960px` 隐藏快捷胶囊自定义齿轮按钮保持界面清爽；修复小说工坊手机端横向溢出（双列折单列、选卷区间自适应两行、已蒸馏标签与底部长按钮自动换行、`.codex-card` 防撑破）及非剧场页签自动隐藏「收起顶栏」浮标避免遮挡顶部按钮。
+
+<details>
+<summary><b>📦 展开查看 v0.7.1 稳定性与安全精修（增量备份保护 / 思考令牌保底 / 极简书架修复 / 去偏置）</b></summary>
+
 ## 🆕 v0.7.1 稳定性与体验精修
 
 - **🛡️ 防误清空保护与思考模型保底**：AI 管家 `save_character` / `save_lorebook` 改为增量合并（保留未传字段）并自动滚动备份至 `data/.history/`（最近 10 份）；自动长期摘要 `max_tokens` 提至 4096、`timeout` 放宽至 75s 并新增截断容错恢复；Gemini 思考模式自动扩容 `maxOutputTokens`（最高 20480），OpenAI 兼容原生思考模型（`reasoner`/`r1`/`qwq`/`glm-5.3`）默认保底 16384。
 - **📖 `/m` 书架与小说链路完善**：修复书架章节数显示为 0 与穿书弹窗预填旧人设，恢复 `lan_restricted` 下的输入草稿，前后端双重同源校验杜绝 API Key 跨域名泄漏；重复穿书自动保留已有微蒸馏词条，支持 BOM/无 BOM UTF-16、`〇` 章节正则与长 EPUB 二次切章。
 - **🌍 新玩家零污染 & 老功能/安全收口**：收紧罗德岛博士模板并移除 `ak_amiya` 硬兜底，`default_user` 与蒸馏/快生/骰子/通讯卡全面去偏置；修复世界书 `affection.<NPC>` 条件、`normalize_lorebook` 保留 `state_condition`、流式生成防串写与分支提交锁定、自定义侧栏切 Galgame、LAN 宿主机高危接口 403 边界、参考音频魔数校验、语音包下载 SSRF 防护与 `AgyCliManager` 并发写盘锁。
+
+</details>
 
 <details>
 <summary><b>📦 展开查看 v0.7.0 重磅新特性（极简阅读 `/m` / 反重力 CLI 直连 / 手机伴侣 / 创意工坊 / Q 版桌宠 / 4× 提速）</b></summary>
@@ -161,7 +171,7 @@
 ## 🚀 快速开始
 
 ### 方式一：下载 Windows 便携压缩包（推荐新手，免装 Python）
-1. 前往本仓库右侧 **[Releases](https://github.com/qq836629074/AGY-Tavern/releases)** 下载最新版 `AGY-Tavern_v0.7.1_Windows.zip` 并解压到任意文件夹。
+1. 前往本仓库右侧 **[Releases](https://github.com/qq836629074/AGY-Tavern/releases)** 下载最新版 `AGY-Tavern_v0.7.2_Windows.zip` 并解压到任意文件夹。
 2. 双击 **`启动酒馆网页.bat`**（即使电脑未安装 Python，也会自动从国内镜像下载约 10.6 MB 绿色便携版 Python 3.12.8 并完成 SHA-256 校验，免安装零污染）；如需固定到桌面，可双击 **`生成桌面图标快捷方式.bat`** 一键在桌面创建带图标的 `AGY-Tavern` 快捷方式。
 3. 浏览器自动打开 `http://127.0.0.1:8765`，按 30 秒新手引导在 **🔌 API 接入** 填入自己的 API Key 即可开玩！
 
@@ -169,7 +179,7 @@
 > 🛟 **启动打不开/超时排障**：请保持黑色控制台窗口不要关闭；如开启了 **UU 加速器 / 游戏加速器 / 全局代理**，请暂时关闭或将 `127.0.0.1` 加入直连白名单，并允许系统防火墙放行 Python。
 
 ### 方式二：Android 手机原生 APK / 局域网手机版
-- **Android 独立客户端**：前往 **[Releases](https://github.com/qq836629074/AGY-Tavern/releases)** 直接下载 `AGY-Tavern_v0.7.1_Android.apk` 安装即玩（内置 Python 引擎，无需电脑，支持全屏横屏 Galgame 模式；永久固定签名直接覆盖升级不丢存档）。
+- **Android 独立客户端**：前往 **[Releases](https://github.com/qq836629074/AGY-Tavern/releases)** 直接下载 `AGY-Tavern_v0.7.2_Android.apk` 安装即玩（内置 Python 引擎，无需电脑，支持全屏横屏 Galgame 模式；永久固定签名直接覆盖升级不丢存档）。
 - **电脑端局域网手机访问**：在电脑端双击 **`启动局域网手机版.bat`**，用同一 Wi-Fi 下的手机浏览器访问控制台打印的局域网地址并输入 6 位 PIN 口令即可畅玩。
 
 ### 方式三：源码运行（需 Python 3.10+，零 `pip install`）

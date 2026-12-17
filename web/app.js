@@ -247,6 +247,7 @@ function renderAll(opts = {}) {
   }
 
   // Toggle right inspector only on stage with active session
+  document.body.dataset.activeTab = ACTIVE_TAB;
   const showRight = ACTIVE_TAB === "stage" && Boolean(DATA.active_session);
   shell.classList.toggle("no-right", !showRight);
   document.getElementById("inspector").style.display = showRight ? "flex" : "none";
@@ -1735,15 +1736,15 @@ function renderNovels() {
         `).join("")}
       </div>
 
-      <div class="codex-grid" style="grid-template-columns:1.15fr 1fr;">
+      <div class="codex-grid novel-workshop-grid">
         <div class="codex-card">
-          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-            <div>
-              <div style="font-size:16px;font-weight:700;">📖 《${esc(cur.title)}》</div>
+          <div class="novel-title-row">
+            <div style="min-width:0;">
+              <div style="font-size:16px;font-weight:700;word-break:break-word;">📖 《${esc(cur.title)}》</div>
               <div style="font-size:11.5px;color:var(--text-muted);">编码：${esc(cur.encoding || "utf-8")} · 共 ${totalCh} 章 · ${(cur.total_chars / 10000).toFixed(2)} 万字 · 全本约 ${(cur.est_tokens / 10000).toFixed(1)} 万 Token</div>
             </div>
             ${(cur.distilled_ranges || []).length
-              ? `<span class="tag green">✅ 已蒸馏 ${cur.distilled_ranges.map(r => `${r.start}-${r.end}章`).join("、")}</span>`
+              ? `<span class="tag green novel-distill-tag">✅ 已蒸馏 ${cur.distilled_ranges.map(r => `${r.start}-${r.end}章`).join("、")}</span>`
               : `<span class="tag gold">待蒸馏</span>`}
           </div>
 
@@ -1765,7 +1766,7 @@ function renderNovels() {
               ${maxDistilledEnd > 0 && maxDistilledEnd < totalCh ? `<button class="btn sm primary" onclick="setNovelRange(${maxDistilledEnd + 1}, Math.min(${totalCh}, ${maxDistilledEnd + 20}))">▶ 下一批未蒸馏 (${maxDistilledEnd + 1}~${Math.min(totalCh, maxDistilledEnd + 20)})</button>` : ""}
               <button class="btn sm" onclick="setNovelRange(1, ${totalCh})">全本 (${totalCh}章)</button>
             </div>
-            <div style="display:grid;grid-template-columns:1fr 1fr 1.4fr;gap:8px;align-items:end;">
+            <div class="novel-range-grid">
               <div class="form-row"><label>起始章</label><input id="nvStart" type="text" value="${defStart}" oninput="updateNovelBudget()" /></div>
               <div class="form-row"><label>结束章</label><input id="nvEnd" type="text" value="${defEnd}" oninput="updateNovelBudget()" /></div>
               <div class="form-row">
@@ -1782,11 +1783,11 @@ function renderNovels() {
             ${typeof isApiMode === "function" && isApiMode()
               ? `
                 <div style="display:flex;gap:8px;flex-wrap:wrap;">
-                  <button class="btn primary" style="flex:1;justify-content:center;padding:9px 14px;" onclick="startApiNovelDistill('${escJs(cur.id)}')">⚡ 传统逐章精蒸四件套</button>
+                  <button class="btn primary novel-distill-submit" style="flex:1;" onclick="startApiNovelDistill('${escJs(cur.id)}')">⚡ 传统逐章精蒸四件套</button>
                   <button class="btn" style="padding:9px 12px;" onclick="prepareAndCopyDistill('${escJs(cur.id)}')" title="复制切片指令给 Antigravity">📋 复制指令</button>
                 </div>
               `
-              : `<button class="btn primary" style="justify-content:center;padding:9px 14px;" onclick="prepareAndCopyDistill('${escJs(cur.id)}')">📋 生成精炼切片并复制蒸馏指令（发往反重力）</button>`}
+              : `<button class="btn primary novel-distill-submit" onclick="prepareAndCopyDistill('${escJs(cur.id)}')">📋 生成精炼切片并复制蒸馏指令（发往反重力）</button>`}
           </div>
         </div>
 
@@ -1951,8 +1952,13 @@ function renderScenarios() {
 }
 
 async function startScenario(scenarioId) {
+  if (_guardStreamingSwitch()) return;
   const actSel = document.getElementById(`scStartAct_${scenarioId}`);
   const start_act = actSel ? actSel.value : null;
+  if (typeof openLaunchSetupModal === "function") {
+    openLaunchSetupModal({ mode: "scenario", scenarioId, startAct: start_act });
+    return;
+  }
   await api("/api/session/start", { scenario_id: scenarioId, start_act });
   if (typeof setStageDisplayMode === "function") setStageDisplayMode("scroll", { silent: true });
   const apiOn = typeof isApiMode === "function" && isApiMode();
@@ -2333,7 +2339,13 @@ function _resolveLaunchConfig(charId) {
 }
 
 async function startWithChar(charId) {
+  if (_guardStreamingSwitch()) return;
   const sel = document.getElementById(`greet_${charId}`);
+  const greetingVal = sel ? sel.value : "0";
+  if (typeof openLaunchSetupModal === "function") {
+    openLaunchSetupModal({ mode: "character", charId, greetingVal });
+    return;
+  }
   if (sel && sel.value === "custom") {
     const c = (DATA.characters || []).find(x => x.id === charId);
     document.getElementById("coTitle").textContent = `✨ 自定义开场：${c ? c.name : charId}`;

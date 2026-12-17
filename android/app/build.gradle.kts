@@ -20,8 +20,8 @@ android {
         applicationId = "com.agytavern.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = envVersionCode ?: 71
-        versionName = envVersionName ?: "0.7.1"
+        versionCode = envVersionCode ?: 72
+        versionName = envVersionName ?: "0.7.2"
 
         ndk {
             // arm64-v8a covers 99%+ modern Android devices (~18MB APK).
