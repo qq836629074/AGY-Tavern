@@ -262,12 +262,13 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         book_name = str(body.get("book_name") or "")
         source_url = str(body.get("source_url") or "")
         is_title = _parse_bool_param(body.get("is_title"), default=False)
-        source_replace_regex = body.get("source_replace_regex")
-        strip_duplicate_title = _parse_bool_param(body.get("strip_duplicate_title"), default=False)
+        source_replace_regex = str(body.get("source_replace_regex") or "")
+        strip_duplicate_title = str(body.get("strip_duplicate_title") or "")
         try:
+            rules = list_replace_rules(db, enabled_only=True)
             purified = purify_text(
-                db,
                 text,
+                rules,
                 book_name=book_name,
                 source_url=source_url,
                 is_title=is_title,

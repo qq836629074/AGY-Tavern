@@ -248,7 +248,6 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         chapter_index = _to_int(data.get("chapter_index"), 0)
 
         entry = build_lore_entry_from_reading(
-            book_id=book_id,
             book_name=book_name,
             entry_name=entry_name,
             summary=summary,
@@ -257,7 +256,7 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         )
         if isinstance(entry, dict):
             entry["constant"] = False
-        result = save_reading_lore_entry(root, entry)
+        result = save_reading_lore_entry(handler.store, book_id, book_name, entry)
         handler._send_json({"ok": True, "result": result, "entry": entry})
         return True
 
@@ -270,13 +269,14 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         current_chapter_index = _to_int(data.get("current_chapter_index"), 0)
         use_llm = bool(data.get("use_llm", False))
         db = ensure_reader_db(handler.store)
+        llm_fn = (lambda s, u: _call_llm_text(handler.store, s, u)[0]) if use_llm else None
         result = spoiler_free_entity_lookup(
             root,
             db,
-            book_id=book_id,
-            entity_name=entity_name,
-            current_chapter_index=current_chapter_index,
-            use_llm=use_llm,
+            book_id,
+            entity_name,
+            current_chapter_index,
+            llm_call=llm_fn,
         )
         handler._send_json({"ok": True, **(result if isinstance(result, dict) else {"result": result})})
         return True
@@ -293,10 +293,10 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         lookup = spoiler_free_entity_lookup(
             root,
             db,
-            book_id=book_id,
-            entity_name=selected_text,
-            current_chapter_index=current_chapter_index,
-            use_llm=False,
+            book_id,
+            selected_text,
+            current_chapter_index,
+            llm_call=None,
         )
         system_prompt = (
             "你是一个零剧透阅读助手。你只能根据提供的已读章节上下文（"

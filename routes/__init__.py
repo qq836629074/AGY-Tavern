@@ -6,7 +6,17 @@ request was handled. `web_ui.TavernRequestHandler` mounts them in the order belo
 
 from __future__ import annotations
 
-from routes import backup, chat, legado_sources, lore, novel, reader_shelf, system
+from routes import (
+    backup,
+    chat,
+    legado_sources,
+    lore,
+    novel,
+    reader_ai_sync,
+    reader_shelf,
+    reader_tools,
+    system,
+)
 
 GET_DISPATCHERS = (
     system.handle_get,
@@ -16,6 +26,8 @@ GET_DISPATCHERS = (
     lore.handle_get,
     reader_shelf.handle_get,
     legado_sources.handle_get,
+    reader_tools.handle_get,
+    reader_ai_sync.handle_get,
 )
 # Raw (non-JSON body) POSTs: system (LAN PIN login) runs BEFORE the LAN auth gate, the rest after it.
 PRE_AUTH_RAW_POST_DISPATCHERS = (system.handle_raw_post,)
@@ -27,6 +39,8 @@ POST_DISPATCHERS = (
     lore.handle_post,
     reader_shelf.handle_post,
     legado_sources.handle_post,
+    reader_tools.handle_post,
+    reader_ai_sync.handle_post,
 )
 
 __all__ = [
@@ -39,6 +53,8 @@ __all__ = [
     "legado_sources",
     "lore",
     "novel",
+    "reader_ai_sync",
     "reader_shelf",
+    "reader_tools",
     "system",
 ]
