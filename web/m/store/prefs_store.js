@@ -127,3 +127,15 @@ if (VueRef && typeof VueRef.watch === 'function') {
 }
 
 applyPrefsToDom();
+
+export const prefsStore = {
+  prefs,
+  state: prefs,
+  setTheme,
+  applyPrefsToDom,
+  resetPrefs,
+  save() {
+    applyPrefsToDom();
+    persistPrefs();
+  },
+};

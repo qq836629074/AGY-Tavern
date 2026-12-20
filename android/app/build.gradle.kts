@@ -20,8 +20,8 @@ android {
         applicationId = "com.agytavern.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = envVersionCode ?: 72
-        versionName = envVersionName ?: "0.7.3"
+        versionCode = envVersionCode ?: 80
+        versionName = envVersionName ?: "0.8.0"
 
         ndk {
             // arm64-v8a covers 99%+ modern Android devices (~18MB APK).
@@ -76,7 +76,12 @@ android {
 chaquopy {
     defaultConfig {
         version = "3.11"
-        // AGY-Tavern is 100% pure Python stdlib — zero pip packages required!
+        // v0.8.0: pure-Python lightweight HTML/CSS parser wheels only (zero native build risk).
+        // Dynamic JS / webView challenges bridge directly to Android native WebView.
+        pip {
+            install("beautifulsoup4==4.12.3")
+            install("soupsieve==2.6")
+        }
     }
 }
 

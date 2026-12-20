@@ -126,7 +126,18 @@ class ReaderMinimalModeTests(unittest.TestCase):
                 client_ip="192.168.1.99",
             )
             self.assertEqual(code_ok, 200)
-            self.assertIn("reader.js", raw_ok.decode("utf-8"))
+            body_m = raw_ok.decode("utf-8")
+            self.assertTrue("/m/app.js" in body_m or "reader.js" in body_m)
+
+            code_leg, _, raw_leg = _invoke_handler(
+                self.store,
+                "GET",
+                "/m/legacy",
+                headers={"Host": "192.168.1.10:8765", "Cookie": "agy_lan_token=secret_tok_test"},
+                client_ip="192.168.1.99",
+            )
+            self.assertEqual(code_leg, 200)
+            self.assertIn("reader.js", raw_leg.decode("utf-8"))
 
     def test_novel_chapter_endpoint_and_path_traversal_block(self) -> None:
         code, _, raw = _invoke_handler(

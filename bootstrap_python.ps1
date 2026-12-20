@@ -48,5 +48,27 @@ Expand-Archive -Path $zipPath -DestinationPath $tmpExtract -Force
 if (Test-Path $pyDir) { Remove-Item -Recurse -Force $pyDir }
 Move-Item -Path $tmpExtract -Destination $pyDir
 Remove-Item -Force -ErrorAction SilentlyContinue $zipPath
+
+# Ensure embedded Python enables site-packages and recognizes project-root vendor/ (v0.8.0)
+$pthFile = Get-ChildItem -Path $pyDir -Filter 'python*._pth' -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($pthFile) {
+  $pthLines = Get-Content -LiteralPath $pthFile.FullName
+  $updated = New-Object System.Collections.Generic.List[string]
+  $hasVendor = $false
+  $hasRoot = $false
+  foreach ($ln in $pthLines) {
+    if ($ln.Trim() -eq '#import site') {
+      $updated.Add('import site')
+    } else {
+      $updated.Add($ln)
+    }
+    if ($ln.Trim() -eq '..\..\vendor') { $hasVendor = $true }
+    if ($ln.Trim() -eq '..\..') { $hasRoot = $true }
+  }
+  if (-not $hasRoot) { $updated.Insert(0, '..\..') }
+  if (-not $hasVendor) { $updated.Add('..\..\vendor') }
+  Set-Content -LiteralPath $pthFile.FullName -Value $updated -Encoding ASCII
+}
+
 Write-Host '[AGY-Tavern] Portable Python ready! Launching Web UI...'
 exit 0

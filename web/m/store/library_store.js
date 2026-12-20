@@ -119,3 +119,16 @@ export function goHome(tab) {
   const next = tab === 'discover' || tab === 'profile' ? tab : 'shelf';
   lib.activeRoute = next;
 }
+
+export const libraryStore = {
+  lib,
+  state: lib,
+  showToast,
+  refreshShelf,
+  refreshTheaters,
+  refreshSources,
+  checkAllUpdates,
+  openBook,
+  openTheater,
+  goHome,
+};

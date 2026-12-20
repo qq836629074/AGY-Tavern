@@ -1,6 +1,6 @@
-import { ShelfView } from './views/ShelfView.js';
-import { DiscoverView } from './views/DiscoverView.js';
-import { ProfileView } from './views/ProfileView.js';
+import ShelfView from './views/ShelfView.js';
+import DiscoverView from './views/DiscoverView.js';
+import ProfileView from './views/ProfileView.js';
 import { ReaderView } from './views/ReaderView.js';
 import { TheaterView } from './views/TheaterView.js';
 import { prefs, applyPrefsToDom } from './store/prefs_store.js';

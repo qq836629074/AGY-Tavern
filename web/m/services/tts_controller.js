@@ -485,3 +485,25 @@ export function setSleepTimer(minutes) {
     }
   }, 15000);
 }
+
+export const ttsController = {
+  state: ttsState,
+  start(opts = {}) {
+    if (typeof opts === 'string') return startTts(opts);
+    return startTts(opts.text || '', opts);
+  },
+  pause: pauseTts,
+  resume: resumeTts,
+  stop: stopTts,
+  detachFollow,
+  resumeFollow,
+  setSleepTimer,
+  unlockAudio,
+  prevSentence() {
+    const idx = Math.max(0, (ttsState.chunkIndex || 0) - 1);
+    ttsState.chunkIndex = idx;
+  },
+  nextSentence() {
+    ttsState.chunkIndex = (ttsState.chunkIndex || 0) + 1;
+  },
+};

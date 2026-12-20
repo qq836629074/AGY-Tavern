@@ -1,0 +1,48 @@
+{
+  "schema_version": 1,
+  "app_version": "0.8.0",
+  "strategy": "lightweight_cross_platform_with_stdlib_fallback",
+  "python_optional_packages": [
+    {
+      "name": "beautifulsoup4",
+      "version": "4.12.3",
+      "pure_python": true,
+      "windows_vendor_dir": "vendor/",
+      "android_chaquopy": true,
+      "fallback": "Built-in stdlib _LiteNode DOM parser in core/legado_rules.py"
+    },
+    {
+      "name": "soupsieve",
+      "version": "2.6",
+      "pure_python": true,
+      "windows_vendor_dir": "vendor/",
+      "android_chaquopy": true,
+      "fallback": "Built-in CSS selector matcher in core/legado_rules.py"
+    },
+    {
+      "name": "quickjs",
+      "version": "1.19.4",
+      "pure_python": false,
+      "windows_vendor_dir": "vendor/ (prebuilt win_amd64 wheel)",
+      "android_chaquopy": false,
+      "fallback": "Android native WebView JS bridge (core/legado_webview_bridge.py) & safe subset evaluator"
+    }
+  ],
+  "frontend_vendor_assets": [
+    {
+      "path": "web/vendor/vue.global.prod.js",
+      "package": "vue",
+      "version": "3.5.13",
+      "zero_build": true
+    }
+  ],
+  "browser_bridge": {
+    "bundled_chromium": false,
+    "windows": "On-demand local Edge/Chrome via lightweight stdlib CDP (core/legado_webview_bridge.py)",
+    "android": "Host APK native WebView callback bridge"
+  },
+  "tts_engine": {
+    "edge_tts": "Pure Python stdlib ssl+socket client (core/tts_edge.py + core/tts_reader.py, zero aiohttp)",
+    "http_tts": "Pure Python stdlib urllib client (Legado HttpTTS & OpenAI /v1/audio/speech)"
+  }
+}
