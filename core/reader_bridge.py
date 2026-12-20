@@ -3,13 +3,19 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from core.legado_engine import LegadoEngine
-from core.reader_db import ReaderDB, now_ms
+from core.reader_db import ReaderDB, get_reader_db, now_ms
+
+logger = logging.getLogger(__name__)
+_BG_PRECACHE_LOCK = threading.Lock()
+_BG_PRECACHE_ACTIVE: set[str] = set()
 
 
 def _now_iso() -> str:
@@ -225,61 +231,114 @@ def _persist_local_novel_id(db: ReaderDB, book_id: str, novel_id: str) -> None:
         pass
 
 
-def materialize_window_as_novel(
-    root: str | Path,
+def _list_cached_chapters_from_db(
     db: ReaderDB,
     book_id: str,
-    center_index: int,
     *,
-    back: int = 5,
-    forward: int = 10,
-) -> dict[str, Any]:
-    """Materialize a reading window into `data/novels/` so `direct_read.py` can load it."""
-    root_path = _normalize_root(root)
-    book = db.get_book(book_id) or {"book_id": book_id}
-    existing_local_id = str(book.get("local_novel_id") or "").strip()
-    if existing_local_id and not existing_local_id.startswith("rdr_"):
-        existing_dir = _novels_dir(root_path) / existing_local_id
-        manifest_path = existing_dir / "manifest.json"
-        if manifest_path.is_file():
-            chapter_count = 0
-            try:
-                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-                chapter_count = len(manifest.get("chapters") or [])
-            except (OSError, ValueError, TypeError):
-                pass
-            return {
-                "novel_id": existing_local_id,
-                "novel_dir": str(existing_dir),
-                "chapter_count": chapter_count,
-                "window_start": max(0, int(center_index) - max(0, int(back))),
-                "window_end": max(0, int(center_index) + max(0, int(forward))),
-            }
+    min_index: int = 0,
+    max_index: int | None = None,
+    limit: int | None = None,
+    contiguous_from: int | None = None,
+) -> list[dict[str, Any]]:
+    """Read already-cached chapters from reader.db without making any network requests.
 
-    window = ensure_chapter_window(
-        root_path,
-        db,
-        book_id,
-        center_index,
-        back=back,
-        forward=forward,
-    )
-    novel_id = f"rdr_{_slugify(book_id)}"
-    novel_dir = _novels_dir(root_path) / novel_id
+    When `contiguous_from` is specified, strictly collects a contiguous run starting at
+    0-based `contiguous_from` and stops immediately at the first missing/uncached gap.
+    """
+    rows = _get_chapter_list(db, book_id)
+    row_by_idx: dict[int, dict[str, Any]] = {}
+    for pos, row in enumerate(rows):
+        if not isinstance(row, dict):
+            continue
+        try:
+            idx = int(row.get("chapter_index", pos))
+        except (TypeError, ValueError):
+            idx = pos
+        row_by_idx[idx] = row
+
+    def _read_cached_row(idx: int, row: dict[str, Any]) -> dict[str, Any] | None:
+        if not row.get("cached_path"):
+            return None
+        title = str(row.get("title") or f"第{idx + 1}章")
+        content: str | None = None
+        try:
+            cached = db.get_chapter_content(book_id, idx)
+            if isinstance(cached, dict):
+                content = cached.get("content") or cached.get("text")
+                if cached.get("title"):
+                    title = str(cached["title"])
+            elif isinstance(cached, str) and cached:
+                content = cached
+        except Exception:
+            content = None
+        if not content:
+            return None
+        return {"chapter_index": idx, "title": title, "content": content}
+
+    out: list[dict[str, Any]] = []
+    if contiguous_from is not None:
+        cursor = max(0, int(contiguous_from))
+        while True:
+            if max_index is not None and cursor > max_index:
+                break
+            if limit is not None and len(out) >= limit:
+                break
+            row = row_by_idx.get(cursor)
+            if row is None:
+                break
+            item = _read_cached_row(cursor, row)
+            if item is None:
+                break
+            out.append(item)
+            cursor += 1
+        return out
+
+    for idx in sorted(row_by_idx.keys()):
+        if idx < min_index:
+            continue
+        if max_index is not None and idx > max_index:
+            continue
+        item = _read_cached_row(idx, row_by_idx[idx])
+        if item is not None:
+            out.append(item)
+            if limit is not None and len(out) >= limit:
+                break
+    return out
+
+
+def _write_bridge_manifest(
+    novel_dir: Path,
+    novel_id: str,
+    book: dict[str, Any],
+    book_id: str,
+    chapters_by_idx: dict[int, dict[str, Any]],
+    *,
+    total_book_chapters: int = 0,
+    window_start: int = 0,
+    window_end: int = 0,
+    existing_created_at: str = "",
+) -> dict[str, Any]:
     novel_dir.mkdir(parents=True, exist_ok=True)
     ch_dir = novel_dir / "chapters"
     ch_dir.mkdir(parents=True, exist_ok=True)
 
     manifest_chapters: list[dict[str, Any]] = []
     total_chars = 0
-    for ch in window["chapters"]:
-        idx = int(ch["chapter_index"])
+    ordered_indices = sorted(chapters_by_idx.keys())
+    for idx in ordered_indices:
+        ch = chapters_by_idx[idx]
         one_based_idx = idx + 1
-        title = str(ch["title"] or f"第{one_based_idx}章")
-        content = str(ch["content"] or "")
+        title = str(ch.get("title") or f"第{one_based_idx}章")
+        content = str(ch.get("content") or "")
         filename = f"ch_{one_based_idx:04d}.txt"
-        (ch_dir / filename).write_text(content, encoding="utf-8")
-        # Also keep legacy root-level ch_XXXX.txt filename compatibility if read directly
+        ch_path = ch_dir / filename
+        if content or not ch_path.is_file():
+            ch_path.write_text(content, encoding="utf-8")
+        elif ch_path.is_file():
+            try:
+                content = ch_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                content = ""
         ch_chars = len(content)
         total_chars += ch_chars
         preview = re.sub(r"\s+", " ", content[:120]).strip()
@@ -298,6 +357,14 @@ def materialize_window_as_novel(
 
     iso_now = _now_iso()
     title_str = str(book.get("title") or book.get("name") or novel_id)
+    eff_total_book = max(
+        int(total_book_chapters or 0),
+        int(book.get("total_chapters") or 0),
+        len(manifest_chapters),
+    )
+    if ordered_indices:
+        window_start = min(window_start, ordered_indices[0]) if window_start > 0 else ordered_indices[0]
+        window_end = max(window_end, ordered_indices[-1])
     manifest = {
         "id": novel_id,
         "novel_id": novel_id,
@@ -309,27 +376,450 @@ def materialize_window_as_novel(
         "hidden_in_shelf": True,
         "encoding": "utf-8",
         "chapter_count": len(manifest_chapters),
+        "total_book_chapters": eff_total_book,
         "total_chars": total_chars,
         "est_tokens": int(total_chars * 0.72),
-        "window_start": window["window_start"],
-        "window_end": window["window_end"],
+        "window_start": window_start,
+        "window_end": window_end,
         "chapters": manifest_chapters,
-        "created_at": iso_now,
+        "created_at": existing_created_at or iso_now,
         "updated_at": iso_now,
     }
     (novel_dir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2),
         encoding="utf-8",
     )
+    return manifest
+
+
+def materialize_window_as_novel(
+    root: str | Path,
+    db: ReaderDB,
+    book_id: str,
+    center_index: int,
+    *,
+    back: int = 5,
+    forward: int = 30,
+    include_all_cached: bool = False,
+) -> dict[str, Any]:
+    """Materialize a reading window into `data/novels/` so `direct_read.py` can load it."""
+    root_path = _normalize_root(root)
+    book = db.get_book(book_id) or {"book_id": book_id}
+    existing_local_id = str(book.get("local_novel_id") or "").strip()
+    if existing_local_id and not existing_local_id.startswith("rdr_"):
+        existing_dir = _novels_dir(root_path) / existing_local_id
+        manifest_path = existing_dir / "manifest.json"
+        if manifest_path.is_file():
+            chapter_count = 0
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+                chapter_count = len(manifest.get("chapters") or [])
+            except (OSError, ValueError, TypeError):
+                pass
+            return {
+                "novel_id": existing_local_id,
+                "novel_dir": str(existing_dir),
+                "chapter_count": chapter_count,
+                "total_book_chapters": chapter_count,
+                "window_start": max(0, int(center_index) - max(0, int(back))),
+                "window_end": max(0, int(center_index) + max(0, int(forward))),
+            }
+
+    window = ensure_chapter_window(
+        root_path,
+        db,
+        book_id,
+        center_index,
+        back=back,
+        forward=forward,
+    )
+    novel_id = f"rdr_{_slugify(book_id)}"
+    novel_dir = _novels_dir(root_path) / novel_id
+
+    chapters_by_idx: dict[int, dict[str, Any]] = {}
+    if include_all_cached:
+        for ch in _list_cached_chapters_from_db(db, book_id):
+            chapters_by_idx[int(ch["chapter_index"])] = ch
+    for ch in window["chapters"]:
+        chapters_by_idx[int(ch["chapter_index"])] = ch
+
+    all_rows = _get_chapter_list(db, book_id)
+    total_book_chapters = max(len(all_rows), int(book.get("total_chapters") or 0), len(chapters_by_idx))
+
+    manifest = _write_bridge_manifest(
+        novel_dir,
+        novel_id,
+        book,
+        book_id,
+        chapters_by_idx,
+        total_book_chapters=total_book_chapters,
+        window_start=window["window_start"],
+        window_end=window["window_end"],
+    )
 
     _persist_local_novel_id(db, book_id, novel_id)
     return {
         "novel_id": novel_id,
         "novel_dir": str(novel_dir),
-        "chapter_count": len(manifest_chapters),
-        "window_start": window["window_start"],
-        "window_end": window["window_end"],
+        "chapter_count": len(manifest["chapters"]),
+        "total_book_chapters": manifest["total_book_chapters"],
+        "window_start": manifest["window_start"],
+        "window_end": manifest["window_end"],
     }
+
+
+def materialize_cached_chapters_as_novel(
+    root: str | Path,
+    db: ReaderDB,
+    book_id: str,
+    center_index: int = 0,
+    *,
+    ensure_center_window: bool = False,
+    back: int = 5,
+    forward: int = 30,
+) -> dict[str, Any]:
+    """Materialize all cached chapters in reader.db (zero-network by default) into `data/novels/rdr_*`."""
+    root_path = _normalize_root(root)
+    book = db.get_book(book_id) or {"book_id": book_id}
+    existing_local_id = str(book.get("local_novel_id") or "").strip()
+    if existing_local_id and not existing_local_id.startswith("rdr_"):
+        existing_dir = _novels_dir(root_path) / existing_local_id
+        manifest_path = existing_dir / "manifest.json"
+        if manifest_path.is_file():
+            chapter_count = 0
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+                chapter_count = len(manifest.get("chapters") or [])
+            except (OSError, ValueError, TypeError):
+                pass
+            return {
+                "novel_id": existing_local_id,
+                "novel_dir": str(existing_dir),
+                "chapter_count": chapter_count,
+                "total_book_chapters": chapter_count,
+                "window_start": 0,
+                "window_end": max(0, chapter_count - 1),
+            }
+
+    chapters_by_idx: dict[int, dict[str, Any]] = {}
+    for ch in _list_cached_chapters_from_db(db, book_id):
+        chapters_by_idx[int(ch["chapter_index"])] = ch
+
+    if ensure_center_window and (int(center_index) not in chapters_by_idx or not chapters_by_idx):
+        window = ensure_chapter_window(
+            root_path,
+            db,
+            book_id,
+            center_index,
+            back=back,
+            forward=forward,
+        )
+        for ch in window["chapters"]:
+            chapters_by_idx[int(ch["chapter_index"])] = ch
+
+    novel_id = f"rdr_{_slugify(book_id)}"
+    novel_dir = _novels_dir(root_path) / novel_id
+    all_rows = _get_chapter_list(db, book_id)
+    total_book_chapters = max(len(all_rows), int(book.get("total_chapters") or 0), len(chapters_by_idx))
+    manifest = _write_bridge_manifest(
+        novel_dir,
+        novel_id,
+        book,
+        book_id,
+        chapters_by_idx,
+        total_book_chapters=total_book_chapters,
+    )
+    _persist_local_novel_id(db, book_id, novel_id)
+    return {
+        "novel_id": novel_id,
+        "novel_dir": str(novel_dir),
+        "chapter_count": len(manifest["chapters"]),
+        "total_book_chapters": manifest["total_book_chapters"],
+        "window_start": manifest["window_start"],
+        "window_end": manifest["window_end"],
+    }
+
+
+def extend_online_bridge_novel(
+    root: str | Path,
+    db: ReaderDB,
+    novel_id: str,
+    *,
+    after_one_based_index: int = 0,
+    batch_chapters: int = 35,
+    fetch_online: bool = True,
+    engine: LegadoEngine | None = None,
+) -> dict[str, Any]:
+    """Append subsequent cached (or lazily fetched) chapters from reader.db into `data/novels/rdr_*`."""
+    root_path = _normalize_root(root)
+    novel_dir = _novels_dir(root_path) / novel_id
+    manifest_path = novel_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return {"ok": False, "added_chapters": 0, "ready_chapters": 0, "total_book_chapters": 0, "source": "none", "warning": "bridge manifest not found"}
+
+    try:
+        old_manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    except Exception as exc:
+        return {"ok": False, "added_chapters": 0, "ready_chapters": 0, "total_book_chapters": 0, "source": "none", "warning": f"bridge manifest corrupted: {exc}"}
+
+    if not isinstance(old_manifest, dict):
+        return {"ok": False, "added_chapters": 0, "ready_chapters": 0, "total_book_chapters": 0, "source": "none", "warning": "invalid bridge manifest"}
+
+    book_id = str(old_manifest.get("book_id") or "").strip()
+    if not book_id:
+        try:
+            for bk in db.list_books() or []:
+                if isinstance(bk, dict) and str(bk.get("local_novel_id") or "").strip() == novel_id:
+                    book_id = str(bk.get("book_id") or "").strip()
+                    break
+        except Exception:
+            book_id = ""
+    if not book_id:
+        return {"ok": False, "added_chapters": 0, "ready_chapters": len(old_manifest.get("chapters") or []), "total_book_chapters": len(old_manifest.get("chapters") or []), "source": "none", "warning": "not an online bridge novel"}
+
+    book = db.get_book(book_id) or {"book_id": book_id, "title": old_manifest.get("title") or novel_id}
+    all_rows = _get_chapter_list(db, book_id)
+    row_by_idx: dict[int, dict[str, Any]] = {}
+    for pos, row in enumerate(all_rows):
+        if isinstance(row, dict):
+            try:
+                ridx = int(row.get("chapter_index", pos))
+            except (TypeError, ValueError):
+                ridx = pos
+            row_by_idx[ridx] = row
+
+    existing_by_idx: dict[int, dict[str, Any]] = {}
+    ch_dir = novel_dir / "chapters"
+    for item in old_manifest.get("chapters") or []:
+        if not isinstance(item, dict):
+            continue
+        raw_cidx = item.get("chapter_index")
+        if raw_cidx is not None:
+            try:
+                cidx = int(raw_cidx)
+            except (TypeError, ValueError):
+                continue
+        else:
+            try:
+                cidx = max(0, int(item.get("index", 1)) - 1)
+            except (TypeError, ValueError):
+                continue
+        rel = str(item.get("file") or f"ch_{cidx + 1:04d}.txt")
+        content = ""
+        for p in (ch_dir / rel, novel_dir / rel):
+            if p.is_file():
+                try:
+                    content = p.read_text(encoding="utf-8", errors="replace")
+                    break
+                except OSError:
+                    pass
+        existing_by_idx[cidx] = {
+            "chapter_index": cidx,
+            "title": str(item.get("title") or f"第{cidx + 1}章"),
+            "content": content,
+        }
+
+    # `after_one_based_index` is 1-based max sliced chapter; next 0-based chapter index equals `after_one_based_index`.
+    min_zero_based = max(0, int(after_one_based_index))
+    eff_batch = max(1, int(batch_chapters or 35))
+
+    # Strictly collect a contiguous run from `min_zero_based` so sparse later cached chapters
+    # (e.g. ch 254 cached while ch 43..253 are missing) never create giant gap acts like "第42-254章".
+    cached_next = _list_cached_chapters_from_db(
+        db, book_id, contiguous_from=min_zero_based, limit=eff_batch
+    )
+    added = 0
+    source_used = "none"
+    warning_msg = ""
+    next_expected = min_zero_based
+
+    for ch in cached_next:
+        cidx = int(ch["chapter_index"])
+        if cidx != next_expected:
+            break
+        if cidx not in existing_by_idx:
+            existing_by_idx[cidx] = ch
+            added += 1
+        next_expected = cidx + 1
+    if added > 0:
+        source_used = "online_cache"
+
+    # If the contiguous run stopped early (or started at a gap) and online fetch is permitted,
+    # fetch a small contiguous batch starting right at `next_expected` to bridge the gap.
+    if added == 0 and fetch_online and row_by_idx:
+        fetch_candidates: list[int] = []
+        cursor = next_expected
+        fetch_cap = min(eff_batch, 12)
+        while len(fetch_candidates) < fetch_cap and cursor in row_by_idx:
+            if cursor not in existing_by_idx:
+                fetch_candidates.append(cursor)
+            cursor += 1
+        if fetch_candidates:
+            active_engine = engine
+            source_obj = None
+            fetch_errors: list[str] = []
+            for ridx in fetch_candidates:
+                meta = row_by_idx[ridx]
+                title = str(meta.get("title") or f"第{ridx + 1}章")
+                chapter_url = str(meta.get("url") or meta.get("chapter_url") or "").strip()
+                if not chapter_url:
+                    break
+                try:
+                    if active_engine is None:
+                        active_engine = LegadoEngine(db=db)
+                    if source_obj is None:
+                        source_obj = _extract_source(db, book)
+                    if source_obj is None:
+                        warning_msg = f"第 {ridx + 1} 章尚未离线缓存且未找到对应书源配置，请先在阅读器缓存后续章节或切换书源"
+                        break
+                    fetched = active_engine.get_chapter_content(source_obj, chapter_url, book_ctx=book)
+                    text = ""
+                    if isinstance(fetched, dict):
+                        text = str(fetched.get("content") or fetched.get("text") or "")
+                    elif fetched is not None:
+                        text = str(fetched)
+                    if text:
+                        try:
+                            db.put_chapter_content(book_id, ridx, text, title=title)
+                        except Exception:
+                            pass
+                        existing_by_idx[ridx] = {
+                            "chapter_index": ridx,
+                            "title": title,
+                            "content": text,
+                        }
+                        added += 1
+                    else:
+                        warning_msg = f"第 {ridx + 1} 章正文拉取为空，已停止在连续章节边界"
+                        break
+                except Exception as exc:
+                    fetch_errors.append(str(exc))
+                    break
+            if added > 0:
+                source_used = "online_fetch"
+            elif fetch_errors and not warning_msg:
+                warning_msg = f"第 {next_expected + 1} 章书源拉取失败（{fetch_errors[0]}），建议先在阅读器离线缓存后续章节或使用 AI 自由续幕"
+
+    total_book_chapters = max(
+        len(all_rows),
+        int(book.get("total_chapters") or 0),
+        int(old_manifest.get("total_book_chapters") or 0),
+        len(existing_by_idx),
+    )
+
+    if added > 0:
+        manifest = _write_bridge_manifest(
+            novel_dir,
+            novel_id,
+            book,
+            book_id,
+            existing_by_idx,
+            total_book_chapters=total_book_chapters,
+            existing_created_at=str(old_manifest.get("created_at") or ""),
+        )
+        ready_count = len(manifest["chapters"])
+    else:
+        ready_count = len(existing_by_idx)
+
+    return {
+        "ok": True,
+        "book_id": book_id,
+        "added_chapters": added,
+        "ready_chapters": ready_count,
+        "total_book_chapters": total_book_chapters,
+        "source": source_used,
+        "warning": warning_msg,
+    }
+
+
+def start_background_cache_ahead(
+    root: str | Path,
+    book_id: str,
+    start_index: int,
+    *,
+    count: int = 30,
+) -> bool:
+    """Low-concurrency daemon thread that prefetches subsequent online chapters into reader.db."""
+    root_path = _normalize_root(root)
+    try:
+        db_check = get_reader_db(root_path)
+        bk_check = db_check.get_book(book_id)
+        if not isinstance(bk_check, dict) or str(bk_check.get("origin") or "") == "local":
+            return False
+        if _extract_source(db_check, bk_check) is None:
+            return False
+        rows_check = _get_chapter_list(db_check, book_id)
+        has_uncached = any(
+            isinstance(r, dict)
+            and int(r.get("chapter_index", pos)) >= max(0, int(start_index))
+            and not r.get("cached_path")
+            and str(r.get("url") or r.get("chapter_url") or "").strip()
+            for pos, r in enumerate(rows_check)
+        )
+        if not has_uncached:
+            return False
+    except Exception:
+        return False
+
+    key = f"{root_path}::{book_id}"
+    with _BG_PRECACHE_LOCK:
+        if key in _BG_PRECACHE_ACTIVE:
+            return False
+        _BG_PRECACHE_ACTIVE.add(key)
+
+    def _worker() -> None:
+        try:
+            db = get_reader_db(root_path)
+            book = db.get_book(book_id)
+            if not isinstance(book, dict) or str(book.get("origin") or "") == "local":
+                return
+            source_obj = _extract_source(db, book)
+            if source_obj is None:
+                return
+            rows = _get_chapter_list(db, book_id)
+            engine = LegadoEngine(db=db)
+            fetched_n = 0
+            errors_n = 0
+            for pos, row in enumerate(rows):
+                if fetched_n >= max(1, int(count)):
+                    break
+                if not isinstance(row, dict):
+                    continue
+                try:
+                    idx = int(row.get("chapter_index", pos))
+                except (TypeError, ValueError):
+                    idx = pos
+                if idx < max(0, int(start_index)):
+                    continue
+                if row.get("cached_path"):
+                    continue
+                url = str(row.get("url") or row.get("chapter_url") or "").strip()
+                if not url:
+                    continue
+                title = str(row.get("title") or f"第{idx + 1}章")
+                try:
+                    res = engine.get_chapter_content(source_obj, url, book_ctx=book)
+                    text = (
+                        str(res.get("content") or res.get("text") or "")
+                        if isinstance(res, dict)
+                        else str(res or "")
+                    )
+                    if text:
+                        db.put_chapter_content(book_id, idx, text, title=title)
+                        fetched_n += 1
+                except Exception:
+                    errors_n += 1
+                    if errors_n >= 3:
+                        break
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Background cache-ahead stopped for %s: %s", book_id, exc)
+        finally:
+            with _BG_PRECACHE_LOCK:
+                _BG_PRECACHE_ACTIVE.discard(key)
+
+    th = threading.Thread(target=_worker, name=f"reader-precache-{_slugify(book_id)[:18]}", daemon=True)
+    th.start()
+    return True
 
 
 def collect_read_chapters_text(

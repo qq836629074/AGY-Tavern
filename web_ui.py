@@ -58,6 +58,15 @@ def _compute_instance_id() -> str:
 INSTANCE_ID = _compute_instance_id()
 
 
+def _safe_scenario_coverage(root: Path, sc: Any) -> dict[str, Any] | None:
+    try:
+        from core.direct_read import get_scenario_coverage
+
+        return get_scenario_coverage(root, sc if isinstance(sc, dict) else None)
+    except Exception:
+        return None
+
+
 def _is_same_url_origin(url_a: str, url_b: str) -> bool:
     """Return True only when two HTTP(S) URLs share exact (scheme, hostname, effective_port)."""
     try:
@@ -1280,6 +1289,7 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                 "chapter_grounding_novel": resolve_source_novel_id(
                     store.root, s.get("scenario"), scenario_id=s.get("scenario_id")
                 ),
+                "scenario_coverage": _safe_scenario_coverage(store.root, s.get("scenario")),
                 "scenario_sync_available": store.count_syncable_scenario_acts(s),
                 "codex_schema": store.get_session_codex_schema(s),
                 "dice_enabled": bool(s.get("dice_enabled", False)),

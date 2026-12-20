@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 import urllib.parse
 from typing import Any
@@ -19,7 +20,15 @@ from core.legado_rules import inspect_book_source
 from core.reader_db import ReaderDB, get_reader_db, now_ms
 from core.reader_migration import migrate_v07_reader_data
 
+logger = logging.getLogger(__name__)
+
 _INIT_DONE: set[str] = set()
+MAX_IMPORT_SOURCES = 2000
+MAX_IMPORT_TEXT_BYTES = 20 * 1024 * 1024
+
+
+def _strip_bom(text: str) -> str:
+    return text.lstrip("\ufeff") if text else ""
 
 
 def _get_db(store: Any) -> ReaderDB:
@@ -28,16 +37,25 @@ def _get_db(store: Any) -> ReaderDB:
     db = get_reader_db(root) if root is not None else get_reader_db(store)
     key = str(root or id(db))
     if key not in _INIT_DONE:
-        _INIT_DONE.add(key)
+        migration_clean = True
         if root is not None:
             try:
-                migrate_v07_reader_data(root, db)
-            except Exception:
-                pass
+                mig_res = migrate_v07_reader_data(root, db)
+                if isinstance(mig_res, dict) and mig_res.get("failed_books"):
+                    migration_clean = False
+                    logger.warning(
+                        "Reader v0.7 migration completed with %d failed book(s); will allow retry.",
+                        len(mig_res["failed_books"]),
+                    )
+            except Exception as exc:  # noqa: BLE001
+                migration_clean = False
+                logger.warning("Reader v0.7 migration failed (will retry later): %s", exc)
         try:
             seed_demo_sources_if_empty(db)
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to seed demo book sources: %s", exc)
+        if migration_clean:
+            _INIT_DONE.add(key)
     return db
 
 
@@ -605,8 +623,15 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             if isinstance(raw_val, (dict, list)):
                 parsed_json = raw_val
             else:
+                raw_str = _strip_bom(str(raw_val))
+                if len(raw_str.encode("utf-8", errors="ignore")) > MAX_IMPORT_TEXT_BYTES:
+                    return _send_json(
+                        handler,
+                        {"ok": False, "error": f"书源文本过大，单次最多支持 {MAX_IMPORT_TEXT_BYTES // (1024 * 1024)} MB"},
+                        status=400,
+                    )
                 try:
-                    parsed_json = json.loads(str(raw_val))
+                    parsed_json = json.loads(raw_str)
                 except json.JSONDecodeError as exc:
                     return _send_json(handler, {"ok": False, "error": f"invalid JSON: {exc}"}, status=400)
             raw_sources = [parsed_json] if isinstance(parsed_json, dict) else (parsed_json if isinstance(parsed_json, list) else [])
@@ -614,7 +639,13 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             url = str(body["url"]).strip()
             try:
                 resp = fetch_url(AnalyzeUrl(url))
-                text = resp.text if hasattr(resp, "text") else str(resp)
+                text = _strip_bom(resp.text if hasattr(resp, "text") else str(resp))
+                if len(text.encode("utf-8", errors="ignore")) > MAX_IMPORT_TEXT_BYTES:
+                    return _send_json(
+                        handler,
+                        {"ok": False, "error": f"远程书源体积过大，单次最多支持 {MAX_IMPORT_TEXT_BYTES // (1024 * 1024)} MB"},
+                        status=400,
+                    )
                 parsed_json = json.loads(text)
             except SSRFError as exc:
                 return _send_json(handler, {"ok": False, "error": str(exc)}, status=403)
@@ -626,7 +657,17 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         else:
             return _send_json(
                 handler,
-                {"ok": False, "error": "provide sources, raw_text, or url"},
+                {"ok": False, "error": "provide sources, raw_text, raw_json, or url"},
+                status=400,
+            )
+
+        if len(raw_sources) > MAX_IMPORT_SOURCES:
+            return _send_json(
+                handler,
+                {
+                    "ok": False,
+                    "error": f"单次导入书源条数超出上限（{len(raw_sources)} > {MAX_IMPORT_SOURCES}），请分批导入",
+                },
                 status=400,
             )
 
@@ -636,29 +677,25 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         counts = {"green": 0, "yellow": 0, "red": 0}
         items: list[dict[str, Any]] = []
 
-        for entry in raw_sources:
-            if not isinstance(entry, dict):
-                skipped += 1
-                continue
-            s_url = str(entry.get("bookSourceUrl") or "").strip()
-            s_name = str(entry.get("bookSourceName") or "").strip()
-            if not s_url or not s_name:
-                skipped += 1
-                continue
-            action, result = _upsert_source(db, entry)
-            if action == "imported":
-                imported += 1
-            else:
-                updated += 1
-            hl = result["health_level"]
-            if hl in counts:
-                counts[hl] += 1
-            items.append(result)
-
-        try:
-            db.commit()
-        except Exception:
-            pass
+        with db.transaction():
+            for entry in raw_sources:
+                if not isinstance(entry, dict):
+                    skipped += 1
+                    continue
+                s_url = str(entry.get("bookSourceUrl") or "").strip()
+                s_name = str(entry.get("bookSourceName") or "").strip()
+                if not s_url or not s_name:
+                    skipped += 1
+                    continue
+                action, result = _upsert_source(db, entry)
+                if action == "imported":
+                    imported += 1
+                else:
+                    updated += 1
+                hl = result["health_level"]
+                if hl in counts:
+                    counts[hl] += 1
+                items.append(result)
 
         return _send_json(
             handler,

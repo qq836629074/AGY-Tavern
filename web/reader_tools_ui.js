@@ -670,8 +670,12 @@
           || (presets[0] ? presets[0].id : "");
 
         let mode = "fast";
+        let cacheStrategy = "fast"; // "fast" | "full" | "all_cached"
         let openingMode = "natural"; // "natural" | "butterfly" | "custom"
         let launchTarget = "mobile"; // "mobile" | "full"
+        let preCacheAborted = false;
+        let preCacheSkipped = false;
+        let preCacheRunning = false;
 
         const modeSeg = h("div", { cls: "seg-group" });
         [{ id: "fast", label: "⚡ 极速直读穿团" }, { id: "distill", label: "🧪 精细蒸馏模式" }].forEach((m) => {
@@ -688,6 +692,165 @@
           }, m.label);
           modeSeg.append(b);
         });
+
+        // Pre-transmigrate cache strategy (online books only)
+        let cacheBox = null;
+        let cacheSummaryEl = null;
+        let cacheProgressWrap = null;
+        let cacheProgressText = null;
+        let cacheBarFill = null;
+        let cacheSkipBtn = null;
+        let cacheCancelBtn = null;
+        let latestCachedChapters = 0;
+        let latestTotalChapters = Number(ctx.total_chapters || 0);
+
+        if (!isLocal) {
+          cacheSummaryEl = h("div", { cls: "entity-sub" }, "正在统计本书离线缓存进度…");
+          cacheProgressText = h("div", { cls: "entity-sub" }, "准备缓存全文…");
+          cacheBarFill = h("div", { cls: "isekai-cache-bar-fill" });
+          cacheSkipBtn = h("button", {
+            cls: "legado-btn-sm primary",
+            type: "button",
+            on: {
+              click: () => {
+                preCacheSkipped = true;
+                cacheProgressText.textContent = "⏭ 正在跳过剩余等待，立即用当前已缓存章节进入…";
+              },
+            },
+          }, "⏭ 跳过等待，先用已缓存进入");
+          cacheCancelBtn = h("button", {
+            cls: "legado-btn-sm danger",
+            type: "button",
+            on: {
+              click: () => {
+                preCacheAborted = true;
+                cacheProgressText.textContent = "已取消前置缓存";
+              },
+            },
+          }, "✕ 取消");
+          cacheProgressWrap = h("div", { cls: "isekai-cache-progress-wrap hidden" },
+            cacheProgressText,
+            h("div", { cls: "isekai-cache-bar-track" }, cacheBarFill),
+            h("div", { cls: "legado-row-inline", style: { gap: "8px", flexWrap: "wrap" } }, cacheSkipBtn, cacheCancelBtn)
+          );
+
+          const radioName = "isekai_cache_strategy_" + Date.now();
+          const optDefs = [
+            {
+              id: "fast",
+              title: "⚡ 快速穿团（默认·推荐）",
+              desc: "优先物化当前章附近窗口（前 5 / 后 30 章）秒进开局，后台低并发自动续缓后续章节。",
+            },
+            {
+              id: "full",
+              title: "📥 缓存全文后再进入设置",
+              desc: "先批量拉取全书章节并实时显示进度，随时可点击「跳过等待」用已缓存章节进入。",
+            },
+            {
+              id: "all_cached",
+              title: "💾 仅用已缓存章节（零联网）",
+              desc: "不发网络请求，直接物化本地数据库里已缓存的全部章节进入剧本。",
+            },
+          ];
+          const optLabels = [];
+          const optsWrap = h("div", { style: { display: "flex", flexDirection: "column", gap: "6px" } });
+          optDefs.forEach((opt) => {
+            const radio = h("input", {
+              type: "radio",
+              name: radioName,
+              value: opt.id,
+              checked: cacheStrategy === opt.id,
+              on: {
+                change: () => {
+                  cacheStrategy = opt.id;
+                  optLabels.forEach((item) => item.el.classList.toggle("active", item.id === cacheStrategy));
+                },
+              },
+            });
+            const lbl = h("label", { cls: "isekai-cache-option" + (cacheStrategy === opt.id ? " active" : "") },
+              radio,
+              h("div", null,
+                h("div", { cls: "isekai-cache-opt-title" }, opt.title),
+                h("div", { cls: "isekai-cache-opt-desc" }, opt.desc)
+              )
+            );
+            optLabels.push({ id: opt.id, el: lbl });
+            optsWrap.append(lbl);
+          });
+
+          cacheBox = h("div", { cls: "isekai-cache-box" },
+            h("div", { cls: "set-label" }, "步骤 0 · 书源章节缓存策略"),
+            cacheSummaryEl,
+            optsWrap,
+            cacheProgressWrap
+          );
+
+          apiPost("/api/reader/chapter/cache_batch", { book_id: ctx.book_id, status_only: true }).then((st) => {
+            if (!document.body.contains(cacheSummaryEl)) return;
+            latestCachedChapters = Number(st.cached_total || 0);
+            latestTotalChapters = Number(st.total_chapters || latestTotalChapters || 0);
+            const pct = latestTotalChapters > 0 ? Math.min(100, Math.round((latestCachedChapters / latestTotalChapters) * 100)) : 0;
+            cacheSummaryEl.textContent = "当前已离线缓存：" + latestCachedChapters + " / " + (latestTotalChapters || "?") + " 章（" + pct + "%）";
+          }).catch(() => {
+            if (document.body.contains(cacheSummaryEl)) {
+              cacheSummaryEl.textContent = "离线缓存状态待检测（默认快速穿团不阻塞）";
+            }
+          });
+        }
+
+        async function runPreTransmigrateFullCache() {
+          if (!cacheProgressWrap) return { proceed: true };
+          preCacheAborted = false;
+          preCacheSkipped = false;
+          preCacheRunning = true;
+          cacheProgressWrap.classList.remove("hidden");
+          let cursor = 0;
+          let failedSum = 0;
+          let cachedNow = latestCachedChapters;
+          let totalNow = latestTotalChapters;
+          const updateBar = () => {
+            const pct = totalNow > 0 ? Math.min(100, Math.round((cachedNow / totalNow) * 100)) : 0;
+            cacheBarFill.style.width = pct + "%";
+            cacheProgressText.textContent =
+              "⏳ 正在缓存全文：已缓存 " + cachedNow + " / " + (totalNow || "…") + " 章（" + pct + "%）" +
+              (failedSum > 0 ? (" · 失败 " + failedSum + " 章") : "");
+          };
+          updateBar();
+          try {
+            while (!preCacheAborted && !preCacheSkipped && document.body.contains(body)) {
+              const res = await apiPost("/api/reader/chapter/cache_batch", {
+                book_id: ctx.book_id,
+                start_index: cursor,
+                count: 20,
+                force: false,
+              });
+              totalNow = Number(res.total_chapters || totalNow || 0);
+              cachedNow = Number(res.cached_total || cachedNow || 0);
+              failedSum += Number(res.failed || 0);
+              latestCachedChapters = cachedNow;
+              latestTotalChapters = totalNow;
+              updateBar();
+              const nextIdx = Number(res.next_index || (cursor + 20));
+              if (!res.has_more || nextIdx <= cursor) break;
+              cursor = nextIdx;
+            }
+          } catch (err) {
+            if (!preCacheAborted && !preCacheSkipped) {
+              cacheProgressText.textContent = "⚠️ 缓存中断（" + err.message + "），将使用已缓存 " + cachedNow + " 章继续";
+            }
+          } finally {
+            preCacheRunning = false;
+          }
+          if (preCacheAborted || !document.body.contains(body)) {
+            cacheProgressWrap.classList.add("hidden");
+            return { proceed: false };
+          }
+          if (cacheSummaryEl) {
+            const pct = totalNow > 0 ? Math.min(100, Math.round((cachedNow / totalNow) * 100)) : 0;
+            cacheSummaryEl.textContent = "当前已离线缓存：" + cachedNow + " / " + (totalNow || "?") + " 章（" + pct + "%）" + (failedSum ? (" · 失败 " + failedSum + " 章") : "");
+          }
+          return { proceed: true, cached: cachedNow, total: totalNow, failed: failedSum };
+        }
 
         const personaSel = h("select", { cls: "field-input" },
           h("option", { value: "" }, "✨ 自动识别原著主角（推荐）"),
@@ -771,9 +934,8 @@
           type: "button",
           on: {
             click: async () => {
+              if (preCacheRunning) return;
               goBtn.disabled = true;
-              goBtn.textContent = "正在构建剧本并开局…";
-              statusEl.textContent = "正在根据你的二步调配创建世界线并启动剧本…";
               const personaId = personaSel.value || "";
               const presetId = presetSel.value || "";
               const protagonistName = protagInp.value.trim();
@@ -786,6 +948,21 @@
               const diceEnabled = Boolean(diceChk.checked);
 
               try {
+                let effectiveStrategy = cacheStrategy;
+                if (!isLocal && cacheStrategy === "full") {
+                  goBtn.textContent = "⏳ 正在缓存全文…";
+                  statusEl.textContent = "正在批量缓存全文，可随时点「跳过等待」先用已缓存章节进入…";
+                  const cacheRes = await runPreTransmigrateFullCache();
+                  if (!cacheRes.proceed) {
+                    goBtn.disabled = false;
+                    goBtn.textContent = "🚀 确认调配，进入剧本";
+                    statusEl.textContent = "已取消前置缓存，可重新调整策略后开局。";
+                    return;
+                  }
+                  effectiveStrategy = "full";
+                }
+                goBtn.textContent = "正在构建剧本并开局…";
+                statusEl.textContent = "正在根据你的二步调配创建世界线并启动剧本…";
                 let sid = "";
                 if (isLocal && ctx.local_novel_id) {
                   const combinedNote = [butterflyWish, extraNote].filter(Boolean).join("\n");
@@ -815,6 +992,7 @@
                     chapter_index: chIdx,
                     protagonist_name: protagonistName,
                     mode,
+                    cache_strategy: effectiveStrategy,
                     persona_id: personaId || null,
                     preset_id: presetId || null,
                     player_role: playerRole,
@@ -850,11 +1028,14 @@
           },
         }, "🚀 确认调配，进入剧本");
 
-        body.append(
+        const bodyNodes = [
           h("div", { cls: "entity-item" },
             h("div", { cls: "entity-head" }, h("span", null, "📖 " + ctx.book_name), h("span", { cls: "legado-badge accent" }, "第 " + (chIdx + 1) + " 章")),
             h("div", { cls: "entity-sub" }, "切入章节：" + chTitle)
           ),
+        ];
+        if (cacheBox) bodyNodes.push(cacheBox);
+        bodyNodes.push(
           h("div", { cls: "legado-card-box" },
             h("div", { cls: "set-label" }, "步骤 1 · 穿团方式与开局人设"),
             !isLocal ? modeSeg : null,
@@ -876,6 +1057,7 @@
           statusEl,
           goBtn
         );
+        body.append(...bodyNodes);
       })();
     }, "legado-sheet-wide");
   }
@@ -918,6 +1100,8 @@
 
         if (tab === "transmigrate") {
           let mode = "fast";
+          let hubCacheStrategy = "fast";
+          const isOnlineHub = ctx.origin !== "local";
           const protagInp = h("input", { cls: "field-input", type: "text", placeholder: "主角名（留空自动识别原著主角）" });
           const wishInp = h("textarea", { cls: "legado-textarea", placeholder: "可选：输入你的蝴蝶效应愿望或穿越身份（例如：作为原著主角的青梅竹马登场，提前截胡机缘…）" });
           const modeSeg = h("div", { cls: "seg-group" });
@@ -935,6 +1119,24 @@
             }, m.label);
             modeSeg.append(b);
           });
+          const cacheSeg = h("div", { cls: "seg-group" });
+          [
+            { id: "fast", label: "⚡ 快速窗口(默认)" },
+            { id: "all_cached", label: "💾 仅用已缓存" },
+          ].forEach((cs) => {
+            const b = h("button", {
+              cls: "seg-btn" + (hubCacheStrategy === cs.id ? " active" : ""),
+              type: "button",
+              on: {
+                click: () => {
+                  hubCacheStrategy = cs.id;
+                  cacheSeg.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+                  b.classList.add("active");
+                },
+              },
+            }, cs.label);
+            cacheSeg.append(b);
+          });
           const statusEl = h("div", { cls: "entity-sub" }, "从《" + ctx.book_name + "》当前进度（第 " + (ctx.chapter_index + 1) + " 章）一键生成互动剧场，严守零剧透窗口。");
           const goBtn = h("button", {
             cls: "btn-primary",
@@ -949,6 +1151,7 @@
                     chapter_index: ctx.chapter_index,
                     protagonist_name: protagInp.value.trim(),
                     mode,
+                    cache_strategy: hubCacheStrategy,
                     butterfly_wish: wishInp.value.trim(),
                   });
                   statusEl.textContent = "穿书剧场已生成！正在跳转…";
@@ -975,6 +1178,8 @@
             h("div", { cls: "legado-card-box" },
               h("div", { cls: "setting-label" }, "穿书引擎模式"),
               modeSeg,
+              isOnlineHub ? h("div", { cls: "setting-label", style: { marginTop: "6px" } }, "书源章节缓存策略（完整三档请点章尾「一键穿团」）") : null,
+              isOnlineHub ? cacheSeg : null,
               h("label", { cls: "field-label" }, "主角名（可选）", protagInp),
               h("label", { cls: "field-label" }, "蝴蝶效应 / 穿越愿望（可选）", wishInp),
               statusEl,

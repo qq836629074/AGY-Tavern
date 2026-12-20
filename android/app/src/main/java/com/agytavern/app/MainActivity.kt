@@ -28,7 +28,9 @@ import android.webkit.JavascriptInterface
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -238,6 +240,51 @@ class MainActivity : AppCompatActivity() {
                     if (url.isNullOrBlank() || url == "about:blank") return
                     scheduleSplashExitIfNeeded()
                 }
+
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?
+                ) {
+                    super.onReceivedError(view, request, error)
+                    if (request?.isForMainFrame != true) return
+                    val desc = error?.description?.toString()?.takeIf { it.isNotBlank() } ?: "页面连接失败"
+                    val failedUrl = request.url?.toString().orEmpty()
+                    mainHandler.post {
+                        if (splashContainer.visibility == View.VISIBLE) {
+                            showSplashError("页面加载失败：$desc\n请检查本机引擎或电脑端地址后重启应用")
+                        } else {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "页面加载失败（$desc）：$failedUrl",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+
+                override fun onReceivedHttpError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?
+                ) {
+                    super.onReceivedHttpError(view, request, errorResponse)
+                    if (request?.isForMainFrame != true) return
+                    val status = errorResponse?.statusCode ?: return
+                    if (status < 400) return
+                    val reason = errorResponse.reasonPhrase?.takeIf { it.isNotBlank() } ?: "HTTP 错误"
+                    mainHandler.post {
+                        if (splashContainer.visibility == View.VISIBLE) {
+                            showSplashError("服务返回异常（HTTP $status $reason）\n请稍后重试或切换连接模式")
+                        } else {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "页面服务异常：HTTP $status $reason",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
             }
             webChromeClient = object : WebChromeClient() {
                 override fun onShowFileChooser(
@@ -285,6 +332,7 @@ class MainActivity : AppCompatActivity() {
             )
         )
         setContentView(root)
+        WindowInsetsControllerCompat(window, root).isAppearanceLightStatusBars = false
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -739,7 +787,7 @@ class MainActivity : AppCompatActivity() {
                 val p = TavernService.activePort.takeIf { it > 0 } ?: currentLoadedPort
                 if (p > 0) {
                     Toast.makeText(this@MainActivity, "📱 已切回手机本机引擎", Toast.LENGTH_SHORT).show()
-                    webView.loadUrl("http://127.0.0.1:$p/")
+                    webView.loadUrl("http://127.0.0.1:$p/m")
                 } else {
                     showSplashOverlay("正在启动手机本机引擎…")
                     startLocalTavernServiceAndLoad()

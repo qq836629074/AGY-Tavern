@@ -75,6 +75,7 @@ TOOL_CATALOG_PROMPT = """你拥有以下酒馆全功能操作工具（每次只�
 26. `extract_asset_image_urls` {"kind":"character|lorebook|session|all","id":"对象ID(session/all可省略)","include_character_book":true,"max_urls":60} — 提取角色卡或世界书中的全部立绘/头像/背景图片 URL（支持纯 https 链接、Markdown `![](url)`、HTML `<img src>`、CSS `url(...)`、ST Card V3 assets/extensions），并附带每条 URL 前后约 40 字上下文以辨认角色与情绪
 27. `apply_media_from_url` {"url":"https://...","target_type":"character|entity|persona|scene","target_id":"角色ID/实体ID或姓名/人设ID/场景名","media_type":"sprite|avatar|background","emotion":"normal|happy|angry|sad|shy|surprised|...(sprite时填)","session_id":"可选"} — 安全下载外部图片（强制 http/https + 防 SSRF 内网拦截 + 10MB 上限 + PNG/JPG/WEBP/GIF 魔数校验，失败绝不覆盖现有图），落盘到本地 data/avatars/ 或 data/scenes/ 并完成绑定
 28. `inspect_card_internals` {"id":"角色卡ID","max_entries_preview":30} — 结构化剖析大型角色卡内部构造（绝不输出原始整卡）：汇总内嵌 character_book 词条分组与体量、识别 regex_scripts / MVU 变量块 / 状态栏模板 / 脚本块，并自动推断可转换为 AGY 原生自定义右栏（customize_inspector）、状态字段与导演规则（save_directive）的迁移建议
+29. `append_act` {"title":"新幕标题","goal":"本幕核心目标","hints":"可选剧情提示","location":"可选地点","time":"可选时间","scenario_id":"可选(默认当前局)","activate":true} — 轻量追加 1 幕自由续写剧情到当前剧本（无需用 save_scenario 整份覆盖；所有既有幕均已完成且继续推进时优先使用本工具）
 """.strip()
 
 
@@ -1494,6 +1495,49 @@ def execute_agent_tool(
     if t == "save_scenario":
         sc = store.save_scenario(a)
         return {"ok": True, "id": sc["id"], "name": sc["name"], "acts": len(sc.get("acts") or [])}
+
+    if t == "append_act":
+        from .direct_read import append_free_continue_act
+
+        sc_id = str(a.get("scenario_id") or "").strip()
+        try:
+            sess = store.get_session() if store.get_config().get("active_session") else None
+        except Exception:
+            sess = None
+        target_sc: Any = None
+        target_sess: dict[str, Any] | None = None
+        if sc_id:
+            if isinstance(sess, dict) and str(sess.get("scenario_id") or "") == sc_id and isinstance(sess.get("scenario"), dict):
+                target_sc = sess["scenario"]
+                target_sess = sess
+            else:
+                target_sc = sc_id
+        elif isinstance(sess, dict) and isinstance(sess.get("scenario"), dict):
+            target_sc = sess["scenario"]
+            target_sess = sess
+        elif isinstance(sess, dict) and sess.get("scenario_id"):
+            target_sc = str(sess["scenario_id"])
+            target_sess = sess
+        if not target_sc:
+            return {"ok": False, "error": "当前会话没有绑定剧本，且未提供 scenario_id"}
+        new_act = append_free_continue_act(
+            store,
+            target_sc,
+            title=str(a.get("title") or "").strip(),
+            goal=str(a.get("goal") or "").strip(),
+            hints=str(a.get("hints") or "").strip(),
+            location=str(a.get("location") or "").strip(),
+            time=str(a.get("time") or "").strip(),
+            activate=bool(a.get("activate", True)),
+            session=target_sess,
+        )
+        total_acts = len((target_sc.get("acts") or [])) if isinstance(target_sc, dict) else len((store.get_scenario(str(target_sc)).get("acts") or []))
+        return {
+            "ok": True,
+            "act": new_act,
+            "acts": total_acts,
+            "source": "ai_continue",
+        }
 
     if t == "delete_scenario":
         return {"ok": store.delete_scenario(str(a["id"]))}

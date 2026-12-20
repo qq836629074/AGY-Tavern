@@ -74,7 +74,7 @@ jobs:
                   rel = p.relative_to(repo).as_posix()
                   if rel.startswith(("data/sessions/", "data/novels/")) and p.name != ".gitkeep":
                       continue
-                  if rel.startswith(("data/voice_cache", "data/cg/", "data/sprites/", "data/agy_cli_sandbox/", "data/reader_covers/", "data/workshop_cover_cache/", "data/.history/", "data/.cache/")):
+                  if rel.startswith(("data/voice_cache", "data/cg/", "data/sprites/", "data/agy_cli_sandbox/", "data/reader/", "data/reader_covers/", "data/workshop_cover_cache/", "data/.history/", "data/.cache/")):
                       continue
                   if rel in ("data/config.json", "data/api_config.json", "data/ext_engines.json", "data/directives.json", "data/agy_cli_config.json", "data/agy_cli_cache.json", "data/reader_progress.json", "data/reader_bookshelf_meta.json"):
                       continue
@@ -123,6 +123,7 @@ jobs:
         run: |
           APK_SRC=$(ls android/app/build/outputs/apk/release/*.apk | head -n 1)
           VERSION_TAG="${GITHUB_REF_NAME:-v0.8.0}"
+          VERSION_TAG="${VERSION_TAG//\//-}"
           cp "$APK_SRC" "AGY-Tavern_${VERSION_TAG}_Android.apk"
           ls -lh "AGY-Tavern_${VERSION_TAG}_Android.apk"
 

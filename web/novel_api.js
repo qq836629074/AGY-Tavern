@@ -183,7 +183,12 @@ async function startDirectReadWorld(novelId, useLightLlm) {
       return;
     }
     const modeTag = res.mode === "light_llm" ? "10% 超轻预蒸 + 90% 边跑边蒸" : "0-Token 纯直读边跑边蒸";
-    const msg = `极速直读五件套就绪（${modeTag}）：全书 ${res.chapters_count} 章已切为 ${res.acts_count} 幕，已自动生成专属主角人设与原著文风预设！`;
+    const cov = res.coverage || {};
+    const readyCh = Number(cov.ready_chapters || res.chapters_count || 0);
+    const totalCh = Number(cov.total_chapters || readyCh || 0);
+    const actsN = Number(cov.act_count || res.acts_count || 0);
+    const covLabel = `已就绪 ${readyCh} 章 / 全书 ${totalCh} 章 · 覆盖至第 ${actsN} 幕`;
+    const msg = `极速直读五件套就绪（${modeTag}）：${covLabel}，已自动生成专属主角人设与原著文风预设！`;
     toast(`⚡ ${msg}`, 5000);
     const freshBox = document.getElementById("nvDistillBox");
     if (freshBox) {

@@ -1556,7 +1556,7 @@ def _build_stream_request(
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         if is_trial:
-            headers["X-AGY-Client"] = "AGY-Tavern/0.7.3"
+            headers["X-AGY-Client"] = "AGY-Tavern/0.8.0"
         base_low = base.lower()
         model_low = model.lower()
         is_glm = ("bigmodel.cn" in base_low) or ("z.ai" in base_low) or model_low.startswith("glm-")
@@ -2411,7 +2411,7 @@ def fetch_available_models(profile: dict[str, Any]) -> list[str]:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         if is_community_trial_profile(profile):
-            headers["X-AGY-Client"] = "AGY-Tavern/0.7.3"
+            headers["X-AGY-Client"] = "AGY-Tavern/0.8.0"
 
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:

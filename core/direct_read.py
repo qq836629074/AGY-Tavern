@@ -290,7 +290,7 @@ def _load_novel_chapters(root: Path, novel_id: str) -> tuple[dict[str, Any] | No
     if not manifest_path.is_file():
         return None, []
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
     except Exception:
         return None, []
 
@@ -312,18 +312,26 @@ def _load_novel_chapters(root: Path, novel_id: str) -> tuple[dict[str, Any] | No
     ch_dir_res = ch_dir.resolve()
     novel_dir_res = novel_dir.resolve()
     chapters: list[dict[str, Any]] = []
+    seen_indices: set[int] = set()
     total_chars = 0
-    for item in manifest.get("chapters") or []:
+    for seq, item in enumerate(manifest.get("chapters") or [], start=1):
         if not isinstance(item, dict):
             continue
         idx = _safe_int(item.get("index"), 0)
         if idx <= 0:
+            raw_cidx = item.get("chapter_index")
+            if raw_cidx is not None and raw_cidx != "":
+                idx = _safe_int(raw_cidx, -1) + 1
+        if idx <= 0:
+            idx = seq
+        if idx in seen_indices:
             continue
+        seen_indices.add(idx)
         fp = _resolve_chapter_file(ch_dir_res, novel_dir_res, item, idx)
         txt = ""
         if fp is not None and fp.is_file():
             try:
-                txt = fp.read_text(encoding="utf-8", errors="replace")
+                txt = fp.read_text(encoding="utf-8-sig", errors="replace")
             except OSError:
                 txt = ""
         total_chars += len(txt)
@@ -331,10 +339,11 @@ def _load_novel_chapters(root: Path, novel_id: str) -> tuple[dict[str, Any] | No
             {
                 "index": idx,
                 "title": str(item.get("title") or f"第{idx}章").strip(),
-                "chars": _safe_int(item.get("chars"), 0) or len(txt),
+                "chars": _safe_int(item.get("chars") or item.get("char_count"), 0) or len(txt),
                 "text": txt,
             }
         )
+    chapters.sort(key=lambda c: int(c["index"]))
     with _NOVEL_CHAPTER_CACHE_LOCK:
         _NOVEL_CHAPTER_INDEX_CACHE[cache_key] = (mtime_sig, total_chars, chapters)
         _NOVEL_CHAPTER_INDEX_CACHE.move_to_end(cache_key)
@@ -401,7 +410,10 @@ def build_fast_act_slices(
 
     for ch in chapters:
         c_len = _safe_int(ch.get("chars"), 0) or len(ch.get("text") or "")
-        if buf and (buf_chars + c_len > target or len(buf) >= max_ch):
+        c_idx = _safe_int(ch.get("index"), 0)
+        prev_idx = _safe_int(buf[-1].get("index"), 0) if buf else 0
+        has_gap = bool(buf and c_idx > 0 and prev_idx > 0 and c_idx > prev_idx + 1)
+        if buf and (has_gap or buf_chars + c_len > target or len(buf) >= max_ch):
             _flush()
             if has_cap and len(acts) >= act_cap:
                 break
@@ -412,6 +424,215 @@ def build_fast_act_slices(
     return acts
 
 
+def _take_contiguous_chapters(chapters: list[dict[str, Any]], start_index: int) -> list[dict[str, Any]]:
+    """Return the longest contiguous run of chapters starting at `start_index` (1-based)."""
+    by_idx: dict[int, dict[str, Any]] = {}
+    for ch in chapters:
+        idx = _safe_int(ch.get("index"), 0)
+        if idx > 0 and idx not in by_idx:
+            by_idx[idx] = ch
+    out: list[dict[str, Any]] = []
+    expected = max(1, int(start_index))
+    while expected in by_idx:
+        out.append(by_idx[expected])
+        expected += 1
+    return out
+
+
+def _sync_scenario_act_count_in_name(sc: dict[str, Any]) -> None:
+    """Keep trailing `（N幕）` / `(N幕)` suffix in scenario name aligned with actual act count."""
+    if not isinstance(sc, dict):
+        return
+    name = str(sc.get("name") or "")
+    acts = sc.get("acts") or []
+    if not name or not acts:
+        return
+    new_name = re.sub(r"([（(])\s*\d+\s*幕([）)])", lambda m: f"{m.group(1)}{len(acts)}幕{m.group(2)}", name)
+    if new_name != name:
+        sc["name"] = new_name
+
+
+def _extract_act_max_chapter(act: dict[str, Any]) -> int:
+    from .chapter_grounding import parse_act_chapter_range
+
+    best = 0
+    rng = parse_act_chapter_range(act)
+    if rng:
+        best = max(best, int(rng[1]))
+    for key in ("chapter_end", "end_chapter", "ch_end"):
+        val = _safe_int(act.get(key), 0)
+        if val > best:
+            best = val
+    raw_chs = act.get("chapters")
+    if isinstance(raw_chs, list):
+        for item in raw_chs:
+            if isinstance(item, dict):
+                v = _safe_int(item.get("index"), 0)
+                if v <= 0 and item.get("chapter_index") is not None:
+                    v = _safe_int(item.get("chapter_index"), -1) + 1
+            else:
+                v = _safe_int(item, 0)
+            if v > best:
+                best = v
+    return best
+
+
+def get_scenario_coverage(root: str | Path, sc: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Compute transparent chapter/act coverage metadata for direct-read & online-bridge scenarios."""
+    if not isinstance(sc, dict):
+        return None
+    nid = str(sc.get("source_novel_id") or sc.get("source_novel") or "").strip()
+    acts = [a for a in (sc.get("acts") or []) if isinstance(a, dict)]
+    if not nid and not sc.get("direct_read_mode"):
+        return None
+
+    root_path = Path(root)
+    manifest: dict[str, Any] | None = None
+    chapters: list[dict[str, Any]] = []
+    if nid:
+        manifest, chapters = _load_novel_chapters(root_path, nid)
+
+    ready_chapters = len(chapters)
+    is_online_bridge = bool(
+        nid.startswith("rdr_")
+        or (isinstance(manifest, dict) and (manifest.get("source_format") == "online_bridge" or manifest.get("book_id")))
+    )
+    book_id = str((manifest or {}).get("book_id") or "").strip()
+    total_chapters = max(
+        ready_chapters,
+        _safe_int((manifest or {}).get("total_book_chapters"), 0),
+        _safe_int((manifest or {}).get("chapter_count"), 0),
+    )
+
+    if is_online_bridge and book_id:
+        try:
+            from .reader_db import get_reader_db
+
+            db = get_reader_db(root_path)
+            bk = db.get_book(book_id)
+            if isinstance(bk, dict):
+                total_chapters = max(total_chapters, _safe_int(bk.get("total_chapters"), 0))
+            db_ch_rows = db.list_chapters(book_id) or []
+            total_chapters = max(total_chapters, len(db_ch_rows))
+        except Exception:
+            pass
+
+    max_act_ch = max((_extract_act_max_chapter(a) for a in acts), default=0)
+    sliced_until = max(_safe_int(sc.get("sliced_until_chapter"), 0), max_act_ch)
+    max_ready_idx = max((_safe_int(c.get("index"), 0) for c in chapters), default=0)
+    has_more_chapters = (sliced_until < max_ready_idx) or (total_chapters > ready_chapters)
+
+    return {
+        "novel_id": nid,
+        "ready_chapters": ready_chapters,
+        "total_chapters": max(total_chapters, ready_chapters),
+        "act_count": len(acts),
+        "sliced_until_chapter": sliced_until,
+        "is_online_bridge": is_online_bridge,
+        "book_id": book_id,
+        "has_more_chapters": has_more_chapters,
+        "has_more_acts": bool(sc.get("has_more_acts", False)) or has_more_chapters,
+        "extend_warning": str(sc.get("last_extend_error") or "").strip(),
+    }
+
+
+def append_free_continue_act(
+    store: Any,
+    scenario_id_or_dict: str | dict[str, Any],
+    *,
+    title: str = "",
+    goal: str = "",
+    hints: str = "",
+    location: str = "",
+    time: str = "",
+    activate: bool = True,
+    session: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Append a single AI free-continuation act without overwriting existing acts."""
+    is_str_input = isinstance(scenario_id_or_dict, str)
+    if is_str_input:
+        sc = store.get_scenario(str(scenario_id_or_dict).strip())
+    elif isinstance(scenario_id_or_dict, dict):
+        sc = scenario_id_or_dict
+    else:
+        raise ValueError("invalid scenario target")
+    if not isinstance(sc, dict):
+        raise ValueError("scenario not found")
+
+    acts = [a for a in (sc.get("acts") or []) if isinstance(a, dict)]
+    next_num = len(acts) + 1
+    used_ids = {str(a.get("id") or "") for a in acts if a.get("id")}
+    base_id = f"act_free_{next_num}"
+    aid = base_id
+    suffix = 2
+    while aid in used_ids:
+        aid = f"{base_id}_{suffix}"
+        suffix += 1
+
+    prev_title = str(acts[-1].get("title") or "").strip() if acts else ""
+    clean_title = str(title or "").strip() or f"自由续幕 · 第{next_num}幕"
+    clean_goal = str(goal or "").strip() or (
+        f"承接「{prev_title}」之后的余波，按玩家当前选择与蝴蝶效应自由演进下一阶段主线。"
+        if prev_title
+        else "基于当前世界状态与玩家意志自由展开新一阶段剧情。"
+    )
+    hint_parts = [str(hints or "").strip()]
+    if location and str(location).strip():
+        hint_parts.append(f"地点：{str(location).strip()}")
+    if time and str(time).strip():
+        hint_parts.append(f"时间：{str(time).strip()}")
+    clean_hints = " | ".join(p for p in hint_parts if p)
+
+    has_active = any(a.get("status") == "active" for a in acts)
+    status = "active" if (activate and not has_active) else "pending"
+
+    new_act: dict[str, Any] = {
+        "id": aid,
+        "title": clean_title,
+        "goal": clean_goal,
+        "hints": clean_hints,
+        "location": str(location or "").strip(),
+        "time": str(time or "").strip(),
+        "status": status,
+        "source": "ai_continue",
+        "free_continue": True,
+        "micro_distilled": True,
+    }
+    acts.append(new_act)
+    sc["acts"] = acts
+    _sync_scenario_act_count_in_name(sc)
+    sc["last_extend_source"] = "ai_continue"
+    sc["last_extend_error"] = ""
+
+    sc_id = str(sc.get("id") or (session.get("scenario_id") if isinstance(session, dict) else "") or "").strip()
+    if is_str_input:
+        if hasattr(store, "save_scenario"):
+            store.save_scenario(sc)
+    elif sc_id and hasattr(store, "get_scenario") and hasattr(store, "save_scenario"):
+        try:
+            with store._store_lock():
+                disk_sc = store.get_scenario(sc_id)
+                if isinstance(disk_sc, dict):
+                    disk_acts = [a for a in (disk_sc.get("acts") or []) if isinstance(a, dict)]
+                    if str(new_act["id"]) not in {str(a.get("id") or "") for a in disk_acts}:
+                        disk_acts.append(dict(new_act))
+                    disk_sc["acts"] = disk_acts
+                    _sync_scenario_act_count_in_name(disk_sc)
+                    store.save_scenario(disk_sc)
+        except Exception:
+            pass
+
+    if isinstance(session, dict) and session.get("id") and hasattr(store, "save_session"):
+        try:
+            if isinstance(session.get("scenario"), dict):
+                session["scenario"] = sc
+            store.save_session(session)
+        except Exception:
+            pass
+
+    return new_act
+
+
 def extend_direct_read_acts(
     store: Any,
     scenario_id_or_dict: str | dict[str, Any],
@@ -419,15 +640,16 @@ def extend_direct_read_acts(
     batch_size: int = 40,
     *,
     target_chars_per_act: int | None = None,
+    fetch_online: bool = True,
 ) -> list[dict[str, Any]]:
     """Lazily slice and append the next batch of acts for long Direct-Read novels.
 
     Supports either a scenario ID string or an in-memory scenario dict (e.g. `session['scenario']`).
+    For online-bridge novels (`rdr_*`), automatically pulls subsequent cached (or lazily fetched)
+    chapters from `reader.db` into `data/novels/rdr_*` before slicing new acts.
     Updates `acts`, `sliced_until_chapter`, and `has_more_acts`, persists to disk, and returns
     only the newly appended act list.
     """
-    from .chapter_grounding import parse_act_chapter_range
-
     is_str_input = isinstance(scenario_id_or_dict, str)
     if is_str_input:
         sc = store.get_scenario(str(scenario_id_or_dict).strip())
@@ -435,28 +657,78 @@ def extend_direct_read_acts(
         sc = scenario_id_or_dict
     else:
         return []
+    if not isinstance(sc, dict):
+        return []
 
     nid = str(novel_id or sc.get("source_novel_id") or sc.get("source_novel") or "").strip()
     if not nid:
         return []
 
-    _, chapters = _load_novel_chapters(store.root, nid)
-    if not chapters:
-        sc["has_more_acts"] = False
-        return []
-
+    manifest, chapters = _load_novel_chapters(store.root, nid)
     existing_acts = [a for a in (sc.get("acts") or []) if isinstance(a, dict)]
-    max_act_ch = max(
-        (rng[1] for a in existing_acts for rng in [parse_act_chapter_range(a)] if rng),
-        default=0,
-    )
+    max_act_ch = max((_extract_act_max_chapter(a) for a in existing_acts), default=0)
     cur_max_ch = max(_safe_int(sc.get("sliced_until_chapter"), 0), max_act_ch)
     max_novel_ch = max((_safe_int(c.get("index"), 0) for c in chapters), default=0)
+    next_expected_ch = cur_max_ch + 1
+    remaining = _take_contiguous_chapters(chapters, next_expected_ch)
+    has_gap_ahead = bool(not remaining and any(_safe_int(c.get("index"), 0) > cur_max_ch for c in chapters))
 
-    remaining = [c for c in chapters if _safe_int(c.get("index"), 0) > cur_max_ch]
-    if not remaining:
-        sc["sliced_until_chapter"] = max(cur_max_ch, max_novel_ch)
+    extend_source = "novel"
+    bridge_warning = ""
+    total_book_chapters = max(
+        len(chapters),
+        _safe_int((manifest or {}).get("total_book_chapters"), 0),
+    )
+
+    is_online_bridge = bool(
+        nid.startswith("rdr_")
+        or (isinstance(manifest, dict) and (manifest.get("source_format") == "online_bridge" or manifest.get("book_id")))
+    )
+    if not remaining and is_online_bridge:
+        try:
+            from .reader_bridge import extend_online_bridge_novel
+            from .reader_db import get_reader_db
+
+            db = get_reader_db(store.root)
+            br_res = extend_online_bridge_novel(
+                store.root,
+                db,
+                nid,
+                after_one_based_index=cur_max_ch,
+                batch_chapters=max(35, _safe_int(batch_size, 40)),
+                fetch_online=fetch_online,
+            )
+            total_book_chapters = max(total_book_chapters, _safe_int(br_res.get("total_book_chapters"), 0))
+            if br_res.get("warning"):
+                bridge_warning = str(br_res["warning"])
+            if _safe_int(br_res.get("added_chapters"), 0) > 0:
+                extend_source = str(br_res.get("source") or "online_cache")
+                manifest, chapters = _load_novel_chapters(store.root, nid)
+                max_novel_ch = max((_safe_int(c.get("index"), 0) for c in chapters), default=0)
+                remaining = _take_contiguous_chapters(chapters, next_expected_ch)
+                has_gap_ahead = bool(not remaining and any(_safe_int(c.get("index"), 0) > cur_max_ch for c in chapters))
+        except Exception as exc:
+            bridge_warning = f"书源章节续补异常：{exc}"
+
+    if not chapters:
         sc["has_more_acts"] = False
+        sc["last_extend_error"] = bridge_warning or "未找到关联原著章节文件"
+        return []
+
+    if not remaining:
+        # Never jump sliced_until_chapter across a missing chapter gap!
+        sc["sliced_until_chapter"] = cur_max_ch
+        still_more = bool(has_gap_ahead or (is_online_bridge and total_book_chapters > cur_max_ch))
+        sc["has_more_acts"] = still_more
+        if bridge_warning:
+            sc["last_extend_error"] = bridge_warning
+        elif has_gap_ahead or (is_online_bridge and total_book_chapters > cur_max_ch):
+            sc["last_extend_error"] = (
+                f"第 {next_expected_ch} 章尚未缓存（当前连续就绪至第 {cur_max_ch} 章），"
+                "请先在阅读器离线缓存后续章节，或点击「✦ AI续写」自由推进"
+            )
+        else:
+            sc["last_extend_error"] = ""
         if is_str_input and hasattr(store, "save_scenario"):
             store.save_scenario(sc)
         return []
@@ -472,7 +744,7 @@ def extend_direct_read_acts(
     )
     if not new_acts:
         sc["sliced_until_chapter"] = max(cur_max_ch, max_novel_ch)
-        sc["has_more_acts"] = False
+        sc["has_more_acts"] = bool(is_online_bridge and total_book_chapters > len(chapters))
         return []
 
     used_ids = {str(a.get("id") or "") for a in existing_acts if a.get("id")}
@@ -491,12 +763,12 @@ def extend_direct_read_acts(
 
     existing_acts.extend(new_acts)
     sc["acts"] = existing_acts
-    new_max_ch = max(
-        (rng[1] for a in new_acts for rng in [parse_act_chapter_range(a)] if rng),
-        default=cur_max_ch,
-    )
+    _sync_scenario_act_count_in_name(sc)
+    new_max_ch = max((_extract_act_max_chapter(a) for a in new_acts), default=cur_max_ch)
     sc["sliced_until_chapter"] = new_max_ch
-    sc["has_more_acts"] = new_max_ch < max_novel_ch
+    sc["has_more_acts"] = (new_max_ch < max_novel_ch) or bool(is_online_bridge and total_book_chapters > new_max_ch)
+    sc["last_extend_source"] = extend_source
+    sc["last_extend_error"] = ""
 
     # Persist back to disk scenario file without dropping existing statuses on live session dict
     if is_str_input:
@@ -515,6 +787,7 @@ def extend_direct_read_acts(
                             if str(na.get("id") or "") not in disk_ids:
                                 disk_acts.append(dict(na))
                         disk_sc["acts"] = disk_acts
+                        _sync_scenario_act_count_in_name(disk_sc)
                         disk_sc["sliced_until_chapter"] = sc["sliced_until_chapter"]
                         disk_sc["has_more_acts"] = sc["has_more_acts"]
                         store.save_scenario(disk_sc)
@@ -777,7 +1050,9 @@ def create_direct_read_world(
         (rng[1] for a in acts for rng in [parse_act_chapter_range(a)] if rng),
         default=_safe_int(target_ch_obj.get("index"), 1),
     )
-    has_more_acts = sliced_until_ch < max_novel_ch
+    total_book_ch = max(len(chapters), _safe_int((manifest or {}).get("total_book_chapters"), 0))
+    is_bridge_src = bool(novel_id.startswith("rdr_") or (manifest or {}).get("source_format") == "online_bridge")
+    has_more_acts = (sliced_until_ch < max_novel_ch) or (is_bridge_src and total_book_ch > len(chapters))
     if req_start_ch > 1 and not str(start_act_obj.get("opening") or "").strip():
         raw_open = str(target_ch_obj.get("text") or "").strip()
         start_act_obj["opening"] = (
@@ -1041,15 +1316,18 @@ def create_direct_read_world(
         "acts": acts,
     }
     store.save_scenario(scenario)
+    coverage = get_scenario_coverage(store.root, scenario)
 
     result: dict[str, Any] = {
         "novel_id": novel_id,
         "title": title,
         "mode": "agy_light" if (build_agy_prompt and not llm_used) else ("light_llm" if llm_used else "zero_token"),
         "chapters_count": len(chapters),
+        "total_book_chapters": (coverage or {}).get("total_chapters", len(chapters)),
         "acts_count": len(acts),
         "sliced_until_chapter": sliced_until_ch,
         "has_more_acts": has_more_acts,
+        "coverage": coverage,
         "start_chapter": _safe_int(target_ch_obj.get("index"), 1),
         "start_act": start_act_id,
         "top_names": top_names[:10],

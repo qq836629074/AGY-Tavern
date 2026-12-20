@@ -145,6 +145,9 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         mode = str(data.get("mode") or "fast").strip()
         if mode not in ("fast", "distill"):
             mode = "fast"
+        cache_strategy = str(data.get("cache_strategy") or "fast").strip().lower()
+        if cache_strategy not in ("fast", "full", "all_cached"):
+            cache_strategy = "fast"
         butterfly_wish = str(data.get("butterfly_wish") or "").strip()
         persona_id = str(data.get("persona_id") or "").strip() or None
         preset_id = str(data.get("preset_id") or "").strip() or None
@@ -169,6 +172,7 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             protagonist_name=protagonist_name,
             player_role=player_role,
             mode=mode,
+            cache_strategy=cache_strategy,
             butterfly_wish=combined_wish,
         )
         res_dict = dict(result) if isinstance(result, dict) else {"result": result}

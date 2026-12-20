@@ -1317,8 +1317,30 @@ function renderInspector(opts = {}) {
     const grNovel = sess.chapter_grounding_novel || "";
     const grLevel = sess.chapter_grounding || "full";
     const syncAvail = Number(sess.scenario_sync_available || 0);
+    const cov = sess.scenario_coverage || null;
+    const allActsDone = acts.length > 0 && acts.every(a => a.status === "done");
+    const hasSourceNovel = Boolean(sc.source_novel_id || sc.source_novel || sc.direct_read_mode || grNovel);
+    const covReady = cov ? Number(cov.ready_chapters || 0) : 0;
+    const covTotal = cov ? Number(cov.total_chapters || covReady || 0) : 0;
+    const covActs = cov ? Number(cov.act_count || acts.length) : acts.length;
+    const covWarn = String((cov && cov.extend_warning) || sc.last_extend_error || "").trim();
+    const canExtendNovel = Boolean(cov ? (cov.has_more_chapters || cov.has_more_acts) : (hasSourceNovel && sc.has_more_acts !== false));
+    const extendBtnLabel = canExtendNovel
+      ? "＋ 续建下一幕（切出后续章节）"
+      : "＋ 续建下一幕（AI 自由续写）";
     return `
       <h3 style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;"><span>📜 当前剧本：${esc(sc.name)}</span>${typeof renderPrefetchPillHtml === "function" ? renderPrefetchPillHtml(sess) : ""}</h3>
+      ${cov && (covReady > 0 || covTotal > 0) ? `
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;padding:5px 8px;border-radius:8px;background:rgba(155,135,245,0.06);border:1px solid var(--border);font-size:11.5px;color:var(--text-muted);" title="当前剧本已物化载入的原著章节覆盖范围">
+          <span>📚 已就绪 <strong style="color:var(--text);">${covReady}</strong> 章 / 全书 <strong style="color:var(--text);">${covTotal}</strong> 章 · 覆盖至第 <strong style="color:var(--text);">${covActs}</strong> 幕</span>
+          ${cov.is_online_bridge ? `<span class="tag accent" style="font-size:10px;padding:1px 6px;white-space:nowrap;flex-shrink:0;">书源联动</span>` : ""}
+        </div>
+      ` : ""}
+      ${covWarn ? `
+        <div style="margin-bottom:8px;padding:6px 8px;border-radius:8px;background:rgba(242,180,92,0.12);border:1px solid rgba(242,180,92,0.45);font-size:11.5px;color:var(--gold);line-height:1.45;">
+          ⚠️ 续幕提示：${esc(covWarn)}
+        </div>
+      ` : ""}
       ${grNovel ? `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;padding:5px 8px;border-radius:8px;background:rgba(155,135,245,0.08);border:1px solid var(--border);font-size:11.5px;">
           <span title="每进入新幕的首轮一次性载入当前幕原著正文，同幕后续轮次自动走前缀缓存不重复计费" style="color:var(--text-muted);white-space:nowrap;flex-shrink:0;">📖 原著细节</span>
@@ -1352,11 +1374,12 @@ function renderInspector(opts = {}) {
             : (a.status === "done" ? "opacity:0.65;text-decoration:line-through;color:var(--text-muted);" : "color:var(--text-muted);");
           const canMicro = a.status === "active" && Boolean(sc.direct_read_mode || grNovel);
           const isMicro = Boolean(a.micro_distilled);
+          const isAiCont = Boolean(a.free_continue || a.source === "ai_continue");
           const beats = Array.isArray(a.key_beats) ? a.key_beats.filter(Boolean) : [];
           return `
             <div style="padding:5px 7px;border-radius:7px;font-size:11.5px;${stStyle}">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;">
-                <strong>${stIcon} ${esc(a.title)}${isMicro ? ` <span style="font-size:10px;color:var(--green);font-weight:normal;">✨已微蒸</span>` : ""}</strong>
+                <strong>${stIcon} ${esc(a.title)}${isAiCont ? ` <span style="font-size:10px;color:var(--accent);font-weight:normal;">✦AI续写</span>` : ""}${isMicro ? ` <span style="font-size:10px;color:var(--green);font-weight:normal;">✨已微蒸</span>` : ""}</strong>
                 ${canMicro ? `<button class="btn sm" style="padding:1px 6px;font-size:10.5px;flex-shrink:0;" title="${isMicro ? "重新按最新蝴蝶效应微蒸馏本幕" : "一键微蒸馏本幕并增量更新世界书"}" onclick="if(typeof microDistillCurrentAct==='function') microDistillCurrentAct(${isMicro}, {actId:'${escJs(a.id || "")}'})">${isMicro ? "🔄 重蒸" : "✨ 微蒸"}</button>` : ""}
               </div>
               ${a.status === "active" && a.goal ? `<div style="font-size:11px;color:var(--text-body);margin-top:2px;">目标：${esc(a.goal)}</div>` : ""}
@@ -1364,6 +1387,10 @@ function renderInspector(opts = {}) {
             </div>
           `;
         }).join("")}
+      </div>
+      <div style="display:flex;gap:6px;margin-top:8px;">
+        <button type="button" class="btn sm ${allActsDone ? "primary" : ""}" style="flex:1;font-size:11.5px;" onclick="extendScenarioNextAct('auto', this)">${extendBtnLabel}</button>
+        ${canExtendNovel ? `<button type="button" class="btn sm" style="font-size:11px;flex-shrink:0;" title="不依赖原著后续章节，由 AI 基于当前剧情自由续建 1 幕" onclick="extendScenarioNextAct('ai', this)">✦ AI续写</button>` : ""}
       </div>
     `;
   })() : "";
@@ -2966,6 +2993,45 @@ async function syncSessionScenarioActs() {
   const res = await api("/api/session/scenario/sync", {});
   toast(`🔄 已无损同步新增的 ${res.added_acts} 幕剧本（当前共 ${res.total_acts} 幕，原有进度完整保留）！`);
   await refresh(true);
+}
+
+async function extendScenarioNextAct(mode = "auto", btnEl = null) {
+  const sid = DATA && DATA.active_session ? DATA.active_session.id : "";
+  if (!sid) {
+    toast("当前未进入剧本会话");
+    return;
+  }
+  const prevText = btnEl ? btnEl.textContent : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = mode === "ai" ? "⏳ AI 续建中…" : "⏳ 续建下一幕…";
+  }
+  try {
+    const res = await api("/api/session/extend_act", {
+      session_id: sid,
+      mode: mode || "auto",
+    });
+    if (res && res.ok) {
+      const msg = res.message
+        || (res.source === "ai_continue"
+          ? `✦ 已由 AI 自由续建新幕：${(res.active_act && res.active_act.title) || "自由续幕"}`
+          : `📚 已续切 ${Number(res.added_count || 1)} 幕新剧情`);
+      toast(msg);
+      if (res.warning) {
+        toast(`⚠️ ${res.warning}`);
+      }
+      await refresh(true);
+    } else {
+      toast(`⚠️ ${(res && (res.error || res.warning)) || "暂无可续建的新幕"}`);
+    }
+  } catch (err) {
+    toast(`续建失败：${err.message || err}`);
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = prevText;
+    }
+  }
 }
 
 async function toggleSessionLore(bid, checked) {

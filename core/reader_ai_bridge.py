@@ -16,7 +16,9 @@ from core.direct_read import create_direct_read_world
 from core.reader_bridge import (
     collect_read_chapters_text,
     ensure_chapter_window,
+    materialize_cached_chapters_as_novel,
     materialize_window_as_novel,
+    start_background_cache_ahead,
 )
 from core.reader_db import ReaderDB, now_ms
 
@@ -133,6 +135,7 @@ def transmigrate_from_chapter(
     protagonist_name: str = "",
     player_role: str = "",
     mode: str = "fast",
+    cache_strategy: str = "fast",
     butterfly_wish: str = "",
     llm_call: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
@@ -142,7 +145,27 @@ def transmigrate_from_chapter(
     any static `system_prompt`; it is emitted in `dynamic_injection`.
     """
     root = _resolve_root(store)
-    mat = materialize_window_as_novel(root, db, book_id, chapter_index, back=3, forward=10)
+    eff_strategy = str(cache_strategy or "fast").strip().lower()
+    if eff_strategy not in {"fast", "full", "all_cached"}:
+        eff_strategy = "fast"
+
+    if eff_strategy == "all_cached":
+        mat = materialize_cached_chapters_as_novel(
+            root, db, book_id, center_index=chapter_index, ensure_center_window=False
+        )
+    elif eff_strategy == "full":
+        mat = materialize_cached_chapters_as_novel(
+            root, db, book_id, center_index=chapter_index, ensure_center_window=True, back=5, forward=30
+        )
+    else:
+        mat = materialize_window_as_novel(
+            root, db, book_id, chapter_index, back=5, forward=30, include_all_cached=True
+        )
+        # Kick off low-concurrency background cache-ahead for subsequent online chapters
+        try:
+            start_background_cache_ahead(root, book_id, int(chapter_index) + 31, count=30)
+        except Exception:
+            pass
     novel_id = mat["novel_id"]
 
     chapters = collect_read_chapters_text(

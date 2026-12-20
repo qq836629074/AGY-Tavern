@@ -679,7 +679,8 @@
 
   function countJsonSourcesPreview(rawText) {
     try {
-      const parsed = JSON.parse(rawText);
+      const cleaned = String(rawText == null ? "" : rawText).replace(/^\uFEFF/, "");
+      const parsed = JSON.parse(cleaned);
       if (Array.isArray(parsed)) return parsed.filter((x) => x && typeof x === "object").length;
       if (parsed && typeof parsed === "object") return 1;
       return 0;
@@ -1158,7 +1159,7 @@
             }
           };
 
-          body.append(statsBar, optBar, batchBar, stateFilterBar, qInput, listWrap);
+          body.append(...[statsBar, optBar, batchBar, stateFilterBar, qInput, listWrap].filter(Boolean));
           drawList();
           return;
         }

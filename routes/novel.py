@@ -503,6 +503,152 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         handler._send_json({"ok": True, **res})
         return True
 
+    if path == "/api/session/extend_act":
+        from core.direct_read import (
+            append_free_continue_act,
+            extend_direct_read_acts,
+            get_scenario_coverage,
+        )
+
+        sid = str(body.get("session_id") or "").strip() or None
+        mode = str(body.get("mode") or "auto").strip().lower()
+        if mode not in ("auto", "novel", "ai"):
+            mode = "auto"
+
+        try:
+            sess = store.get_session(sid) if sid else (store.get_session() if store.get_config().get("active_session") else None)
+        except Exception:
+            sess = None
+        if not isinstance(sess, dict):
+            handler._send_json({"ok": False, "error": "未找到目标会话"}, 404)
+            return True
+        sc = sess.get("scenario")
+        if not isinstance(sc, dict):
+            handler._send_json({"ok": False, "error": "当前会话未挂载剧本"}, 400)
+            return True
+
+        acts = sc.get("acts") or []
+        nid = str(sc.get("source_novel_id") or sc.get("source_novel") or "").strip()
+        new_acts: list[dict[str, Any]] = []
+        source_used = ""
+        warning_msg = ""
+
+        if mode in ("auto", "novel") and nid:
+            try:
+                new_acts = extend_direct_read_acts(
+                    store,
+                    sc,
+                    nid,
+                    batch_size=int(body.get("batch_size") or 40),
+                )
+                source_used = str(sc.get("last_extend_source") or "novel")
+                warning_msg = str(sc.get("last_extend_error") or "").strip()
+            except Exception as exc:
+                warning_msg = f"续切原著章节失败：{exc}"
+                sc["last_extend_error"] = warning_msg
+
+        if new_acts:
+            acts = sc.get("acts") or acts
+            cur_act = next((a for a in acts if a.get("status") == "active"), None)
+            if cur_act is None:
+                for a in acts:
+                    if a.get("status") == "pending":
+                        a["status"] = "active"
+                        cur_act = a
+                        break
+            store.save_session(sess)
+            cov = get_scenario_coverage(store.root, sc)
+            src_label = "书源缓存" if source_used.startswith("online") else "后续章节"
+            handler._send_json(
+                {
+                    "ok": True,
+                    "source": source_used or "novel",
+                    "added_count": len(new_acts),
+                    "new_acts": new_acts,
+                    "active_act": cur_act,
+                    "coverage": cov,
+                    "warning": warning_msg,
+                    "message": f"📚 已从{src_label}续切 {len(new_acts)} 幕新剧情",
+                }
+            )
+            return True
+
+        if mode == "novel":
+            store.save_session(sess)
+            cov = get_scenario_coverage(store.root, sc)
+            handler._send_json(
+                {
+                    "ok": False,
+                    "source": "none",
+                    "added_count": 0,
+                    "coverage": cov,
+                    "warning": warning_msg,
+                    "error": warning_msg or "没有更多可切的本地或已缓存章节",
+                }
+            )
+            return True
+
+        # Fall back to AI free-continuation act (or explicit mode == "ai")
+        ai_title = str(body.get("title") or "").strip()
+        ai_goal = str(body.get("goal") or "").strip()
+        ai_hints = str(body.get("hints") or "").strip()
+        ai_loc = str(body.get("location") or "").strip()
+        ai_time = str(body.get("time") or "").strip()
+
+        # Optional lightweight LLM draft if caller didn't supply title/goal and API profile exists
+        if not ai_title and not ai_goal and bool(body.get("use_llm", False)):
+            try:
+                from core.llm_api import LLMApiManager, stream_llm_completion
+                from core.direct_read import extract_json_object
+
+                api_mgr = LLMApiManager(store)
+                profile = api_mgr.resolve_role_client("extractor")
+                if profile:
+                    last_act = acts[-1] if acts else {}
+                    mem_sum = str(sess.get("memory_summary") or "")[:500]
+                    usr_p = (
+                        f"剧本：《{sc.get('name', '')}》\n"
+                        f"上一幕：{last_act.get('title', '')}（目标：{last_act.get('goal', '')}）\n"
+                        f"近期剧情摘要：{mem_sum or '无'}\n"
+                        '请为下一阶段自由演进设计1幕精简 JSON：{"title":"幕标题","goal":"核心目标(30-70字)","hints":"推进提示(20-50字)"}'
+                    )
+                    run_p = dict(profile)
+                    run_p["max_tokens"] = 400
+                    run_p["temperature"] = 0.6
+                    raw = "".join(stream_llm_completion(run_p, "你是简洁的互动剧本策划，只输出JSON。", [{"role": "user", "content": usr_p}]))
+                    parsed = extract_json_object(raw)
+                    ai_title = str(parsed.get("title") or "").strip()
+                    ai_goal = str(parsed.get("goal") or "").strip()
+                    ai_hints = str(parsed.get("hints") or "").strip()
+            except Exception:
+                pass
+
+        new_act = append_free_continue_act(
+            store,
+            sc,
+            title=ai_title,
+            goal=ai_goal,
+            hints=ai_hints,
+            location=ai_loc,
+            time=ai_time,
+            activate=True,
+            session=sess,
+        )
+        cov = get_scenario_coverage(store.root, sc)
+        handler._send_json(
+            {
+                "ok": True,
+                "source": "ai_continue",
+                "added_count": 1,
+                "new_acts": [new_act],
+                "active_act": new_act,
+                "coverage": cov,
+                "warning": warning_msg,
+                "message": f"✦ 已自由续建新幕：{new_act['title']}",
+            }
+        )
+        return True
+
     if path == "/api/llm/novel_distill_stream":
         handler._handle_llm_novel_distill_stream(body)
         return True

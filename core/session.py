@@ -2473,22 +2473,25 @@ class TavernStore:
                     custom_map[clk["label"]] = f"{clk['current']}{clk.get('unit', '')}"
                     new_state["custom"] = custom_map
             cur_act = next((a for a in acts if a.get("status") == "active"), None)
-            # Lazy-extend direct-read / workshop-prefetch novel acts when advancing to the 2nd-to-last or last act
+            extend_warning = ""
+            # Lazy-extend direct-read / workshop-prefetch / online-bridge novel acts when advancing
+            # to the 2nd-to-last or last act, OR whenever all current acts have just been cleared.
+            src_novel_ref = str(sc.get("source_novel_id") or sc.get("source_novel") or "").strip()
             if (
-                (bool(sc.get("direct_read_mode")) or bool(sc.get("workshop_prefetch_enabled")))
-                and (sc.get("source_novel_id") or sc.get("source_novel"))
+                (bool(sc.get("direct_read_mode")) or bool(sc.get("workshop_prefetch_enabled")) or src_novel_ref.startswith("rdr_"))
+                and src_novel_ref
                 and acts
-                and sc.get("has_more_acts", True)
+                and (sc.get("has_more_acts", True) or cur_act is None)
             ):
                 active_idx = next((i for i, a in enumerate(acts) if a.get("status") == "active"), len(acts) - 1)
-                if active_idx >= max(0, len(acts) - 2):
+                if cur_act is None or active_idx >= max(0, len(acts) - 2):
                     try:
                         from .direct_read import extend_direct_read_acts
 
                         ext_res = extend_direct_read_acts(
                             self,
                             sc,
-                            str(sc.get("source_novel_id") or sc.get("source_novel") or ""),
+                            src_novel_ref,
                             batch_size=40,
                         )
                         if isinstance(ext_res, list) and ext_res:
@@ -2501,8 +2504,46 @@ class TavernStore:
                                             a["status"] = "active"
                                             cur_act = a
                                             break
-                    except Exception:
-                        pass
+                        elif sc.get("last_extend_error"):
+                            extend_warning = str(sc.get("last_extend_error") or "").strip()
+                    except Exception as exc:
+                        extend_warning = f"自动续幕异常：{exc}"
+                        sc["last_extend_error"] = extend_warning
+                        _logger.warning(
+                            "Auto-extend direct_read acts failed for scenario=%s novel=%s: %s",
+                            sc.get("id") or session.get("scenario_id"),
+                            src_novel_ref,
+                            exc,
+                        )
+            # If all existing acts are done and the story continues advancing (just cleared last act,
+            # or user/director keeps playing after completion), automatically create & activate an AI free-continue act.
+            if cur_act is None and acts and all(a.get("status") == "done" for a in acts):
+                allow_auto_free = bool(sc.get("allow_free_continue", True))
+                if allow_auto_free and (cleared_act is not None or bool(act_next) or bool(act_done) or bool(str(assistant_reply or "").strip())):
+                    try:
+                        from .direct_read import append_free_continue_act
+
+                        free_goal = ""
+                        if summary_update and str(summary_update).strip():
+                            free_goal = f"承接近期剧情进展：{str(summary_update).strip()[:140]}"
+                        elif cleared_act and cleared_act.get("title"):
+                            free_goal = f"承接「{cleared_act.get('title')}」收束后的局势，按当前蝴蝶效应自由演进。"
+                        free_act = append_free_continue_act(
+                            self,
+                            sc,
+                            goal=free_goal,
+                            hints=str(chapter_note or "").strip()[:120],
+                            location=str(new_state.get("location") or "").strip(),
+                            time=str(new_state.get("time") or "").strip(),
+                            activate=True,
+                        )
+                        acts = sc.get("acts") or acts
+                        cur_act = free_act
+                    except Exception as exc:
+                        _logger.warning("Auto-append AI free-continue act failed: %s", exc)
+                        if not extend_warning:
+                            extend_warning = f"自动自由续幕失败：{exc}"
+                            sc["last_extend_error"] = extend_warning
             if cleared_act is not None and cur_act is not None:
                 next_idx = next((i for i, a in enumerate(acts) if a is cur_act), -1)
                 if next_idx >= 0:
@@ -2560,6 +2601,7 @@ class TavernStore:
                 "active_act": cur_act["title"] if cur_act else "全章完结",
                 "clock": sc.get("clock"),
                 "act_clear": act_clear_snapshot,
+                "extend_warning": extend_warning,
             }
 
         if chapter_note:
