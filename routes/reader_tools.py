@@ -79,29 +79,17 @@ def _get_circuit_status() -> tuple[bool, float]:
 
 
 def _load_full_text_for_book(db: Any, book_id: str) -> str:
-    """Reconstruct full text for a local book from its chapters table."""
-    if not book_id:
+    """Reconstruct full text for a local book from cached chapter files."""
+    if not book_id or not hasattr(db, "list_chapters"):
         return ""
-    conn = getattr(db, "conn", None)
-    if conn is None:
-        return ""
-    rows = conn.execute(
-        "SELECT title, content FROM book_chapters WHERE book_id = ? ORDER BY chapter_index ASC",
-        (book_id,),
-    ).fetchall()
+    chapters = db.list_chapters(book_id)
     parts: list[str] = []
-    for row in rows:
-        title = ""
-        content = ""
-        if isinstance(row, dict):
-            title = str(row.get("title") or "").strip()
-            content = str(row.get("content") or "")
-        elif hasattr(row, "keys"):
-            title = str(row["title"] or "").strip()
-            content = str(row["content"] or "")
-        else:
-            title = str(row[0] or "").strip()
-            content = str(row[1] or "")
+    for ch in chapters:
+        idx = int(ch.get("chapter_index", 0) or 0)
+        title = str(ch.get("title") or "").strip()
+        content = str(db.get_chapter_content(book_id, idx) or "")
+        if not content:
+            continue
         if title and not content.lstrip().startswith(title):
             parts.append(f"{title}\n{content}")
         else:
@@ -126,7 +114,7 @@ def _lookup_book_source(db: Any, source_url: str) -> dict[str, Any] | None:
     if conn is None:
         return None
     row = conn.execute(
-        "SELECT raw_json FROM book_sources WHERE book_source_url = ? LIMIT 1",
+        "SELECT raw_json FROM book_sources WHERE source_url = ? AND deleted_at IS NULL LIMIT 1",
         (source_url,),
     ).fetchone()
     if not row:

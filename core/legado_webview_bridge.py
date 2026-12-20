@@ -185,7 +185,7 @@ class WebViewBridge:
         timeout_sec: float = 12.0,
         cookie_jar: Any = None,
         source_url: str = "",
-        allow_fake_ip: bool = False,
+        allow_fake_ip: bool = True,
     ) -> WebViewResult:
         target_url = validate_public_url(url, allow_fake_ip=allow_fake_ip)
         deadline = time.monotonic() + max(1.0, float(timeout_sec))

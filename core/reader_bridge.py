@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from core.legado_engine import LegadoEngine
 from core.reader_db import ReaderDB, now_ms
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 _SLUG_RE = re.compile(r"[^a-zA-Z0-9_-]+")
 
@@ -46,14 +51,25 @@ def _read_local_chapter_file(novel_dir: Path, chapter_index: int) -> str | None:
         try:
             manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
             chapters = manifest.get("chapters") or []
-            if isinstance(chapters, list) and 0 <= chapter_index < len(chapters):
-                entry = chapters[chapter_index]
+            if isinstance(chapters, list):
+                entry = next(
+                    (
+                        item
+                        for item in chapters
+                        if isinstance(item, dict)
+                        and (
+                            item.get("chapter_index") == chapter_index
+                            or item.get("index") == chapter_index + 1
+                        )
+                    ),
+                    chapters[chapter_index] if 0 <= chapter_index < len(chapters) else None,
+                )
                 if isinstance(entry, dict):
                     rel = entry.get("file") or entry.get("path")
                     if rel:
-                        p = novel_dir / str(rel)
-                        if p.is_file():
-                            return p.read_text(encoding="utf-8", errors="replace")
+                        for p in (novel_dir / "chapters" / str(rel), novel_dir / str(rel)):
+                            if p.is_file():
+                                return p.read_text(encoding="utf-8", errors="replace")
         except (OSError, ValueError, TypeError):
             pass
     return None
@@ -222,7 +238,7 @@ def materialize_window_as_novel(
     root_path = _normalize_root(root)
     book = db.get_book(book_id) or {"book_id": book_id}
     existing_local_id = str(book.get("local_novel_id") or "").strip()
-    if existing_local_id:
+    if existing_local_id and not existing_local_id.startswith("rdr_"):
         existing_dir = _novels_dir(root_path) / existing_local_id
         manifest_path = existing_dir / "manifest.json"
         if manifest_path.is_file():
@@ -251,32 +267,55 @@ def materialize_window_as_novel(
     novel_id = f"rdr_{_slugify(book_id)}"
     novel_dir = _novels_dir(root_path) / novel_id
     novel_dir.mkdir(parents=True, exist_ok=True)
+    ch_dir = novel_dir / "chapters"
+    ch_dir.mkdir(parents=True, exist_ok=True)
 
     manifest_chapters: list[dict[str, Any]] = []
+    total_chars = 0
     for ch in window["chapters"]:
         idx = int(ch["chapter_index"])
-        title = str(ch["title"] or f"第{idx + 1}章")
+        one_based_idx = idx + 1
+        title = str(ch["title"] or f"第{one_based_idx}章")
         content = str(ch["content"] or "")
-        filename = f"ch_{idx:04d}.txt"
-        (novel_dir / filename).write_text(content, encoding="utf-8")
+        filename = f"ch_{one_based_idx:04d}.txt"
+        (ch_dir / filename).write_text(content, encoding="utf-8")
+        # Also keep legacy root-level ch_XXXX.txt filename compatibility if read directly
+        ch_chars = len(content)
+        total_chars += ch_chars
+        preview = re.sub(r"\s+", " ", content[:120]).strip()
         manifest_chapters.append(
             {
+                "index": one_based_idx,
                 "chapter_index": idx,
                 "title": title,
                 "file": filename,
-                "char_count": len(content),
+                "chars": ch_chars,
+                "char_count": ch_chars,
+                "est_tokens": int(ch_chars * 0.72),
+                "preview": preview,
             }
         )
 
+    iso_now = _now_iso()
+    title_str = str(book.get("title") or book.get("name") or novel_id)
     manifest = {
+        "id": novel_id,
         "novel_id": novel_id,
         "book_id": book_id,
-        "title": str(book.get("title") or book.get("name") or novel_id),
+        "title": title_str,
         "author": str(book.get("author") or ""),
+        "filename": f"{title_str}.txt",
+        "source_format": "online_bridge",
+        "hidden_in_shelf": True,
+        "encoding": "utf-8",
+        "chapter_count": len(manifest_chapters),
+        "total_chars": total_chars,
+        "est_tokens": int(total_chars * 0.72),
         "window_start": window["window_start"],
         "window_end": window["window_end"],
         "chapters": manifest_chapters,
-        "updated_at": now_ms(),
+        "created_at": iso_now,
+        "updated_at": iso_now,
     }
     (novel_dir / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2),

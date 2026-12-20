@@ -35,6 +35,12 @@ if _VENDOR_DIR.is_dir() and str(_VENDOR_DIR) not in sys.path:
     sys.path.insert(1, str(_VENDOR_DIR))
 WEB_DIR = ROOT / "web"
 
+# Explicitly register standard web MIME types so corrupted Windows registry entries
+# (e.g. .js mapped to text/plain) never break browser script execution.
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("application/javascript", ".mjs")
+mimetypes.add_type("text/css", ".css")
+
 
 def _compute_instance_id() -> str:
     h = hashlib.sha256()
@@ -413,14 +419,6 @@ _SESSION_LIST_CACHE_LOCK = threading.Lock()
 CSP_HEADER = (
     "default-src 'self'; "
     "script-src 'self' 'unsafe-inline'; "
-    "style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data: blob:; "
-    "media-src 'self' data: blob:;"
-)
-# Dedicated CSP for /m zero-build Vue 3 runtime template compiler ('unsafe-eval' scoped to /m only).
-CSP_HEADER_M = (
-    "default-src 'self'; "
-    "script-src 'self' 'unsafe-inline' 'unsafe-eval'; "
     "style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: blob:; "
     "media-src 'self' data: blob:;"
@@ -1940,21 +1938,12 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 return
 
             # Static files from web/
-            use_m_csp = False
             if path in ("/", ""):
                 rel = "index.html"
-            elif path in ("/m", "/m/"):
-                if (WEB_DIR / "m" / "index.html").is_file():
-                    rel = "m/index.html"
-                    use_m_csp = True
-                else:
-                    rel = "reader.html"
-            elif path in ("/m/legacy", "/m/legacy/", "/reader", "/reader/"):
+            elif path in ("/m", "/m/", "/m/legacy", "/m/legacy/", "/reader", "/reader/"):
                 rel = "reader.html"
             else:
                 rel = path.lstrip("/")
-                if rel.startswith("m/") and rel.endswith(".html"):
-                    use_m_csp = True
             web_root = WEB_DIR.resolve()
             target = (web_root / rel).resolve()
             if not target.is_relative_to(web_root) or not target.exists() or not target.is_file():
@@ -1971,7 +1960,10 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 self._send_bytes(
                     target.read_bytes(),
                     ctype,
-                    extra_headers={"Content-Security-Policy": CSP_HEADER_M if use_m_csp else CSP_HEADER},
+                    extra_headers={
+                        "Content-Security-Policy": CSP_HEADER,
+                        "Cache-Control": "no-store, must-revalidate",
+                    },
                 )
                 return
             st_file = target.stat()

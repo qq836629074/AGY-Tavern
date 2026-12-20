@@ -5,4 +5,11 @@
         <item name="android:statusBarColor">#0E1018</item>
         <item name="android:navigationBarColor">#0E1018</item>
     </style>
+
+    <style name="Theme.AgyTavern.Starting" parent="Theme.SplashScreen">
+        <item name="windowSplashScreenBackground">#0E1018</item>
+        <item name="windowSplashScreenAnimatedIcon">@drawable/avd_splash_logo</item>
+        <item name="windowSplashScreenAnimationDuration">700</item>
+        <item name="postSplashScreenTheme">@style/Theme.AgyTavern</item>
+    </style>
 </resources>

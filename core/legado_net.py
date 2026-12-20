@@ -25,7 +25,7 @@ except ImportError:  # pragma: no cover - allow standalone import in isolated te
 
 _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 _MAX_REDIRECTS = 5
-_DEFAULT_MAX_CONCURRENCY = 4 if (os.environ.get("ANDROID_ARGUMENT") or os.environ.get("CHAQUOPY")) else 6
+_DEFAULT_MAX_CONCURRENCY = 12 if (os.environ.get("ANDROID_ARGUMENT") or os.environ.get("CHAQUOPY")) else 24
 _GLOBAL_SEMAPHORE = threading.BoundedSemaphore(_DEFAULT_MAX_CONCURRENCY)
 
 _CHARSET_META_RE = re.compile(
@@ -61,9 +61,41 @@ def is_blocked_ip(ip_str: str, *, allow_fake_ip: bool = False) -> bool:
     return not ip.is_global
 
 
-def validate_public_url(url: str, *, allow_fake_ip: bool = False) -> str:
-    """Validate that *url* uses http/https and resolves strictly to public IPs."""
+def _encode_non_ascii_url(url: str) -> str:
+    """Percent-encode non-ASCII characters (and spaces) in URL path/query/fragment without double-encoding."""
     raw = (url or "").strip()
+    if not raw:
+        return raw
+    try:
+        raw.encode("ascii")
+        if " " not in raw:
+            return raw
+    except UnicodeEncodeError:
+        pass
+    parsed = urllib.parse.urlsplit(raw)
+    netloc = parsed.netloc
+    if netloc:
+        try:
+            netloc.encode("ascii")
+        except UnicodeEncodeError:
+            host = parsed.hostname or ""
+            try:
+                ascii_host = host.encode("idna").decode("ascii")
+            except Exception:
+                ascii_host = host
+            port_part = f":{parsed.port}" if parsed.port else ""
+            netloc = f"{ascii_host}{port_part}"
+    safe_path = "/:@!$&'()*+,;=-._~%"
+    safe_query = "/?:@!$&'()*+,;=-._~%"
+    path = urllib.parse.quote(parsed.path, safe=safe_path)
+    query = urllib.parse.quote(parsed.query, safe=safe_query)
+    fragment = urllib.parse.quote(parsed.fragment, safe=safe_query)
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, path, query, fragment))
+
+
+def validate_public_url(url: str, *, allow_fake_ip: bool = True) -> str:
+    """Validate that *url* uses http/https and resolves strictly to public IPs."""
+    raw = _encode_non_ascii_url(url)
     if not raw:
         raise SSRFError("URL is empty")
 
@@ -99,7 +131,8 @@ def validate_public_url(url: str, *, allow_fake_ip: bool = False) -> str:
             if is_blocked_ip(resolved_ip, allow_fake_ip=allow_fake_ip):
                 raise SSRFError(f"Blocked non-public IP '{resolved_ip}' for host '{host}'")
     else:
-        if is_blocked_ip(host, allow_fake_ip=allow_fake_ip):
+        # Never allow literal non-public IP addresses (even 198.18.x.x); fake-IP tolerance applies only to DNS-resolved hostnames behind TUN proxies.
+        if is_blocked_ip(host, allow_fake_ip=False):
             raise SSRFError(f"Blocked non-public IP literal '{host}'")
 
     return raw
@@ -442,6 +475,7 @@ class AnalyzeUrl:
     use_webview: bool = field(init=False, default=False)
     web_js: str = field(init=False, default="")
     source_regex: str = field(init=False, default="")
+    url_js: str = field(init=False, default="")
     options: dict[str, Any] = field(init=False, default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -463,6 +497,7 @@ class AnalyzeUrl:
         self.use_webview = bool(opts.get("webView") or opts.get("webview") or False)
         self.web_js = str(opts.get("webJs") or "")
         self.source_regex = str(opts.get("sourceRegex") or "")
+        self.url_js = str(opts.get("js") or "").strip()
 
         # Resolve page branches: <first,second>
         def _pick_branch(match: re.Match[str]) -> str:
@@ -470,22 +505,46 @@ class AnalyzeUrl:
             return first if self.page <= 1 else second
 
         resolved_url = _BRANCH_RE.sub(_pick_branch, url_part)
-        enc = self.charset or "utf-8"
+        enc = _normalize_charset(self.charset) or "utf-8"
 
         env = dict(self.variables)
         env["page"] = self.page
         env["key"] = self.key
 
+        def _eval_builtin_url_expr(expr: str) -> tuple[bool, str]:
+            # Built-in fast path for the most common Legado {{...}} URL expressions (zero JS dep!)
+            m_enc = re.match(
+                r"^(?:java\.encodeURI|encodeURIComponent|encodeURI)\(\s*key\s*(?:,\s*['\"]([^'\"]+)['\"])?\s*\)$",
+                expr,
+            )
+            if m_enc:
+                target_enc = _normalize_charset(m_enc.group(1)) or enc
+                return (True, urllib.parse.quote(self.key, encoding=target_enc, errors="ignore", safe=""))
+            m_put = re.match(r"^java\.put\(\s*['\"]([^'\"]+)['\"]\s*,\s*key\s*\)$", expr)
+            if m_put:
+                self.variables[m_put.group(1)] = self.key
+                return (True, urllib.parse.quote(self.key, encoding=enc, errors="ignore", safe=""))
+            m_get = re.match(r"^java\.get\(\s*['\"]([^'\"]+)['\"]\s*\)$", expr)
+            if m_get:
+                return (True, str(self.variables.get(m_get.group(1), "")))
+            return (False, "")
+
         def _interpolate(text: str, *, quote_key: bool) -> str:
             def _sub(match: re.Match[str]) -> str:
                 expr = match.group(1).strip()
                 if expr == "key":
-                    return urllib.parse.quote(self.key, encoding=enc, safe="") if quote_key else self.key
+                    return urllib.parse.quote(self.key, encoding=enc, errors="ignore", safe="") if quote_key else self.key
                 ok, val = _safe_eval_arithmetic(expr, env)
                 if ok:
                     return str(val)
+                ok_b, val_b = _eval_builtin_url_expr(expr)
+                if ok_b:
+                    return val_b
                 if self.js_eval is not None:
-                    return str(self.js_eval(expr))
+                    try:
+                        return str(self.js_eval(expr))
+                    except Exception:
+                        return ""
                 return ""
 
             return _TEMPLATE_EXPR_RE.sub(_sub, text)
@@ -497,7 +556,7 @@ class AnalyzeUrl:
 
         raw_body = opts.get("body")
         if raw_body is not None:
-            body_str = str(raw_body)
+            body_str = json.dumps(raw_body, ensure_ascii=False) if isinstance(raw_body, (dict, list)) else str(raw_body)
             content_type = ""
             for hk, hv in self.headers.items():
                 if hk.lower() == "content-type":
@@ -675,7 +734,7 @@ def fetch_url(
     max_decompressed_bytes: int = 10 * 1024 * 1024,
     webview_bridge: Any = None,
     concurrent_rate: str | None = None,
-    allow_fake_ip: bool = False,
+    allow_fake_ip: bool = True,
 ) -> FetchResult:
     """Safely fetch a URL with SSRF validation, isolated CookieJar, rate limiting, and decoding."""
     req_obj = analyzed if isinstance(analyzed, AnalyzeUrl) else AnalyzeUrl(analyzed)
@@ -685,25 +744,33 @@ def fetch_url(
     _RATE_LIMITER.acquire(source_url, concurrent_rate)
 
     if req_obj.use_webview and webview_bridge is not None:
-        wv_res = webview_bridge.fetch(
-            target_url,
-            headers=req_obj.headers,
-            web_js=req_obj.web_js,
-            source_regex=req_obj.source_regex,
-            timeout_sec=min(timeout, 30.0),
-            cookie_jar=jar,
-            source_url=source_url,
-        )
-        raw_html = wv_res.html.encode("utf-8", errors="replace")
-        return FetchResult(
-            url=wv_res.url or target_url,
-            status=200,
-            headers={"Content-Type": "text/html; charset=utf-8"},
-            raw_bytes=raw_html,
-            text=wv_res.html,
-            encoding="utf-8",
-            from_webview=True,
-        )
+        try:
+            wv_res = webview_bridge.fetch(
+                target_url,
+                headers=req_obj.headers,
+                web_js=req_obj.web_js,
+                source_regex=req_obj.source_regex,
+                timeout_sec=min(timeout, 30.0),
+                cookie_jar=jar,
+                source_url=source_url,
+                allow_fake_ip=allow_fake_ip,
+            )
+            if wv_res and getattr(wv_res, "html", ""):
+                raw_html = wv_res.html.encode("utf-8", errors="replace")
+                return FetchResult(
+                    url=wv_res.url or target_url,
+                    status=200,
+                    headers={"Content-Type": "text/html; charset=utf-8"},
+                    raw_bytes=raw_html,
+                    text=wv_res.html,
+                    encoding="utf-8",
+                    from_webview=True,
+                )
+        except SSRFError:
+            raise
+        except Exception:
+            # Graceful fallback to normal HTTP fetch when headless WebView is unavailable or fails
+            pass
 
     headers = {
         "User-Agent": (
@@ -751,6 +818,12 @@ def fetch_url(
             if exc.headers:
                 jar.set_cookies_from_headers(final_url, exc.headers, source_url=source_url)
             raw_bytes = exc.read(min(max_bytes, 256 * 1024)) if hasattr(exc, "read") else b""
+            enc_hdr = (resp_headers.get("Content-Encoding") or resp_headers.get("content-encoding") or "").lower()
+            if raw_bytes and ("gzip" in enc_hdr or raw_bytes[:2] == b"\x1f\x8b"):
+                try:
+                    raw_bytes = zlib.decompress(raw_bytes, 16 + zlib.MAX_WBITS)
+                except Exception:
+                    pass
             text, encoding = _decode_bytes(raw_bytes, resp_headers, req_obj.charset)
             return FetchResult(
                 url=final_url,
@@ -782,7 +855,7 @@ def fetch_image_proxy(
     db: ReaderDB | None = None,
     max_bytes: int = 8 * 1024 * 1024,
     timeout: float = 15.0,
-    allow_fake_ip: bool = False,
+    allow_fake_ip: bool = True,
 ) -> tuple[bytes, str]:
     """Fetch an image safely with SSRF validation, Referer passthrough, and Content-Type checks."""
     target_url = validate_public_url(image_url, allow_fake_ip=allow_fake_ip)

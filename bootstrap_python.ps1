@@ -6,7 +6,65 @@ $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $runtimeRoot = Join-Path $root 'runtime'
 $pyDir = Join-Path $runtimeRoot 'python'
 $pyExe = Join-Path $pyDir 'python.exe'
-if (Test-Path $pyExe) { exit 0 }
+$vendorDir = Join-Path $root 'vendor'
+
+function Ensure-PurePythonVendorPackages {
+  param([string]$TargetVendorDir)
+
+  New-Item -ItemType Directory -Force -Path $TargetVendorDir | Out-Null
+  # Aligned with android/app/build.gradle.kts (Chaquopy pip packages)
+  $packages = @(
+    @{
+      Name = 'soupsieve'
+      Version = '2.6'
+      CheckPath = (Join-Path $TargetVendorDir 'soupsieve\__init__.py')
+      Wheel = 'soupsieve-2.6-py3-none-any.whl'
+      Urls = @(
+        'https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/d1/c2/fe97d779f3ef3b15f05c94a2f1e3d21732574ed441687474db9d342a7315/soupsieve-2.6-py3-none-any.whl',
+        'https://files.pythonhosted.org/packages/d1/c2/fe97d779f3ef3b15f05c94a2f1e3d21732574ed441687474db9d342a7315/soupsieve-2.6-py3-none-any.whl'
+      )
+    },
+    @{
+      Name = 'beautifulsoup4'
+      Version = '4.12.3'
+      CheckPath = (Join-Path $TargetVendorDir 'bs4\__init__.py')
+      Wheel = 'beautifulsoup4-4.12.3-py3-none-any.whl'
+      Urls = @(
+        'https://mirrors.tuna.tsinghua.edu.cn/pypi/web/packages/b1/fe/e8c672695b37eecc5cbf43e1d0638d88d66ba3a44c4d321c796f4e59167f/beautifulsoup4-4.12.3-py3-none-any.whl',
+        'https://files.pythonhosted.org/packages/b1/fe/e8c672695b37eecc5cbf43e1d0638d88d66ba3a44c4d321c796f4e59167f/beautifulsoup4-4.12.3-py3-none-any.whl'
+      )
+    }
+  )
+
+  foreach ($pkg in $packages) {
+    if (Test-Path $pkg.CheckPath) { continue }
+    $tmpWhl = Join-Path $TargetVendorDir ($pkg.Wheel + '.zip')
+    $ok = $false
+    foreach ($u in $pkg.Urls) {
+      try {
+        Write-Host "[AGY-Tavern] Installing $($pkg.Name)==$($pkg.Version) into vendor/ ..."
+        Invoke-WebRequest -Uri $u -OutFile $tmpWhl -UseBasicParsing -TimeoutSec 30
+        Expand-Archive -Path $tmpWhl -DestinationPath $TargetVendorDir -Force
+        Remove-Item -Force -ErrorAction SilentlyContinue $tmpWhl
+        if (Test-Path $pkg.CheckPath) {
+          $ok = $true
+          break
+        }
+      } catch {
+        Write-Host "[AGY-Tavern] Mirror failed for $($pkg.Name): $($_.Exception.Message)"
+        Remove-Item -Force -ErrorAction SilentlyContinue $tmpWhl
+      }
+    }
+    if (-not $ok) {
+      Write-Host "[AGY-Tavern] Optional package $($pkg.Name)==$($pkg.Version) unavailable offline; falling back to built-in parser."
+    }
+  }
+}
+
+if (Test-Path $pyExe) {
+  Ensure-PurePythonVendorPackages -TargetVendorDir $vendorDir
+  exit 0
+}
 
 $expectedSha = '8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb'
 $urls = @(
@@ -69,6 +127,8 @@ if ($pthFile) {
   if (-not $hasVendor) { $updated.Add('..\..\vendor') }
   Set-Content -LiteralPath $pthFile.FullName -Value $updated -Encoding ASCII
 }
+
+Ensure-PurePythonVendorPackages -TargetVendorDir $vendorDir
 
 Write-Host '[AGY-Tavern] Portable Python ready! Launching Web UI...'
 exit 0

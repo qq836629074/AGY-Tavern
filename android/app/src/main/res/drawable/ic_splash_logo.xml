@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- All artwork is centered at (54, 54) within a 62dp diameter circle (< 66dp Android 12+ safe zone). -->
+    <group
+        android:name="badge_root"
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="1"
+        android:scaleY="1">
+
+        <!-- Subtle deep-night circular medallion base -->
+        <path
+            android:name="badge_disc"
+            android:fillColor="#161A2C"
+            android:pathData="M54,26 A28,28 0 1,1 53.99,26 Z"
+            android:strokeWidth="0.9"
+            android:strokeAlpha="0.45"
+            android:strokeColor="#3A426E" />
+
+        <!-- Outer luminous orbital ring (animated trimPathEnd 0 -> 1) -->
+        <path
+            android:name="outer_ring"
+            android:fillColor="#00000000"
+            android:pathData="M54,24 A30,30 0 1,1 53.99,24 Z"
+            android:strokeWidth="1.9"
+            android:strokeAlpha="0.95"
+            android:strokeColor="#8B7CFF"
+            android:strokeLineCap="round"
+            android:trimPathStart="0"
+            android:trimPathEnd="1" />
+
+        <!-- Secondary inner starlight arc (animated trimPathEnd 0 -> 1) -->
+        <path
+            android:name="inner_arc"
+            android:fillColor="#00000000"
+            android:pathData="M34.5,34.5 A27.5,27.5 0 1,1 73.5,73.5"
+            android:strokeWidth="1.15"
+            android:strokeAlpha="0.62"
+            android:strokeColor="#CFD8FF"
+            android:strokeLineCap="round"
+            android:trimPathStart="0"
+            android:trimPathEnd="1" />
+
+        <!-- Open scroll / book left page -->
+        <path
+            android:name="book_left"
+            android:fillAlpha="0.22"
+            android:fillColor="#CFD8FF"
+            android:pathData="M35.5,51.5 C41.5,49.8 48.2,50.8 54,54.2 L54,68.8 C48.2,65.6 41.5,64.8 35.5,66.2 Z"
+            android:strokeWidth="1.7"
+            android:strokeColor="#CFD8FF"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+
+        <!-- Open scroll / book right page -->
+        <path
+            android:name="book_right"
+            android:fillAlpha="0.28"
+            android:fillColor="#8B7CFF"
+            android:pathData="M72.5,51.5 C66.5,49.8 59.8,50.8 54,54.2 L54,68.8 C59.8,65.6 66.5,64.8 72.5,66.2 Z"
+            android:strokeWidth="1.7"
+            android:strokeColor="#8B7CFF"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
+
+        <!-- Subtle page text lines inside the open book -->
+        <path
+            android:name="book_lines"
+            android:fillColor="#00000000"
+            android:pathData="M39.5,56.2 C43.2,55.4 47.0,55.9 50.2,57.4 M39.5,60.6 C43.0,59.9 46.6,60.3 49.6,61.6 M68.5,56.2 C64.8,55.4 61.0,55.9 57.8,57.4 M68.5,60.6 C65.0,59.9 61.4,60.3 58.4,61.6"
+            android:strokeWidth="1.05"
+            android:strokeAlpha="0.65"
+            android:strokeColor="#CFD8FF"
+            android:strokeLineCap="round" />
+
+        <!-- Four-point starlight crest hovering above the book -->
+        <group
+            android:name="star_group"
+            android:pivotX="54"
+            android:pivotY="41.5"
+            android:scaleX="1"
+            android:scaleY="1">
+
+            <!-- Primary four-point star -->
+            <path
+                android:name="star_main"
+                android:fillColor="#EEF1FF"
+                android:pathData="M54,32.5 C55.2,37.8 57.7,40.3 63,41.5 C57.7,42.7 55.2,45.2 54,50.5 C52.8,45.2 50.3,42.7 45,41.5 C50.3,40.3 52.8,37.8 54,32.5 Z"
+                android:strokeWidth="0.9"
+                android:strokeColor="#8B7CFF"
+                android:strokeLineJoin="round" />
+
+            <!-- Left accent sparkle -->
+            <path
+                android:name="star_spark_left"
+                android:fillColor="#8B7CFF"
+                android:pathData="M40.5,37.8 C41.0,39.7 41.8,40.5 43.7,41.0 C41.8,41.5 41.0,42.3 40.5,44.2 C40.0,42.3 39.2,41.5 37.3,41.0 C39.2,40.5 40.0,39.7 40.5,37.8 Z" />
+
+            <!-- Right accent sparkle -->
+            <path
+                android:name="star_spark_right"
+                android:fillColor="#CFD8FF"
+                android:pathData="M67.2,39.2 C67.6,40.6 68.2,41.2 69.6,41.6 C68.2,42.0 67.6,42.6 67.2,44.0 C66.8,42.6 66.2,42.0 64.8,41.6 C66.2,41.2 66.8,40.6 67.2,39.2 Z" />
+        </group>
+    </group>
+</vector>

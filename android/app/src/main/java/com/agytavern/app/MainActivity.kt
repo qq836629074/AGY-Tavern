@@ -1,19 +1,28 @@
 package com.agytavern.app
 
+import android.animation.AnimatorSet
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.util.Base64
 import android.view.Gravity
+import android.view.View
+import android.view.animation.AccelerateDecelerateInterpolator
+import android.view.animation.DecelerateInterpolator
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.URLUtil
@@ -24,13 +33,15 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.FrameLayout
-import android.widget.ProgressBar
+import android.widget.ImageView
+import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -49,17 +60,36 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
     private lateinit var splashContainer: FrameLayout
+    private lateinit var splashLogoView: ImageView
+    private lateinit var splashProgressTrack: FrameLayout
+    private lateinit var splashProgressGlow: View
     private lateinit var splashLabel: TextView
+    private var splashPulseAnimator: AnimatorSet? = null
+    private var splashGlowAnimator: ObjectAnimator? = null
+    private var splashShownAtMs: Long = 0L
+    private var isSplashExiting: Boolean = false
+    private var pendingModeSwitchSplash: Boolean = false
+    private var pendingSplashDismissRunnable: Runnable? = null
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var lastBackPressAt: Long = 0L
     @Volatile private var isVnFullscreen: Boolean = false
     @Volatile private var hasInitialLoaded: Boolean = false
+    @Volatile private var isEngineStarted: Boolean = false
     @Volatile private var isRecoveringService: Boolean = false
     @Volatile private var currentLoadedPort: Int = 0
     @Volatile private var activeRemoteUrl: String = ""
     private val pollExecutor = Executors.newSingleThreadExecutor()
     private val downloadExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    companion object {
+        private const val MIN_SPLASH_DISPLAY_MS = 650L
+        private const val SPLASH_EXIT_DURATION_MS = 280L
+        private const val SYSTEM_SPLASH_EXIT_DURATION_MS = 220L
+    }
+
+    private fun dp(value: Float): Int =
+        (value * resources.displayMetrics.density + 0.5f).toInt()
 
     private fun companionPrefs() = getSharedPreferences("agy_tavern_companion", MODE_PRIVATE)
 
@@ -141,6 +171,27 @@ class MainActivity : AppCompatActivity() {
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
+        val splashScreen = installSplashScreen()
+        splashScreen.setOnExitAnimationListener { splashScreenView ->
+            try {
+                splashScreenView.view.animate()
+                    .alpha(0f)
+                    .setDuration(SYSTEM_SPLASH_EXIT_DURATION_MS)
+                    .setInterpolator(DecelerateInterpolator())
+                    .withEndAction {
+                        try {
+                            splashScreenView.remove()
+                        } catch (_: Exception) {
+                        }
+                    }
+                    .start()
+            } catch (_: Exception) {
+                try {
+                    splashScreenView.remove()
+                } catch (_: Exception) {
+                }
+            }
+        }
         super.onCreate(savedInstanceState)
 
         val root = FrameLayout(this).apply {
@@ -184,7 +235,8 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
-                    splashContainer.visibility = FrameLayout.GONE
+                    if (url.isNullOrBlank() || url == "about:blank") return
+                    scheduleSplashExitIfNeeded()
                 }
             }
             webChromeClient = object : WebChromeClient() {
@@ -214,33 +266,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        splashContainer = FrameLayout(this).apply {
-            setBackgroundColor(0xFF0E1018.toInt())
-            val bar = ProgressBar(this@MainActivity)
-            addView(
-                bar,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    Gravity.CENTER
-                )
-            )
-            splashLabel = TextView(this@MainActivity).apply {
-                text = "AGY-Tavern 正在唤醒本地 Python 引擎..."
-                setTextColor(0xFFCFD8FF.toInt())
-                textSize = 14f
-                setPadding(48, 160, 48, 0)
-                gravity = Gravity.CENTER_HORIZONTAL
-            }
-            addView(
-                splashLabel,
-                FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.MATCH_PARENT,
-                    FrameLayout.LayoutParams.WRAP_CONTENT,
-                    Gravity.CENTER
-                )
-            )
-        }
+        splashContainer = buildSplashOverlay()
+        splashShownAtMs = SystemClock.elapsedRealtime()
+        startSplashAnimations()
 
         root.addView(
             webView,
@@ -315,9 +343,253 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun buildSplashOverlay(): FrameLayout {
+        val container = FrameLayout(this).apply {
+            setBackgroundColor(0xFF0E1018.toInt())
+            isClickable = true
+            isFocusable = true
+        }
+
+        val column = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            clipChildren = false
+            clipToPadding = false
+        }
+
+        splashLogoView = ImageView(this).apply {
+            setImageResource(R.drawable.ic_splash_logo)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            contentDescription = "AGY-Tavern"
+        }
+        column.addView(
+            splashLogoView,
+            LinearLayout.LayoutParams(dp(96f), dp(96f))
+        )
+
+        val brandTitle = TextView(this).apply {
+            text = "AGY-Tavern"
+            setTextColor(0xFFEEF1FF.toInt())
+            textSize = 22f
+            typeface = Typeface.DEFAULT_BOLD
+            letterSpacing = 0.08f
+            gravity = Gravity.CENTER
+        }
+        column.addView(
+            brandTitle,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(10f)
+            }
+        )
+
+        val trackWidthPx = dp(152f)
+        val trackHeightPx = dp(3f)
+        val glowWidthPx = dp(64f)
+
+        splashProgressTrack = FrameLayout(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(99f).toFloat()
+                setColor(0xFF1E243B.toInt())
+            }
+            clipChildren = true
+            clipToOutline = true
+        }
+
+        splashProgressGlow = View(this).apply {
+            background = GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                intArrayOf(
+                    0x008B7CFF,
+                    0xFF8B7CFF.toInt(),
+                    0xFFCFD8FF.toInt(),
+                    0x008B7CFF
+                )
+            ).apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(99f).toFloat()
+            }
+            translationX = -glowWidthPx.toFloat()
+        }
+        splashProgressTrack.addView(
+            splashProgressGlow,
+            FrameLayout.LayoutParams(glowWidthPx, trackHeightPx, Gravity.START or Gravity.CENTER_VERTICAL)
+        )
+        column.addView(
+            splashProgressTrack,
+            LinearLayout.LayoutParams(trackWidthPx, trackHeightPx).apply {
+                topMargin = dp(20f)
+            }
+        )
+
+        splashLabel = TextView(this).apply {
+            text = "AGY-Tavern 正在唤醒本地 Python 引擎..."
+            setTextColor(0xFFCFD8FF.toInt())
+            textSize = 13.5f
+            gravity = Gravity.CENTER_HORIZONTAL
+            setLineSpacing(dp(3f).toFloat(), 1f)
+            setPadding(dp(32f), 0, dp(32f), 0)
+        }
+        column.addView(
+            splashLabel,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(16f)
+            }
+        )
+
+        container.addView(
+            column,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        )
+        return container
+    }
+
+    private fun startSplashAnimations() {
+        stopSplashAnimations()
+        val pulseX = ObjectAnimator.ofFloat(splashLogoView, View.SCALE_X, 0.96f, 1.03f).apply {
+            duration = 1450L
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            interpolator = AccelerateDecelerateInterpolator()
+        }
+        val pulseY = ObjectAnimator.ofFloat(splashLogoView, View.SCALE_Y, 0.96f, 1.03f).apply {
+            duration = 1450L
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            interpolator = AccelerateDecelerateInterpolator()
+        }
+        val pulseAlpha = ObjectAnimator.ofFloat(splashLogoView, View.ALPHA, 0.84f, 1f).apply {
+            duration = 1450L
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.REVERSE
+            interpolator = AccelerateDecelerateInterpolator()
+        }
+        splashPulseAnimator = AnimatorSet().apply {
+            playTogether(pulseX, pulseY, pulseAlpha)
+            start()
+        }
+
+        val glowWidth = dp(64f).toFloat()
+        val trackWidth = dp(152f).toFloat()
+        splashProgressGlow.translationX = -glowWidth
+        splashGlowAnimator = ObjectAnimator.ofFloat(
+            splashProgressGlow,
+            View.TRANSLATION_X,
+            -glowWidth,
+            trackWidth
+        ).apply {
+            duration = 1350L
+            repeatCount = ValueAnimator.INFINITE
+            repeatMode = ValueAnimator.RESTART
+            interpolator = AccelerateDecelerateInterpolator()
+            start()
+        }
+    }
+
+    private fun stopSplashAnimations() {
+        splashPulseAnimator?.cancel()
+        splashPulseAnimator = null
+        splashGlowAnimator?.cancel()
+        splashGlowAnimator = null
+        if (::splashLogoView.isInitialized) {
+            splashLogoView.scaleX = 1f
+            splashLogoView.scaleY = 1f
+            splashLogoView.alpha = 1f
+        }
+    }
+
+    private fun showSplashOverlay(statusText: String) {
+        pendingSplashDismissRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSplashDismissRunnable = null
+        splashContainer.animate().cancel()
+        splashContainer.alpha = 1f
+        splashContainer.scaleX = 1f
+        splashContainer.scaleY = 1f
+        splashContainer.visibility = View.VISIBLE
+        splashProgressTrack.visibility = View.VISIBLE
+        splashLabel.setTextColor(0xFFCFD8FF.toInt())
+        splashLabel.text = statusText
+        splashShownAtMs = SystemClock.elapsedRealtime()
+        isSplashExiting = false
+        pendingModeSwitchSplash = true
+        startSplashAnimations()
+    }
+
+    private fun showSplashError(message: String) {
+        pendingSplashDismissRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSplashDismissRunnable = null
+        stopSplashAnimations()
+        splashProgressTrack.visibility = View.INVISIBLE
+        splashLabel.setTextColor(0xFFFFB4B4.toInt())
+        splashLabel.text = message
+        pendingModeSwitchSplash = false
+    }
+
+    private fun scheduleSplashExitIfNeeded() {
+        if (isFinishing || isDestroyed) return
+        val shouldDismiss = !hasInitialLoaded || pendingModeSwitchSplash
+        if (!shouldDismiss) return
+        hasInitialLoaded = true
+        pendingModeSwitchSplash = false
+        if (splashContainer.visibility != View.VISIBLE || isSplashExiting) return
+
+        val elapsed = SystemClock.elapsedRealtime() - splashShownAtMs
+        val delayMs = (MIN_SPLASH_DISPLAY_MS - elapsed).coerceAtLeast(0L)
+        pendingSplashDismissRunnable?.let { mainHandler.removeCallbacks(it) }
+        val exitTask = Runnable {
+            pendingSplashDismissRunnable = null
+            performSplashExit()
+        }
+        pendingSplashDismissRunnable = exitTask
+        if (delayMs == 0L) {
+            exitTask.run()
+        } else {
+            mainHandler.postDelayed(exitTask, delayMs)
+        }
+    }
+
+    private fun performSplashExit() {
+        if (isFinishing || isDestroyed) return
+        if (splashContainer.visibility != View.VISIBLE || isSplashExiting) return
+        isSplashExiting = true
+        splashContainer.animate().cancel()
+        splashContainer.animate()
+            .alpha(0f)
+            .scaleX(1.03f)
+            .scaleY(1.03f)
+            .setDuration(SPLASH_EXIT_DURATION_MS)
+            .setInterpolator(DecelerateInterpolator())
+            .withEndAction {
+                stopSplashAnimations()
+                splashContainer.visibility = View.GONE
+                splashContainer.alpha = 1f
+                splashContainer.scaleX = 1f
+                splashContainer.scaleY = 1f
+                isSplashExiting = false
+            }
+            .start()
+    }
+
     override fun onResume() {
         super.onResume()
-        if (!hasInitialLoaded || isRecoveringService) return
+        if (hasInitialLoaded && !pendingModeSwitchSplash && splashContainer.visibility == View.VISIBLE && !isSplashExiting) {
+            stopSplashAnimations()
+            splashContainer.visibility = View.GONE
+            splashContainer.alpha = 1f
+            splashContainer.scaleX = 1f
+            splashContainer.scaleY = 1f
+        }
+        if (!isEngineStarted || isRecoveringService) return
         if (activeRemoteUrl.isNotBlank()) return
         pollExecutor.execute {
             if (isRecoveringService) return@execute
@@ -371,7 +643,7 @@ class MainActivity : AppCompatActivity() {
                 if (reachable) {
                     activeRemoteUrl = savedRemote
                     mainHandler.post {
-                        hasInitialLoaded = true
+                        isEngineStarted = true
                         webView.loadUrl(savedRemote)
                     }
                     return@execute
@@ -416,13 +688,13 @@ class MainActivity : AppCompatActivity() {
             mainHandler.post {
                 if (loadedUrl != null) {
                     currentLoadedPort = loadedPort
-                    hasInitialLoaded = true
+                    isEngineStarted = true
                     webView.loadUrl(loadedUrl)
                 } else if (fatalErr != null) {
-                    splashLabel.text = "引擎启动失败：$fatalErr"
+                    showSplashError("引擎启动失败：$fatalErr")
                     Toast.makeText(this, "启动失败：$fatalErr", Toast.LENGTH_LONG).show()
                 } else {
-                    splashLabel.text = "本地 Python 引擎启动超时，请重启应用"
+                    showSplashError("本地 Python 引擎启动超时，请重启应用")
                     Toast.makeText(this, "本地 Python 引擎启动超时，请重启应用", Toast.LENGTH_LONG).show()
                 }
             }
@@ -469,8 +741,7 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this@MainActivity, "📱 已切回手机本机引擎", Toast.LENGTH_SHORT).show()
                     webView.loadUrl("http://127.0.0.1:$p/")
                 } else {
-                    splashContainer.visibility = FrameLayout.VISIBLE
-                    splashLabel.text = "正在启动手机本机引擎…"
+                    showSplashOverlay("正在启动手机本机引擎…")
                     startLocalTavernServiceAndLoad()
                 }
             }
@@ -742,6 +1013,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        pendingSplashDismissRunnable?.let { mainHandler.removeCallbacks(it) }
+        pendingSplashDismissRunnable = null
+        stopSplashAnimations()
+        if (::splashContainer.isInitialized) {
+            splashContainer.animate().cancel()
+        }
         pollExecutor.shutdownNow()
         downloadExecutor.shutdownNow()
         webView.destroy()

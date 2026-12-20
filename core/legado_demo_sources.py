@@ -77,12 +77,12 @@ def get_demo_book_sources() -> List[Dict[str, Any]]:
                 "tocUrl": "https://gutendex.com/books/{{$.id}}/",
             },
             "ruleToc": {
-                "chapterList": "$.formats",
+                "chapterList": "$",
                 "chapterName": "$.title",
-                "chapterUrl": "$.formats['text/plain; charset=utf-8']",
+                "chapterUrl": "$.formats['text/plain; charset=utf-8']||$.formats['text/plain; charset=us-ascii']||$.formats['text/html']",
             },
             "ruleContent": {
-                "content": "$",
+                "content": "body@html||$",
                 "replaceRegex": "",
             },
         },

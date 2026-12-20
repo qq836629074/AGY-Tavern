@@ -99,7 +99,7 @@ def debug_book_source(
     query: str,
     *,
     db: ReaderDB | None = None,
-    allow_fake_ip: bool = False,
+    allow_fake_ip: bool = True,
 ) -> dict[str, Any]:
     """Run a cascading Legado-style debug session and return structured step logs."""
     overall_start = time.monotonic()

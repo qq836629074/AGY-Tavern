@@ -182,14 +182,37 @@ class NovelWorkshop:
     def _manifest_path(self, novel_id: str) -> Path:
         return self._novel_dir(novel_id) / "manifest.json"
 
-    def list_novels(self) -> list[dict[str, Any]]:
+    def list_novels(self, *, include_bridge: bool = False) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for p in sorted(self.novels_dir.glob("*/manifest.json"), reverse=True):
             try:
-                out.append(json.loads(p.read_text(encoding="utf-8")))
+                data = json.loads(p.read_text(encoding="utf-8"))
+                if not isinstance(data, dict):
+                    continue
+                if not include_bridge and (
+                    data.get("hidden_in_shelf")
+                    or str(data.get("source_format") or "") == "online_bridge"
+                ):
+                    continue
+                if not data.get("id"):
+                    data["id"] = str(data.get("novel_id") or p.parent.name)
+                out.append(data)
             except Exception:
                 continue
-        out.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
+
+        def _sort_ts(item: dict[str, Any]) -> str:
+            val = item.get("updated_at")
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                try:
+                    from datetime import datetime, timezone
+
+                    sec = float(val) / 1000.0 if abs(float(val)) >= 1e11 else float(val)
+                    return datetime.fromtimestamp(sec, tz=timezone.utc).isoformat()
+                except Exception:
+                    return str(val)
+            return str(val or "")
+
+        out.sort(key=_sort_ts, reverse=True)
         return out
 
     def get_novel(self, novel_id: str) -> dict[str, Any]:

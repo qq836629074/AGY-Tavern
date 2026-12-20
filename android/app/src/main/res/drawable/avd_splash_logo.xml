@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<animated-vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:drawable="@drawable/ic_splash_logo">
+
+    <target
+        android:name="badge_root"
+        android:animation="@animator/anim_splash_badge_scale" />
+
+    <target
+        android:name="outer_ring"
+        android:animation="@animator/anim_splash_ring_trim" />
+
+    <target
+        android:name="inner_arc"
+        android:animation="@animator/anim_splash_inner_arc_trim" />
+
+    <target
+        android:name="star_group"
+        android:animation="@animator/anim_splash_star_pop" />
+</animated-vector>

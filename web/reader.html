@@ -36,6 +36,7 @@
     })();
   </script>
   <link rel="stylesheet" href="/reader.css?v=10" />
+  <link rel="stylesheet" href="/reader_legado.css?v=4" />
 </head>
 <body>
   <!-- Software Brightness & Eye-Care Overlay (never blocks clicks) -->
@@ -47,9 +48,12 @@
       <div class="shelf-tabs" role="tablist">
         <button class="shelf-tab active" type="button" role="tab" data-shelf-tab="theaters">我的剧场</button>
         <button class="shelf-tab" type="button" role="tab" data-shelf-tab="novels">我的书库</button>
+        <button class="shelf-tab" type="button" role="tab" data-legado-tab="discover">发现找书</button>
       </div>
       <div class="shelf-actions">
         <button id="shelfImportBtn" class="icon-pill hidden" type="button" data-action="trigger-import">+ 导入小说</button>
+        <button id="shelfSourcesBtn" class="icon-pill" type="button" data-legado-action="open-sources" title="管理与导入 Legado 书源">📡 书源</button>
+        <button id="shelfToolsBtn" class="icon-pill" type="button" data-tools-action="open-toolbox" title="净化规则 / TXT目录 / WebDAV同步 / 听书引擎 / 阅读统计">🧰 工具</button>
         <button id="shelfApiBtn" class="icon-pill" type="button" data-action="open-api" title="快速接入或切换 AI 模型">⚡ AI</button>
         <button class="icon-pill" type="button" data-action="open-guide" title="新手上手引导" aria-label="新手上手引导">?</button>
         <a class="icon-pill" href="/" title="切回完整控制台">⚙️ 完整版</a>
@@ -59,9 +63,11 @@
     <main id="shelfBody" class="shelf-body">
       <div id="shelfGrid" class="shelf-grid"></div>
       <div id="shelfEmpty" class="shelf-empty hidden"></div>
+      <section id="legadoDiscoverPane" class="legado-discover-pane hidden" aria-label="发现找书"></section>
     </main>
     <input id="novelFileInput" type="file" accept=".txt,.epub,.docx,.md,.html,.htm" class="hidden" />
     <input id="coverFileInput" type="file" accept="image/png,image/jpeg,image/webp,image/gif" class="hidden" />
+    <input id="legadoSourceFileInput" type="file" accept=".json,.txt,application/json,text/plain" class="hidden" />
   </div>
 
   <!-- View 2: Immersive Reader (Dual Mode: Novel / Theater) -->
@@ -86,6 +92,8 @@
         <div id="readerSub" class="bar-sub"></div>
       </div>
       <div class="bar-right">
+        <button id="topSwitchSourceBtn" class="bar-icon-btn hidden" type="button" data-legado-action="open-switch-source" title="切换书源" aria-label="切换书源">🔄</button>
+        <button id="topAiBtn" class="bar-icon-btn" type="button" data-tools-action="open-ai-hub" title="AI 伴读 / 穿书 / 续写" aria-label="AI 伴读">✨</button>
         <button id="topTtsBtn" class="bar-icon-btn" type="button" data-action="toggle-tts" title="语音听书" aria-label="语音听书">🎧</button>
         <button id="topSearchBtn" class="bar-icon-btn" type="button" data-action="open-search" title="全文搜索" aria-label="全文搜索">🔍</button>
         <button id="topMoreBtn" class="bar-icon-btn" type="button" data-action="toggle-more" title="更多操作" aria-label="更多操作">⋮</button>
@@ -137,13 +145,18 @@
     </section>
   </div>
 
+  <!-- Floating Text Selection Action Toolbar (Novel Reading) -->
+  <div id="readerSelBar" class="reader-sel-bar hidden" role="toolbar" aria-label="划词操作"></div>
+
   <!-- Toast -->
   <div id="readerToast" class="reader-toast hidden" role="status" aria-live="polite"></div>
 
-  <script src="/reader_pager.js?v=1"></script>
+  <script src="/reader_pager.js?v=2"></script>
   <script src="/reader_tts.js?v=2"></script>
   <script src="/reader_api.js?v=5"></script>
   <script src="/task_resume.js?v=1"></script>
+  <script src="/reader_tools_ui.js?v=6"></script>
   <script src="/reader.js?v=12"></script>
+  <script src="/reader_legado.js?v=12"></script>
 </body>
 </html>

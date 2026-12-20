@@ -299,10 +299,13 @@
       if (!isPagedMode()) return;
       const keepRatio = getRatio();
       if (P.resizeTimer) clearTimeout(P.resizeTimer);
-      P.resizeTimer = setTimeout(() => measureAndLayout(keepRatio), 120);
+      P.resizeTimer = setTimeout(() => measureAndLayout(keepRatio), 100);
     };
     window.addEventListener("resize", onResize);
     window.addEventListener("orientationchange", onResize);
+    if (window.visualViewport && typeof window.visualViewport.addEventListener === "function") {
+      window.visualViewport.addEventListener("resize", onResize);
+    }
     window.addEventListener("keydown", (e) => {
       if (!isPagedMode()) return;
       if (P.hooks && P.hooks.isModalOpen && P.hooks.isModalOpen()) return;

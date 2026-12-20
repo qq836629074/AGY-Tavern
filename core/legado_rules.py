@@ -143,7 +143,37 @@ class _LiteNode:
 
         sel = re.sub(r"\[([a-zA-Z0-9_:\-]+)(?:([*^$]?=)\s*([^\]]*))?\]", _attr_sub, sel)
 
-        # Strip pseudo-classes like :first-child if present (best-effort)
+        # Parse Jsoup / CSS3 pseudo-classes: :not(...), :contains(...), :first-child, :last-child, :nth-child(...)
+        neg_sels: List[str] = []
+        contains_txts: List[str] = []
+        need_first_child = False
+        need_last_child = False
+        nth_child_spec: Optional[str] = None
+
+        def _not_sub(m: re.Match[str]) -> str:
+            neg_sels.append(m.group(1).strip())
+            return ""
+
+        def _cont_sub(m: re.Match[str]) -> str:
+            contains_txts.append(m.group(1).strip().strip("'\""))
+            return ""
+
+        def _nth_sub(m: re.Match[str]) -> str:
+            nonlocal nth_child_spec
+            nth_child_spec = m.group(1).strip().lower()
+            return ""
+
+        sel = re.sub(r":not\(([^)]*)\)", _not_sub, sel)
+        sel = re.sub(r":(?:-soup-)?contains(?:Own)?\(([^)]*)\)", _cont_sub, sel)
+        if ":first-child" in sel:
+            need_first_child = True
+            sel = sel.replace(":first-child", "")
+        if ":last-child" in sel:
+            need_last_child = True
+            sel = sel.replace(":last-child", "")
+        sel = re.sub(r":nth-(?:child|of-type)\(([^)]*)\)", _nth_sub, sel)
+
+        # Strip remaining unsupported pseudo-classes (best-effort)
         sel = re.sub(r":[a-zA-Z\-]+(?:\([^)]*\))?", "", sel).strip()
 
         ids = re.findall(r"#([a-zA-Z0-9_\-]+)", sel)
@@ -172,6 +202,30 @@ class _LiteNode:
                 return False
             if op == "$=" and not actual.endswith(val):
                 return False
+        for neg in neg_sels:
+            if neg and self.matches_simple(neg):
+                return False
+        if contains_txts:
+            txt = self.text_content()
+            if any(sub not in txt for sub in contains_txts):
+                return False
+        if need_first_child or need_last_child or nth_child_spec is not None:
+            sibs = [c for c in (self.parent.children if self.parent else []) if not c.is_text]
+            try:
+                pos = sibs.index(self) + 1
+            except ValueError:
+                return False
+            if need_first_child and pos != 1:
+                return False
+            if need_last_child and pos != len(sibs):
+                return False
+            if nth_child_spec is not None:
+                if nth_child_spec == "odd" and pos % 2 == 0:
+                    return False
+                elif nth_child_spec == "even" and pos % 2 == 1:
+                    return False
+                elif nth_child_spec.isdigit() and pos != int(nth_child_spec):
+                    return False
         return True
 
     def select(self, selector: str) -> List["_LiteNode"]:
@@ -281,7 +335,10 @@ def _tokenize_css(selector: str) -> List[str]:
 
 def _parse_html(text: str) -> Any:
     if HAS_BS4 and BeautifulSoup is not None:
-        return BeautifulSoup(text, "html.parser")
+        import warnings
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return BeautifulSoup(text, "html.parser")
     parser = _LiteHTMLParser()
     parser.feed(text)
     parser.close()
@@ -302,14 +359,74 @@ def _css_select(node: Any, selector: str) -> List[Any]:
             node = _parse_html(node)
         else:
             return []
+    raw_sel = (selector or "").strip()
+    if not raw_sel:
+        return []
+
+    # Extract Jsoup positional pseudos :eq(n), :lt(n), :gt(n) at end of selector
+    jsoup_op: Optional[Tuple[str, int]] = None
+    m_pos = re.search(r":(eq|lt|gt)\((-?\d+)\)\s*$", raw_sel)
+    if m_pos:
+        jsoup_op = (m_pos.group(1), int(m_pos.group(2)))
+        raw_sel = raw_sel[: m_pos.start()].strip() or "*"
+
     if isinstance(node, _LiteNode):
-        return node.select(selector)
-    if HAS_BS4:
+        res = node.select(raw_sel)
+    elif HAS_BS4:
+        # Translate Jsoup :contains(...) / :containsOwn(...) -> soupsieve :-soup-contains("...")
+        bs_sel = re.sub(
+            r":contains(?:Own)?\(\s*([^)]+?)\s*\)",
+            lambda m: ':-soup-contains("' + m.group(1).strip().strip("'\"").replace('"', '\\"') + '")',
+            raw_sel,
+        )
         try:
-            return list(node.select(selector))
+            res = list(node.select(bs_sel))
         except Exception:
+            try:
+                res = list(node.select(re.sub(r":[a-zA-Z\-]+(?:\([^)]*\))?", "", raw_sel).strip() or "*"))
+            except Exception:
+                res = []
+    else:
+        res = []
+
+    if jsoup_op is not None:
+        op, idx = jsoup_op
+        if op == "eq":
+            return [res[idx]] if -len(res) <= idx < len(res) else []
+        if op == "lt":
+            return res[: max(0, idx)]
+        if op == "gt":
+            return res[idx + 1 :] if idx >= 0 else res
+    return res
+
+
+def _find_elements_by_text(node: Any, needle: str) -> List[Any]:
+    """Legado `text.<keyword>` selector: find elements whose text contains *needle* (leaf/clickable first)."""
+    kw = (needle or "").strip()
+    if not kw:
+        return []
+    if not _is_dom_node(node):
+        if isinstance(node, str):
+            node = _parse_html(node)
+        else:
             return []
-    return []
+    all_els: List[Any] = []
+    if isinstance(node, _LiteNode):
+        all_els = node.iter_elements()
+    elif HAS_BS4 and Tag is not None and isinstance(node, (Tag, BeautifulSoup)):
+        all_els = list(node.find_all(True))
+    # Prefer direct ownText matches (e.g. <a href="...">下一页</a>), then deepest element containing text
+    own_hits: List[Any] = []
+    deep_hits: List[Any] = []
+    for el in all_els:
+        if kw in _node_own_text(el):
+            own_hits.append(el)
+        elif kw in _node_text(el):
+            # Only keep leaf-most containers whose children don't already match
+            children = _node_children(el)
+            if not any(kw in _node_text(ch) for ch in children):
+                deep_hits.append(el)
+    return own_hits if own_hits else deep_hits
 
 
 def _node_text(node: Any) -> str:
@@ -373,6 +490,101 @@ def _node_children(node: Any) -> List[Any]:
     return []
 
 
+def _node_parent(node: Any) -> Any:
+    if isinstance(node, _LiteNode):
+        return node.parent
+    if HAS_BS4 and Tag is not None and isinstance(node, Tag):
+        return node.parent
+    return None
+
+
+def _node_following_siblings(node: Any) -> List[Any]:
+    if isinstance(node, _LiteNode):
+        parent = node.parent
+        if parent is None:
+            return []
+        found = False
+        out: List[Any] = []
+        for ch in parent.children:
+            if ch is node:
+                found = True
+                continue
+            if found and not ch.is_text:
+                out.append(ch)
+        return out
+    if HAS_BS4 and Tag is not None and isinstance(node, Tag):
+        return [sib for sib in node.find_next_siblings() if isinstance(sib, Tag)]
+    return []
+
+
+def _node_preceding_siblings(node: Any) -> List[Any]:
+    if isinstance(node, _LiteNode):
+        parent = node.parent
+        if parent is None:
+            return []
+        out: List[Any] = []
+        for ch in parent.children:
+            if ch is node:
+                break
+            if not ch.is_text:
+                out.append(ch)
+        return out
+    if HAS_BS4 and Tag is not None and isinstance(node, Tag):
+        return list(reversed([sib for sib in node.find_previous_siblings() if isinstance(sib, Tag)]))
+    return []
+
+
+def _node_ancestors(node: Any) -> List[Any]:
+    out: List[Any] = []
+    cur = _node_parent(node)
+    while cur is not None:
+        if isinstance(cur, _LiteNode):
+            if cur.tag != "#root":
+                out.append(cur)
+        elif HAS_BS4 and Tag is not None and isinstance(cur, Tag) and cur.name != "[document]":
+            out.append(cur)
+        cur = _node_parent(cur)
+    return out
+
+
+def _node_matches_xpath_step(
+    node: Any,
+    tag: str,
+    css_sel: str,
+    text_contains: List[str],
+    text_equals: List[str],
+) -> bool:
+    if not _is_dom_node(node):
+        return False
+    if isinstance(node, _LiteNode):
+        if node.is_text or node.tag == "#root":
+            return False
+        if not node.matches_simple(css_sel):
+            return False
+    elif HAS_BS4 and Tag is not None and isinstance(node, Tag):
+        if tag != "*" and node.name != tag:
+            return False
+        if css_sel != tag:
+            parent = node.parent
+            if parent is not None and hasattr(parent, "select"):
+                try:
+                    if node not in parent.select(css_sel):
+                        return False
+                except Exception:
+                    return False
+    else:
+        return False
+    if text_contains or text_equals:
+        txt = _node_text(node)
+        for sub in text_contains:
+            if sub not in txt:
+                return False
+        for eq in text_equals:
+            if txt != eq:
+                return False
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Helpers: top-level splitting, JSONPath, XPath subset, regex replace
 # ---------------------------------------------------------------------------
@@ -428,14 +640,25 @@ def _split_top_level(text: str, sep: str) -> List[str]:
 
 
 def _split_regex_replace(rule: str) -> Tuple[str, Optional[str], str, bool]:
-    """拆分尾部 ##regex##replacement[###]。"""
-    parts = rule.split("##")
-    if len(parts) < 3:
+    """拆分尾部 ##regex 或 ##regex##replacement[###]（不破坏 <js>...</js> / @js: 内部代码或分支内 ##）。"""
+    # Avoid splitting inside JS blocks
+    if "@js:" in rule or re.search(r"<js>.*?</js>", rule, flags=re.DOTALL | re.IGNORECASE):
         return rule, None, "", False
-    # Check trailing ### (first-only replace)
-    first_only = rule.endswith("###")
+    if "##" not in rule:
+        return rule, None, "", False
+    # If combinators appear AFTER the first ##, let per-branch evaluation handle each branch's ##
+    first_hh = rule.find("##")
+    if any(comb in rule[first_hh + 2 :] for comb in ("||", "&&", "%%")):
+        return rule, None, "", False
+    parts = rule.split("##")
+    if len(parts) < 2:
+        return rule, None, "", False
     core_rule = parts[0]
     pattern = parts[1]
+    if len(parts) == 2:
+        # Legado single `##regex` means delete all matches (replace with empty string)
+        return core_rule, pattern, "", False
+    first_only = rule.endswith("###")
     replacement = parts[2]
     if first_only and replacement.endswith("#"):
         replacement = replacement[:-1]
@@ -615,6 +838,18 @@ def _eval_xpath_subset(node: Any, xpath: str) -> List[Any]:
 
     current: List[Any] = [node]
     for axis, seg in steps:
+        if seg == ".":
+            continue
+        if seg == "..":
+            parents: List[Any] = []
+            seen_p: set[int] = set()
+            for item in current:
+                p = _node_parent(item)
+                if p is not None and id(p) not in seen_p:
+                    seen_p.add(id(p))
+                    parents.append(p)
+            current = parents
+            continue
         if seg == "text()":
             out: List[Any] = []
             for item in current:
@@ -625,6 +860,13 @@ def _eval_xpath_subset(node: Any, xpath: str) -> List[Any]:
             attr_name = seg[1:]
             return [_node_attr(item, attr_name) for item in current if _is_dom_node(item)]
 
+        # Support explicit XPath axes: following-sibling::, preceding-sibling::, ancestor::, child::, descendant::, self::, parent::
+        explicit_axis = ""
+        m_ax = re.match(r"^([a-zA-Z\-]+)::(.*)$", seg)
+        if m_ax:
+            explicit_axis = m_ax.group(1).lower()
+            seg = m_ax.group(2).strip()
+
         # Parse tag and predicates [...]
         m_tag = re.match(r"^([a-zA-Z0-9_\-\*]+)", seg)
         tag = m_tag.group(1) if m_tag else "*"
@@ -633,6 +875,8 @@ def _eval_xpath_subset(node: Any, xpath: str) -> List[Any]:
         css_parts: List[str] = [tag]
         idx_filter: Optional[int] = None
         last_flag = False
+        text_contains: List[str] = []
+        text_equals: List[str] = []
         for pr in preds:
             pr_s = pr.strip()
             if pr_s == "last()":
@@ -640,6 +884,14 @@ def _eval_xpath_subset(node: Any, xpath: str) -> List[Any]:
             elif re.match(r"^\d+$", pr_s):
                 idx_filter = int(pr_s) - 1  # XPath is 1-based
             else:
+                m_tc = re.match(r"contains\(\s*(?:text\(\)|\.)\s*,\s*['\"]([^'\"]*)['\"]\s*\)", pr_s)
+                if m_tc:
+                    text_contains.append(m_tc.group(1))
+                    continue
+                m_te = re.match(r"(?:text\(\)|\.)\s*=\s*['\"]([^'\"]*)['\"]", pr_s)
+                if m_te:
+                    text_equals.append(m_te.group(1))
+                    continue
                 m_eq = re.match(r"@([a-zA-Z0-9_\-]+)\s*=\s*['\"]([^'\"]*)['\"]", pr_s)
                 if m_eq:
                     css_parts.append(f'[{m_eq.group(1)}="{m_eq.group(2)}"]')
@@ -654,23 +906,46 @@ def _eval_xpath_subset(node: Any, xpath: str) -> List[Any]:
 
         css_sel = "".join(css_parts)
         matched: List[Any] = []
+        seen_ids: set[int] = set()
+
+        def _push_unique(cand: Any) -> None:
+            cid = id(cand)
+            if cid not in seen_ids:
+                seen_ids.add(cid)
+                matched.append(cand)
+
         for item in current:
             if not _is_dom_node(item):
                 continue
-            if axis == "child":
-                children = _node_children(item)
-                for ch in children:
-                    if isinstance(ch, _LiteNode):
-                        if ch.matches_simple(css_sel):
-                            matched.append(ch)
-                    elif HAS_BS4 and Tag is not None and isinstance(ch, Tag):
-                        if tag == "*" or ch.name == tag:
-                            if all(
-                                ch in _css_select(item, css_sel) for _ in (0,)
-                            ):
-                                matched.append(ch)
+            if explicit_axis == "following-sibling":
+                for sib in _node_following_siblings(item):
+                    if _node_matches_xpath_step(sib, tag, css_sel, text_contains, text_equals):
+                        _push_unique(sib)
+            elif explicit_axis == "preceding-sibling":
+                for sib in _node_preceding_siblings(item):
+                    if _node_matches_xpath_step(sib, tag, css_sel, text_contains, text_equals):
+                        _push_unique(sib)
+            elif explicit_axis == "ancestor":
+                for anc in _node_ancestors(item):
+                    if _node_matches_xpath_step(anc, tag, css_sel, text_contains, text_equals):
+                        _push_unique(anc)
+            elif explicit_axis == "parent":
+                p = _node_parent(item)
+                if p is not None and _node_matches_xpath_step(p, tag, css_sel, text_contains, text_equals):
+                    _push_unique(p)
+            elif explicit_axis == "self":
+                if _node_matches_xpath_step(item, tag, css_sel, text_contains, text_equals):
+                    _push_unique(item)
+            elif explicit_axis == "child" or (not explicit_axis and axis == "child"):
+                for ch in _node_children(item):
+                    if _node_matches_xpath_step(ch, tag, css_sel, text_contains, text_equals):
+                        _push_unique(ch)
             else:
-                matched.extend(_css_select(item, css_sel))
+                for cand in _css_select(item, css_sel):
+                    if (not text_contains and not text_equals) or _node_matches_xpath_step(
+                        cand, tag, css_sel, text_contains, text_equals
+                    ):
+                        _push_unique(cand)
         if last_flag:
             matched = [matched[-1]] if matched else []
         elif idx_filter is not None:
@@ -782,7 +1057,15 @@ class AnalyzeRule:
             except (JsRuntimeError, JsSandboxViolation):
                 return ""
 
-        return re.sub(r"\{\{(.+?)\}\}", _repl_brace, rule)
+        rule = re.sub(r"\{\{(.+?)\}\}", _repl_brace, rule)
+        # Also support Legado single-brace JSONPath interpolation e.g. {$.bookid}
+        if "{$" in rule:
+            rule = re.sub(
+                r"\{(\$\.[^}]+)\}",
+                lambda m: self.get_string(m.group(1).strip()),
+                rule,
+            )
+        return rule
 
     def _eval_js_segments(self, rule: str, current: Any) -> Tuple[Any, str]:
         """支持规则尾部或内联 <js>...</js> 与 @js:...。"""
@@ -804,8 +1087,55 @@ class AnalyzeRule:
 
         if prefix:
             res = self._eval_single(prefix, current)
+            if isinstance(res, list) and len(res) == 1:
+                res = _node_text(res[0]) if _is_dom_node(res[0]) else res[0]
         else:
             res = current
+
+        def _make_rule_eval(ctx_content: Any):
+            holder = {"content": ctx_content}
+
+            def _get_str(sub_rule: str, is_url: bool = False) -> str:
+                ar = AnalyzeRule(
+                    holder["content"],
+                    self.base_url,
+                    variables=self.variables,
+                    js_runtime=self.js_runtime,
+                    source_ctx=self.source_ctx,
+                    book_ctx=self.book_ctx,
+                )
+                return ar.get_string(sub_rule, is_url=is_url)
+
+            def _get_str_list(sub_rule: str, is_url: bool = False) -> List[str]:
+                ar = AnalyzeRule(
+                    holder["content"],
+                    self.base_url,
+                    variables=self.variables,
+                    js_runtime=self.js_runtime,
+                    source_ctx=self.source_ctx,
+                    book_ctx=self.book_ctx,
+                )
+                return ar.get_string_list(sub_rule, is_url=is_url)
+
+            def _get_els(sub_rule: str) -> List[Any]:
+                ar = AnalyzeRule(
+                    holder["content"],
+                    self.base_url,
+                    variables=self.variables,
+                    js_runtime=self.js_runtime,
+                    source_ctx=self.source_ctx,
+                    book_ctx=self.book_ctx,
+                )
+                return ar.get_elements(sub_rule)
+
+            def _set_content(new_c: Any, new_base: str = "") -> None:
+                holder["content"] = new_c
+                if new_base:
+                    self.base_url = new_base
+
+            return _get_str, _get_str_list, _get_els, _set_content
+
+        rule_fn, str_list_fn, els_fn, set_c_fn = _make_rule_eval(current)
 
         for code in js_blocks:
             res = self.js_runtime.eval_js(
@@ -815,6 +1145,10 @@ class AnalyzeRule:
                 source_ctx=self.source_ctx,
                 book_ctx=self.book_ctx,
                 variables=self.variables,
+                rule_eval=rule_fn,
+                string_list_eval=str_list_fn,
+                elements_eval=els_fn,
+                content_setter=set_c_fn,
             )
         if trailing_js is not None:
             res = self.js_runtime.eval_js(
@@ -824,6 +1158,10 @@ class AnalyzeRule:
                 source_ctx=self.source_ctx,
                 book_ctx=self.book_ctx,
                 variables=self.variables,
+                rule_eval=rule_fn,
+                string_list_eval=str_list_fn,
+                elements_eval=els_fn,
+                content_setter=set_c_fn,
             )
         return res, ""
 
@@ -845,9 +1183,12 @@ class AnalyzeRule:
                 slice_spec = m_excl.group(2)
 
         out: List[Any] = []
-        # Check dot index suffix on tag/class/id e.g. tag.a.0 or class.foo.-1
+        # Check dot index suffix on tag/class/id/text OR shorthand selector e.g. a.0, div.-1, .meta-item.1
         dot_idx: Optional[str] = None
-        if re.match(r"^(tag|class|id)\.[^.]+\.-?\d+$", s):
+        if re.match(r"^(tag|class|id|text)\.[^.]+\.-?\d+$", s):
+            base, dot_idx = s.rsplit(".", 1)
+            s = base
+        elif re.match(r"^[.#a-zA-Z][a-zA-Z0-9_\-\.\#\[\]\=\'\"]*\.-?\d+$", s):
             base, dot_idx = s.rsplit(".", 1)
             s = base
 
@@ -864,6 +1205,8 @@ class AnalyzeRule:
                 out.append(_node_html(item))
             elif s == "all":
                 out.append(_node_outer_html(item))
+            elif s.startswith("text."):
+                out.extend(_find_elements_by_text(item, s[5:].strip()))
             elif s.startswith("id."):
                 out.extend(_css_select(item, f"#{s[3:].strip()}"))
             elif s.startswith("class."):
@@ -886,6 +1229,8 @@ class AnalyzeRule:
                         out.extend(_css_select(item, s))
                 elif isinstance(item, dict) and s in item:
                     out.append(item[s])
+                elif isinstance(item, str):
+                    out.extend(_css_select(item, s))
             else:
                 out.extend(_css_select(item, s))
 
@@ -924,6 +1269,16 @@ class AnalyzeRule:
         if not r:
             return []
 
+        # Per-branch ##regex##rep support (e.g. inside || / && branches)
+        branch_pat: Optional[str] = None
+        branch_rep = ""
+        branch_first = False
+        if "##" in r and "@js:" not in r and not re.search(r"<js>.*?</js>", r, flags=re.DOTALL | re.IGNORECASE):
+            r, branch_pat, branch_rep, branch_first = _split_regex_replace(r)
+            r = r.strip()
+            if not r:
+                return []
+
         # Reverse prefix
         reverse = False
         if r.startswith("-") and not r.startswith("->"):
@@ -931,7 +1286,10 @@ class AnalyzeRule:
             r = r[1:].strip()
 
         # Dispatch by rule prefix
-        if r.startswith("@js:") or re.search(r"<js>.*?</js>", r, flags=re.DOTALL | re.IGNORECASE):
+        if r == "$":
+            parsed = _try_parse_json(current)
+            res = [parsed] if parsed is not None else [current]
+        elif "@js:" in r or re.search(r"<js>.*?</js>", r, flags=re.DOTALL | re.IGNORECASE):
             res, _ = self._eval_js_segments(r, current)
         elif r.lower().startswith("@json:") or r.startswith("$.") or r.startswith("$["):
             data = _try_parse_json(current)
@@ -962,6 +1320,17 @@ class AnalyzeRule:
 
         if reverse and isinstance(res, list):
             res = list(reversed(res))
+        if branch_pat:
+            seq = res if isinstance(res, list) else [res]
+            cleaned_seq: List[Any] = []
+            for it in seq:
+                if it is None:
+                    continue
+                sv = _node_text(it) if _is_dom_node(it) else str(it)
+                sv = _apply_regex_replace(sv, branch_pat, branch_rep, branch_first).strip()
+                if sv:
+                    cleaned_seq.append(sv)
+            return cleaned_seq
         return res
 
     def _eval_combinators(self, rule: str, current: Any) -> List[Any]:
@@ -1026,9 +1395,20 @@ class AnalyzeRule:
             if is_url and self.base_url:
                 val = urljoin(self.base_url, val)
             return [val]
+        had_template = "{{" in r and "}}" in r
         r = self._interpolate_templates(r)
         core, pat, rep, first_only = _split_regex_replace(r)
-        items = self._eval_combinators(core, self.content)
+        is_literal_url = core.startswith(("http://", "https://")) and not any(
+            tok in core for tok in ("@js:", "<js>", "@css:", "@json:", "@xpath:", "||", "&&", "%%")
+        )
+        if is_literal_url or (
+            had_template
+            and not core.startswith(("@", "$", "//", "./", ":", "-"))
+            and not any(tok in core for tok in ("@js:", "<js>", "@", "||", "&&", "%%"))
+        ):
+            items: List[Any] = [core] if core else []
+        else:
+            items = self._eval_combinators(core, self.content)
         out: List[str] = []
         for item in items:
             if item is None:
@@ -1070,15 +1450,61 @@ def apply_init_rule(raw_content: Any, init_rule: str, base_url: str = "", **kwar
 _RED_JS_PATTERNS = (
     r"\bPackages\.",
     r"\bJavaImporter\b",
-    r"\bandroid\.",
+    r"\bandroid\.(?:util|os|net|content|text|webkit|app|graphics|provider|database|view|widget)\.",
     r"\bjava\.io\.File\b",
 )
 
-_RED_XPATH_PATTERNS = (
-    r"preceding-sibling::",
-    r"following-sibling::",
-    r"ancestor::",
+_RED_XPATH_PATTERNS: Tuple[str, ...] = ()
+
+_REAL_LOGIN_URL_RE = re.compile(
+    r"(?:login|signin|sign_in|passport|auth|userdetail|usercenter|member|account|oauth|ucenter|register|reg\.php)",
+    re.IGNORECASE,
 )
+_REAL_LOGIN_JS_RE = re.compile(
+    r"(?:password|passwd|loginCheck|getLoginInfo|putLoginInfo|setLoginHeader|cookie|token|signin|登录账号|密码)",
+    re.IGNORECASE,
+)
+_INFO_ONLY_DOMAINS = (
+    "space.bilibili.com",
+    "bilibili.com/video",
+    "github.com",
+    "gitee.com",
+    "t.me/",
+    "weibo.com",
+    "zhihu.com",
+    "mp.weixin.qq.com",
+)
+
+
+def _needs_real_login(source: Dict[str, Any]) -> bool:
+    """区分真实登录态需求与仅含作者主页/公告/空占位的 loginUrl/loginUi。"""
+    login_check = str(source.get("loginCheckJs") or "").strip()
+    if login_check:
+        return True
+    login_url = str(source.get("loginUrl") or "").strip()
+    if not login_url:
+        return False
+    # Placeholder JSON like {"url": ""} or {"url": "null"}
+    if login_url.startswith("{") and login_url.endswith("}"):
+        try:
+            obj = json.loads(login_url)
+            if isinstance(obj, dict):
+                inner = str(obj.get("url") or "").strip().lower()
+                if inner in ("", "null", "none"):
+                    return False
+                login_url = str(obj.get("url") or "").strip()
+        except Exception:
+            pass
+    low = login_url.lower()
+    if low in ("null", "none", "about:blank"):
+        return False
+    if any(dom in low for dom in _INFO_ONLY_DOMAINS):
+        return False
+    if low.startswith(("http://", "https://")):
+        # Bare homepage (path is "" or "/" or "/index.*") usually serves as optional browser entry, not a hard login gate
+        return bool(_REAL_LOGIN_URL_RE.search(login_url))
+    # JS snippet inside loginUrl: only flag if it actually deals with credentials/cookies/tokens
+    return bool(_REAL_LOGIN_JS_RE.search(login_url))
 
 
 def inspect_book_source(source: Dict[str, Any]) -> Dict[str, Any]:
@@ -1125,11 +1551,11 @@ def inspect_book_source(source: Dict[str, Any]) -> Dict[str, Any]:
             flags=re.IGNORECASE,
         ):
             level = "yellow"
-            reasons.append("依赖 WebView 动态过盾或 webJs 渲染")
+            reasons.append("需 WebView 动态过盾/渲染（桌面端已自动接通本机浏览器桥接）")
             features.append("webview")
-        if source.get("loginUrl") or source.get("loginUi"):
+        if _needs_real_login(source):
             level = "yellow"
-            reasons.append("包含 loginUrl / loginUi，可能需要登录态 Cookie")
+            reasons.append("可能需要登录态 Cookie（可在书源管理中粘贴 Cookie）")
             features.append("login-required")
 
     return {

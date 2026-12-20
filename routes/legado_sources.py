@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import urllib.parse
 from typing import Any
 from urllib.parse import ParseResult
@@ -13,7 +14,7 @@ from core.legado_engine import (
     match_chapter_for_source_switch,
     normalize_book_key,
 )
-from core.legado_net import AnalyzeUrl, NetworkFetchError, SSRFError, fetch_url
+from core.legado_net import AnalyzeUrl, NetworkFetchError, SSRFError, SourceCookieJar, fetch_url
 from core.legado_rules import inspect_book_source
 from core.reader_db import ReaderDB, get_reader_db, now_ms
 from core.reader_migration import migrate_v07_reader_data
@@ -241,6 +242,14 @@ def _upsert_source(db: ReaderDB, src: dict[str, Any]) -> tuple[str, dict[str, An
     }
 
 
+def _norm_exact_title(text: Any) -> str:
+    s = str(text or "").strip().lower()
+    if not s:
+        return ""
+    s = re.sub(r"[\s\u3000《》<>「」『』【】\[\]()（）:：·\-—_]+", "", s)
+    return s
+
+
 def _collect_source_urls(body: dict[str, Any]) -> list[str]:
     urls: list[str] = []
     single = body.get("source_url")
@@ -265,44 +274,132 @@ def _collect_source_urls(body: dict[str, Any]) -> list[str]:
     return out
 
 
-def _aggregate_search_results(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _normalize_source_entry(s: dict[str, Any], fallback: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "source_url": s.get("source_url") or s.get("sourceUrl") or s.get("origin") or fallback.get("source_url") or fallback.get("sourceUrl") or "",
+        "source_name": s.get("source_name") or s.get("sourceName") or s.get("originName") or fallback.get("source_name") or fallback.get("sourceName") or "",
+        "book_url": s.get("book_url") or s.get("bookUrl") or fallback.get("book_url") or fallback.get("bookUrl") or "",
+        "latest_chapter": s.get("latest_chapter") or s.get("lastChapter") or s.get("latestChapter") or "",
+        "word_count": s.get("word_count") or s.get("wordCount") or fallback.get("word_count") or fallback.get("wordCount") or "",
+        "cover_url": s.get("cover_url") or s.get("coverUrl") or fallback.get("cover_url") or fallback.get("coverUrl") or "",
+    }
+
+
+def _flatten_search_results(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("book_name") or "").strip()
+        author = str(item.get("author") or "").strip()
+        raw_sub = item.get("sources") if isinstance(item.get("sources"), list) and item.get("sources") else [item]
+        for s in raw_sub:
+            if not isinstance(s, dict):
+                continue
+            se = _normalize_source_entry(s, item)
+            out.append({
+                "name": name,
+                "author": author,
+                "intro": item.get("intro") or "",
+                "kind": item.get("kind") or "",
+                "source_url": se["source_url"],
+                "source_name": se["source_name"],
+                "book_url": se["book_url"],
+                "latest_chapter": se["latest_chapter"],
+                "word_count": se["word_count"],
+                "cover_url": se["cover_url"],
+            })
+    return out
+
+
+def _search_relevance_score(name: str, author: str, keyword: str, source_count: int = 1, has_cover: bool = False, has_latest: bool = False) -> tuple[int, int, int, int]:
+    kw_key = _norm_exact_title(keyword)
+    name_key = _norm_exact_title(name)
+    author_key = _norm_exact_title(author)
+    score = 0
+    if kw_key:
+        if name_key == kw_key:
+            score += 10000
+        elif name_key.startswith(kw_key):
+            score += 6500 - min(500, len(name_key) * 6)
+        elif kw_key in name_key:
+            score += 4500 - min(800, (len(name_key) - len(kw_key)) * 12)
+        elif name_key and name_key in kw_key and len(name_key) >= 2:
+            score += 2200
+        if author_key == kw_key:
+            score += 3600
+        elif kw_key in author_key:
+            score += 2000
+        if score == 0:
+            # Character overlap fallback for partial matches; unrelated spam stays near 0
+            kw_chars = set(kw_key)
+            if kw_chars:
+                hit_n = sum(1 for c in kw_chars if c in name_key)
+                hit_a = sum(1 for c in kw_chars if c in author_key)
+                ratio = max(hit_n, hit_a) / float(len(kw_chars))
+                if ratio >= 0.5:
+                    score += int(ratio * 900)
+    # Relevant books get boosted by multi-source agreement; unrelated books stay at bottom
+    src_bonus = min(max(1, int(source_count)), 25) * (80 if score > 0 else 5)
+    meta_bonus = (20 if has_cover else 0) + (20 if has_latest else 0)
+    return (score + src_bonus + meta_bonus, score, int(source_count), -len(name_key or name))
+
+
+def _aggregate_search_results(items: list[dict[str, Any]], keyword: str = "") -> list[dict[str, Any]]:
     grouped: dict[str, dict[str, Any]] = {}
     for item in items:
+        if not isinstance(item, dict):
+            continue
         name = str(item.get("name") or item.get("book_name") or "").strip()
         author = str(item.get("author") or "").strip()
         key = normalize_book_key(name, author)
         if not key:
             key = f"{name}::{author}".lower()
+        raw_sub = item.get("sources") if isinstance(item.get("sources"), list) and item.get("sources") else [item]
+        src_entries = [_normalize_source_entry(s, item) for s in raw_sub if isinstance(s, dict)]
+        if not src_entries:
+            continue
+        first_src = src_entries[0]
         entry = grouped.get(key)
-        src_entry = {
-            "source_url": item.get("source_url") or item.get("origin") or "",
-            "source_name": item.get("source_name") or item.get("originName") or "",
-            "book_url": item.get("book_url") or item.get("bookUrl") or "",
-            "latest_chapter": item.get("latest_chapter") or item.get("latestChapter") or "",
-            "word_count": item.get("word_count") or item.get("wordCount") or "",
-            "cover_url": item.get("cover_url") or item.get("coverUrl") or "",
-        }
         if entry is None:
             grouped[key] = {
                 "book_key": key,
                 "name": name,
                 "author": author,
                 "intro": item.get("intro") or "",
-                "cover_url": src_entry["cover_url"],
+                "cover_url": first_src["cover_url"],
                 "kind": item.get("kind") or "",
-                "latest_chapter": src_entry["latest_chapter"],
-                "word_count": src_entry["word_count"],
-                "source_count": 1,
-                "sources": [src_entry],
+                "latest_chapter": first_src["latest_chapter"],
+                "word_count": first_src["word_count"],
+                "source_count": len(src_entries),
+                "sources": src_entries,
             }
         else:
-            if not entry.get("cover_url") and src_entry["cover_url"]:
-                entry["cover_url"] = src_entry["cover_url"]
+            if not entry.get("cover_url") and first_src["cover_url"]:
+                entry["cover_url"] = first_src["cover_url"]
             if not entry.get("intro") and item.get("intro"):
                 entry["intro"] = item.get("intro")
-            entry["sources"].append(src_entry)
+            existing_pairs = {(x.get("source_url"), x.get("book_url")) for x in entry["sources"]}
+            for se in src_entries:
+                pair = (se.get("source_url"), se.get("book_url"))
+                if pair not in existing_pairs:
+                    entry["sources"].append(se)
+                    existing_pairs.add(pair)
             entry["source_count"] = len(entry["sources"])
-    return list(grouped.values())
+    out = list(grouped.values())
+    if keyword:
+        out.sort(
+            key=lambda e: _search_relevance_score(
+                str(e.get("name") or ""),
+                str(e.get("author") or ""),
+                keyword,
+                int(e.get("source_count") or 1),
+                bool(e.get("cover_url")),
+                bool(e.get("latest_chapter")),
+            ),
+            reverse=True,
+        )
+    return out
 
 
 def handle_get(handler: Any, path: str, parsed: ParseResult) -> bool:
@@ -362,6 +459,29 @@ def handle_get(handler: Any, path: str, parsed: ParseResult) -> bool:
                 "groups": sorted(groups_set),
                 "health_counts": health_counts,
                 "total": len(sources),
+            },
+        )
+
+    if path == "/api/legado/sources/cookie":
+        source_url = _get_query_param(qs, "source_url").strip()
+        if not source_url:
+            return _send_json(handler, {"ok": False, "error": "missing source_url"}, status=400)
+        db = _get_db(store)
+        jar = SourceCookieJar(db=db, source_url=source_url)
+        cookie_str = jar.get_cookie_header(source_url, source_url=source_url)
+        if not cookie_str:
+            exported = jar.export_dict()
+            for k, v in exported.items():
+                if k.startswith(f"{source_url}|") and v:
+                    cookie_str = "; ".join(f"{ck}={cv}" for ck, cv in v.items())
+                    break
+        return _send_json(
+            handler,
+            {
+                "ok": True,
+                "source_url": source_url,
+                "cookie": cookie_str,
+                "has_cookie": bool(cookie_str),
             },
         )
 
@@ -480,11 +600,15 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                 raw_sources = list(val)
             else:
                 return _send_json(handler, {"ok": False, "error": "invalid sources field"}, status=400)
-        elif body.get("raw_text"):
-            try:
-                parsed_json = json.loads(str(body["raw_text"]))
-            except json.JSONDecodeError as exc:
-                return _send_json(handler, {"ok": False, "error": f"invalid JSON: {exc}"}, status=400)
+        elif body.get("raw_text") or body.get("raw_json"):
+            raw_val = body.get("raw_text") if body.get("raw_text") is not None and str(body.get("raw_text")).strip() != "" else body.get("raw_json")
+            if isinstance(raw_val, (dict, list)):
+                parsed_json = raw_val
+            else:
+                try:
+                    parsed_json = json.loads(str(raw_val))
+                except json.JSONDecodeError as exc:
+                    return _send_json(handler, {"ok": False, "error": f"invalid JSON: {exc}"}, status=400)
             raw_sources = [parsed_json] if isinstance(parsed_json, dict) else (parsed_json if isinstance(parsed_json, list) else [])
         elif body.get("url"):
             url = str(body["url"]).strip()
@@ -623,25 +747,305 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
 
     if path == "/api/legado/sources/delete":
         db = _get_db(store)
+        delete_all = _parse_bool(body.get("all"), False)
         urls = _collect_source_urls(body)
-        if not urls:
+        if not delete_all and not urls:
             return _send_json(handler, {"ok": False, "error": "missing source_url or source_urls"}, status=400)
 
         ts = now_ms()
         deleted_count = 0
-        for source_url in urls:
+        if delete_all:
             cur = db.execute(
-                "UPDATE book_sources SET deleted_at = ?, updated_at = ? WHERE source_url = ? AND deleted_at IS NULL",
-                (ts, ts, source_url),
+                "UPDATE book_sources SET deleted_at = ?, updated_at = ? WHERE deleted_at IS NULL",
+                (ts, ts),
             )
-            deleted_count += getattr(cur, "rowcount", 0) or 0
+            deleted_count = getattr(cur, "rowcount", 0) or 0
+        else:
+            for source_url in urls:
+                cur = db.execute(
+                    "UPDATE book_sources SET deleted_at = ?, updated_at = ? WHERE source_url = ? AND deleted_at IS NULL",
+                    (ts, ts, source_url),
+                )
+                deleted_count += getattr(cur, "rowcount", 0) or 0
 
         try:
             db.commit()
         except Exception:
             pass
 
-        return _send_json(handler, {"ok": True, "deleted": deleted_count, "source_urls": urls})
+        return _send_json(handler, {"ok": True, "deleted": deleted_count, "source_urls": urls, "all": delete_all})
+
+    if path == "/api/legado/sources/batch":
+        db = _get_db(store)
+        action = str(body.get("action") or "").strip().lower()
+        if action not in {"delete", "enable", "disable", "set_group"}:
+            return _send_json(handler, {"ok": False, "error": f"invalid action: {action}"}, status=400)
+        scope = str(body.get("scope") or "").strip().lower()
+        urls = _collect_source_urls(body)
+        ts = now_ms()
+
+        where_parts = ["deleted_at IS NULL"]
+        params: list[Any] = []
+        if urls:
+            placeholders = ",".join("?" for _ in urls)
+            where_parts.append(f"source_url IN ({placeholders})")
+            params.extend(urls)
+        elif scope == "all":
+            pass
+        elif scope == "disabled":
+            where_parts.append("enabled = 0")
+        elif scope == "enabled":
+            where_parts.append("enabled = 1")
+        elif scope in {"red", "yellow", "green"}:
+            where_parts.append("health_level = ?")
+            params.append(scope)
+        elif scope == "group":
+            grp = str(body.get("group") or "").strip()
+            if not grp:
+                return _send_json(handler, {"ok": False, "error": "missing group for scope=group"}, status=400)
+            where_parts.append("source_group LIKE ?")
+            params.append(f"%{grp}%")
+        elif scope == "filter":
+            hl = str(body.get("health") or "").strip().lower()
+            if hl in {"green", "yellow", "red"}:
+                where_parts.append("health_level = ?")
+                params.append(hl)
+            if "enabled_filter" in body and body["enabled_filter"] not in ("", None):
+                where_parts.append("enabled = ?")
+                params.append(1 if _parse_bool(body["enabled_filter"]) else 0)
+            grp = str(body.get("group") or "").strip()
+            if grp:
+                where_parts.append("source_group LIKE ?")
+                params.append(f"%{grp}%")
+            q = str(body.get("q") or "").strip()
+            if q:
+                where_parts.append("(source_name LIKE ? OR source_url LIKE ? OR source_group LIKE ?)")
+                like_q = f"%{q}%"
+                params.extend([like_q, like_q, like_q])
+        else:
+            return _send_json(handler, {"ok": False, "error": "missing source_urls or valid scope"}, status=400)
+
+        where_sql = " AND ".join(where_parts)
+        if action == "delete":
+            cur = db.execute(f"UPDATE book_sources SET deleted_at = ?, updated_at = ? WHERE {where_sql}", tuple([ts, ts] + params))
+        elif action == "enable":
+            cur = db.execute(f"UPDATE book_sources SET enabled = 1, updated_at = ? WHERE {where_sql}", tuple([ts] + params))
+        elif action == "disable":
+            cur = db.execute(f"UPDATE book_sources SET enabled = 0, updated_at = ? WHERE {where_sql}", tuple([ts] + params))
+        else:
+            new_group = str(body.get("new_group") or "").strip()
+            cur = db.execute(f"UPDATE book_sources SET source_group = ?, updated_at = ? WHERE {where_sql}", tuple([new_group, ts] + params))
+        affected = getattr(cur, "rowcount", 0) or 0
+        try:
+            db.commit()
+        except Exception:
+            pass
+        rem = db.execute("SELECT COUNT(*) AS cnt FROM book_sources WHERE deleted_at IS NULL").fetchone()
+        return _send_json(
+            handler,
+            {"ok": True, "action": action, "affected": affected, "remaining": int(rem["cnt"] if rem else 0)},
+        )
+
+    if path == "/api/legado/sources/check_alive":
+        db = _get_db(store)
+        keyword = str(body.get("keyword") or "斗破苍穹").strip() or "斗破苍穹"
+        limit = max(1, min(120, _parse_int(body.get("limit"), 60)))
+        offset = max(0, _parse_int(body.get("offset"), 0))
+        max_workers = max(1, min(24, _parse_int(body.get("max_workers"), 18)))
+        timeout_sec = max(3.0, min(30.0, _parse_float(body.get("timeout_sec"), 12.0)))
+        per_source_timeout = max(2.0, min(10.0, _parse_float(body.get("per_source_timeout"), 4.5)))
+        disable_dead = _parse_bool(body.get("disable_dead"), False)
+        delete_dead = _parse_bool(body.get("delete_dead"), False)
+        urls = _collect_source_urls(body)
+
+        if urls:
+            target_rows = [r for u in urls if (r := _get_source_row(db, u)) is not None]
+        else:
+            rows = db.execute(
+                """
+                SELECT * FROM book_sources
+                WHERE deleted_at IS NULL AND enabled = 1
+                ORDER BY weight DESC,
+                         CASE health_level WHEN 'green' THEN 0 WHEN 'yellow' THEN 1 ELSE 2 END ASC,
+                         custom_order ASC
+                LIMIT ? OFFSET ?
+                """,
+                (limit, offset),
+            ).fetchall()
+            target_rows = [_row_to_dict(r) for r in rows]
+
+        sources_objs = [_row_to_source_obj(r) for r in target_rows]
+        engine = LegadoEngine(db=db)
+        stats: dict[str, Any] = {}
+        engine.search_multi_sources(
+            sources_objs,
+            keyword,
+            max_workers=max_workers,
+            timeout_sec=timeout_sec,
+            per_source_timeout=per_source_timeout,
+            max_results=0,
+            stats_out=stats,
+        )
+        hit_urls = list(dict.fromkeys(stats.get("hit_sources") or []))
+        hit_set = set(hit_urls)
+        checked_all_urls = [str(r.get("source_url") or "") for r in target_rows if r.get("source_url")]
+        dead_urls = [u for u in checked_all_urls if u not in hit_set]
+        ts = now_ms()
+        with db.transaction() as conn:
+            for u in hit_urls:
+                conn.execute(
+                    "UPDATE book_sources SET weight = MIN(200, MAX(weight, 100) + 15), enabled = 1, updated_at = ? WHERE source_url = ?",
+                    (ts, u),
+                )
+            if delete_dead and dead_urls:
+                for u in dead_urls:
+                    conn.execute(
+                        "UPDATE book_sources SET deleted_at = ?, updated_at = ? WHERE source_url = ? AND deleted_at IS NULL",
+                        (ts, ts, u),
+                    )
+            elif disable_dead and dead_urls:
+                for u in dead_urls:
+                    conn.execute(
+                        "UPDATE book_sources SET enabled = 0, updated_at = ? WHERE source_url = ?",
+                        (ts, u),
+                    )
+        return _send_json(
+            handler,
+            {
+                "ok": True,
+                "keyword": keyword,
+                "tested": len(target_rows),
+                "alive_count": len(hit_urls),
+                "dead_count": len(dead_urls),
+                "alive_urls": hit_urls,
+                "disabled_dead": len(dead_urls) if (disable_dead and not delete_dead) else 0,
+                "deleted_dead": len(dead_urls) if delete_dead else 0,
+                "next_offset": offset + len(target_rows),
+            },
+        )
+
+    if path == "/api/legado/sources/cookie":
+        if hasattr(handler, "_is_loopback_client") and not handler._is_loopback_client():
+            return _send_json(handler, {"ok": False, "error": "Forbidden: loopback only"}, status=403)
+        source_url = str(body.get("source_url") or "").strip()
+        if not source_url:
+            return _send_json(handler, {"ok": False, "error": "missing source_url"}, status=400)
+        target_url = str(body.get("target_url") or source_url).strip() or source_url
+        cookie_str = str(body.get("cookie") or "").strip()
+        db = _get_db(store)
+        jar = SourceCookieJar(db=db, source_url=source_url)
+        if cookie_str:
+            jar.set_cookie_string(target_url, cookie_str, source_url=source_url)
+        else:
+            jar.remove_cookie(target_url, source_url=source_url)
+        saved = jar.get_cookie_header(target_url, source_url=source_url)
+        return _send_json(
+            handler,
+            {
+                "ok": True,
+                "source_url": source_url,
+                "cookie": saved,
+                "has_cookie": bool(saved),
+            },
+        )
+
+    if path == "/api/legado/sources/optimize":
+        db = _get_db(store)
+        reinspect = _parse_bool(body.get("reinspect"), True)
+        disable_red = _parse_bool(body.get("disable_red"), True)
+        reenable_upgraded = _parse_bool(body.get("reenable_upgraded"), True)
+        delete_non_text = _parse_bool(body.get("delete_non_text"), False)
+        disable_yellow = _parse_bool(body.get("disable_yellow"), False)
+
+        rows = db.execute(
+            "SELECT * FROM book_sources WHERE deleted_at IS NULL"
+        ).fetchall()
+
+        before = {"green": 0, "yellow": 0, "red": 0}
+        after = {"green": 0, "yellow": 0, "red": 0}
+        upgraded_to_green = 0
+        upgraded_from_red = 0
+        disabled_red = 0
+        disabled_yellow = 0
+        deleted_non_text = 0
+        updated_rows = 0
+        ts = now_ms()
+
+        with db.transaction() as conn:
+            for r in rows:
+                row = _row_to_dict(r)
+                old_hl = str(row.get("health_level") or "green").lower()
+                if old_hl in before:
+                    before[old_hl] += 1
+
+                source_url = str(row.get("source_url") or "")
+                btype = _parse_int(row.get("book_source_type"), 0)
+                if delete_non_text and btype != 0:
+                    conn.execute(
+                        "UPDATE book_sources SET deleted_at = ?, updated_at = ? WHERE source_url = ?",
+                        (ts, ts, source_url),
+                    )
+                    deleted_non_text += 1
+                    continue
+
+                new_hl = old_hl
+                new_note = str(row.get("health_note") or "")
+                new_enabled = 1 if row.get("enabled") else 0
+
+                if reinspect:
+                    src = _row_to_source_obj(row)
+                    report = inspect_book_source(src) or {}
+                    new_hl = str(report.get("level") or "green").lower()
+                    if new_hl not in {"green", "yellow", "red"}:
+                        new_hl = "yellow"
+                    reasons = report.get("reasons") or []
+                    new_note = str(report.get("note") or "; ".join(str(x) for x in reasons if x))
+                    if old_hl != "green" and new_hl == "green":
+                        upgraded_to_green += 1
+                    if old_hl == "red" and new_hl != "red":
+                        upgraded_from_red += 1
+                        if reenable_upgraded:
+                            new_enabled = 1
+
+                if disable_red and new_hl == "red" and new_enabled != 0:
+                    new_enabled = 0
+                    disabled_red += 1
+                if disable_yellow and new_hl == "yellow" and new_enabled != 0:
+                    new_enabled = 0
+                    disabled_yellow += 1
+
+                if new_hl in after:
+                    after[new_hl] += 1
+
+                if (
+                    new_hl != old_hl
+                    or new_note != str(row.get("health_note") or "")
+                    or new_enabled != (1 if row.get("enabled") else 0)
+                ):
+                    conn.execute(
+                        """
+                        UPDATE book_sources
+                        SET health_level = ?, health_note = ?, enabled = ?, updated_at = ?
+                        WHERE source_url = ?
+                        """,
+                        (new_hl, new_note, new_enabled, ts, source_url),
+                    )
+                    updated_rows += 1
+
+        return _send_json(
+            handler,
+            {
+                "ok": True,
+                "before": before,
+                "after": after,
+                "updated_rows": updated_rows,
+                "upgraded_to_green": upgraded_to_green,
+                "upgraded_from_red": upgraded_from_red,
+                "disabled_red": disabled_red,
+                "disabled_yellow": disabled_yellow,
+                "deleted_non_text": deleted_non_text,
+            },
+        )
 
     if path == "/api/legado/sources/seed_demo":
         db = _get_db(store)
@@ -684,40 +1088,67 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         if not keyword:
             return _send_json(handler, {"ok": False, "error": "missing keyword"}, status=400)
         page = max(1, _parse_int(body.get("page"), 1))
-        max_workers = max(1, min(16, _parse_int(body.get("max_workers"), 6)))
-        timeout_sec = max(1.0, min(60.0, _parse_float(body.get("timeout_sec"), 12.0)))
+        max_workers = max(1, min(32, _parse_int(body.get("max_workers"), 24)))
+        timeout_sec = max(2.0, min(60.0, _parse_float(body.get("timeout_sec"), 10.0)))
+        per_source_timeout = max(2.0, min(15.0, _parse_float(body.get("per_source_timeout"), 4.5)))
+        max_sources = max(1, min(200, _parse_int(body.get("max_sources"), 80)))
+        source_offset = max(0, _parse_int(body.get("source_offset"), 0))
+        group_filter = str(body.get("group") or "").strip()
+        exact_name = str(body.get("exact_name") or "").strip()
+        exact_author = str(body.get("exact_author") or "").strip()
         aggregate = _parse_bool(body.get("aggregate"), True)
 
         db = _get_db(store)
         urls = _collect_source_urls(body)
         target_rows: list[dict[str, Any]] = []
+        total_enabled_sources = 0
         if urls:
             for u in urls:
                 r = _get_source_row(db, u)
                 if r is not None:
                     target_rows.append(r)
+            total_enabled_sources = len(target_rows)
         else:
+            where = "deleted_at IS NULL AND enabled = 1 AND raw_json LIKE '%\"searchUrl\"%'"
+            q_params: list[Any] = []
+            if group_filter:
+                where += " AND source_group LIKE ?"
+                q_params.append(f"%{group_filter}%")
+            cnt_row = db.execute(f"SELECT COUNT(*) AS cnt FROM book_sources WHERE {where}", tuple(q_params)).fetchone()
+            total_enabled_sources = int(cnt_row["cnt"] if cnt_row else 0)
             rows = db.execute(
-                """
+                f"""
                 SELECT * FROM book_sources
-                WHERE deleted_at IS NULL AND enabled = 1
-                ORDER BY custom_order ASC, weight DESC, source_name ASC
-                """
+                WHERE {where}
+                ORDER BY weight DESC,
+                         CASE health_level WHEN 'green' THEN 0 WHEN 'yellow' THEN 1 ELSE 2 END ASC,
+                         custom_order ASC,
+                         source_name ASC
+                LIMIT ? OFFSET ?
+                """,
+                tuple(q_params + [max_sources, source_offset]),
             ).fetchall()
             target_rows = [_row_to_dict(r) for r in rows]
 
         sources_objs = [_row_to_source_obj(r) for r in target_rows]
         engine = LegadoEngine(db=db)
+        search_stats: dict[str, Any] = {}
 
         try:
             if len(sources_objs) == 1:
-                raw_results = engine.search_books(sources_objs[0], keyword, page=page)
+                raw_results = engine.search_books(sources_objs[0], keyword, page=page, timeout=min(timeout_sec, 12.0))
+                search_stats["submitted"] = 1
+                search_stats["checked"] = 1
+                search_stats["hit_sources"] = [sources_objs[0].get("bookSourceUrl", "")] if raw_results else []
             elif sources_objs:
                 raw_results = engine.search_multi_sources(
                     sources_objs,
                     keyword,
                     max_workers=max_workers,
                     timeout_sec=timeout_sec,
+                    per_source_timeout=per_source_timeout,
+                    page=page,
+                    stats_out=search_stats,
                 )
             else:
                 raw_results = []
@@ -729,7 +1160,43 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             return _send_json(handler, {"ok": False, "error": str(exc)}, status=500)
 
         results_list = raw_results if isinstance(raw_results, list) else []
-        books = _aggregate_search_results(results_list) if aggregate else results_list
+        exact_key = _norm_exact_title(exact_name)
+        if exact_key:
+            results_list = [
+                it for it in results_list
+                if isinstance(it, dict) and _norm_exact_title(it.get("name") or it.get("title")) == exact_key
+            ]
+            exact_author_key = _norm_exact_title(exact_author)
+            if exact_author_key:
+                results_list.sort(
+                    key=lambda it: (
+                        0 if _norm_exact_title(it.get("author")) == exact_author_key else 1,
+                        0 if str(it.get("latest_chapter") or it.get("latestChapter") or "").strip() else 1,
+                    )
+                )
+
+        # Auto-boost weight of live sources that returned valid hits so subsequent searches hit fast!
+        if exact_key:
+            hit_urls = list(dict.fromkeys(
+                str(it.get("origin") or it.get("source_url") or "").strip()
+                for it in results_list
+                if isinstance(it, dict) and (it.get("origin") or it.get("source_url"))
+            ))
+        else:
+            hit_urls = list(dict.fromkeys(u for u in (search_stats.get("hit_sources") or []) if u))
+        if hit_urls:
+            try:
+                ts = now_ms()
+                with db.transaction() as conn:
+                    for u in hit_urls:
+                        conn.execute(
+                            "UPDATE book_sources SET weight = MIN(200, MAX(weight, 100) + 10), updated_at = ? WHERE source_url = ?",
+                            (ts, u),
+                        )
+            except Exception:
+                pass
+
+        books = _aggregate_search_results(results_list, keyword=keyword) if aggregate else _flatten_search_results(results_list)
         used_sources = [
             {
                 "source_url": r.get("source_url", ""),
@@ -737,6 +1204,7 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             }
             for r in target_rows
         ]
+        next_offset = source_offset + len(target_rows)
         return _send_json(
             handler,
             {
@@ -747,6 +1215,12 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                 "books": books,
                 "sources": used_sources,
                 "total": len(books),
+                "scanned_sources": len(target_rows),
+                "checked_sources": int(search_stats.get("checked") or len(target_rows)),
+                "hit_sources_count": len(hit_urls),
+                "total_enabled_sources": total_enabled_sources,
+                "next_offset": next_offset,
+                "has_more_sources": (not urls) and (next_offset < total_enabled_sources),
             },
         )
 

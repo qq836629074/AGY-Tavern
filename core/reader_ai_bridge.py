@@ -131,6 +131,7 @@ def transmigrate_from_chapter(
     chapter_index: int,
     *,
     protagonist_name: str = "",
+    player_role: str = "",
     mode: str = "fast",
     butterfly_wish: str = "",
     llm_call: Callable[..., Any] | None = None,
@@ -196,14 +197,21 @@ def transmigrate_from_chapter(
         "dynamic_injection": dynamic_injection,
     }
 
+    start_act = ""
+    direct_read_created = False
+    direct_read_error = ""
     try:
         sig = inspect.signature(create_direct_read_world)
         kwargs: dict[str, Any] = {}
+        one_based_start = max(1, int(chapter_index) + 1)
         candidate_args = {
-            "start_chapter": chapter_index,
+            "start_chapter": one_based_start,
             "protagonist": protagonist_name,
             "protagonist_name": protagonist_name,
+            "player_role": player_role,
             "recap": recap,
+            "extra_note": wish,
+            "auto_start": False,
             "dynamic_injection": dynamic_injection,
         }
         for k, v in candidate_args.items():
@@ -213,10 +221,12 @@ def transmigrate_from_chapter(
         if isinstance(created, dict):
             scenario_id = str(created.get("scenario_id") or scenario_id)
             session_id = str(created.get("session_id") or session_id)
-    except Exception:
-        pass
+            start_act = str(created.get("start_act") or "")
+            direct_read_created = bool(created.get("scenario_id"))
+    except Exception as exc:
+        direct_read_error = str(exc)
 
-    return {
+    out_payload: dict[str, Any] = {
         "ok": True,
         "book_id": book_id,
         "novel_id": novel_id,
@@ -226,9 +236,14 @@ def transmigrate_from_chapter(
         "entities": entities,
         "scenario_id": scenario_id,
         "session_id": session_id,
+        "start_act": start_act,
+        "direct_read_created": direct_read_created,
         "scenario_payload": scenario_payload,
         "session_patch": session_patch,
     }
+    if direct_read_error:
+        out_payload["direct_read_error"] = direct_read_error
+    return out_payload
 
 
 def build_continue_prompt_parts(

@@ -86,14 +86,30 @@ class ReaderMinimalModeTests(unittest.TestCase):
         _seed_sample_novel(self.root, "demo_book", chapters_count=5)
 
     def tearDown(self) -> None:
+        try:
+            from core.reader_db import close_reader_db
+            close_reader_db(self.root)
+        except Exception:
+            pass
         self.tmp.cleanup()
 
     def test_reader_static_routes_and_lan_pin_gate(self) -> None:
-        for route in ("/m", "/m/", "/reader", "/reader/"):
+        for route in ("/m", "/m/", "/m/legacy", "/m/legacy/", "/reader", "/reader/"):
             code, hdrs, raw = _invoke_handler(self.store, "GET", route)
             self.assertEqual(code, 200, route)
-            self.assertIn("agy_tavern_theme_v1", raw.decode("utf-8"))
+            html_text = raw.decode("utf-8")
+            self.assertIn("agy_tavern_theme_v1", html_text)
+            self.assertIn("reader.js", html_text)
+            self.assertIn("reader_tools_ui.js", html_text)
+            self.assertIn("reader_legado.js", html_text)
+            self.assertIn("reader_legado.css", html_text)
+            self.assertNotIn("/m/app.js", html_text)
             self.assertIn("content-security-policy", hdrs)
+
+        # Verify JS MIME type registration avoids broken Windows registry defaults
+        code_js, hdrs_js, _ = _invoke_handler(self.store, "GET", "/reader_legado.js")
+        self.assertEqual(code_js, 200)
+        self.assertIn("application/javascript", hdrs_js.get("content-type", "").lower())
 
         # Under --lan / companion mode, remote client without PIN cookie must be rejected with 401
         with (
@@ -127,7 +143,8 @@ class ReaderMinimalModeTests(unittest.TestCase):
             )
             self.assertEqual(code_ok, 200)
             body_m = raw_ok.decode("utf-8")
-            self.assertTrue("/m/app.js" in body_m or "reader.js" in body_m)
+            self.assertIn("reader.js", body_m)
+            self.assertIn("reader_legado.js", body_m)
 
             code_leg, _, raw_leg = _invoke_handler(
                 self.store,
@@ -341,6 +358,163 @@ class ReaderMinimalModeTests(unittest.TestCase):
         with patch.object(Path, "read_bytes", _vanish_cover):
             code_404, _, _ = _invoke_handler(self.store, "GET", "/api/novel/reader_cover/demo_book")
         self.assertEqual(code_404, 404)
+
+    def test_legado_xpath_axes_smart_inspect_cookie_optimize_and_purify(self) -> None:
+        from core.legado_rules import AnalyzeRule, inspect_book_source
+
+        # 1. XPath following-sibling / preceding-sibling / ancestor axes
+        sample_html = (
+            "<dl>"
+            "<dt>最新章节</dt><dd><a href='/c99'>第99章</a></dd>"
+            "<dt>正文卷</dt><dd><a href='/c1'>第1章 初遇</a></dd><dd><a href='/c2'>第2章 启程</a></dd>"
+            "</dl>"
+        )
+        ar = AnalyzeRule(sample_html, base_url="https://book.example")
+        ch_links = ar.get_string_list("//dt[2]/following-sibling::dd/a@href", is_url=True)
+        # Note: standard XPath attribute extraction
+        ch_hrefs = ar.get_string_list("//dt[2]/following-sibling::dd/a/@href", is_url=True)
+        ch_titles = ar.get_string_list("//dt[2]/following-sibling::dd/a/text()")
+        self.assertEqual(ch_hrefs, ["https://book.example/c1", "https://book.example/c2"])
+        self.assertEqual(ch_titles, ["第1章 初遇", "第2章 启程"])
+        self.assertEqual(ar.get_string("//dt[contains(text(),'正文')]/following-sibling::dd[1]/a/text()"), "第1章 初遇")
+        self.assertEqual(ar.get_string("//a[@href='/c2']/ancestor::dl/dt[1]/text()"), "最新章节")
+        self.assertIsInstance(ch_links, list)
+
+        # 2. Smart inspect_book_source: no false-positive red on android.jjwxc.net or decorative loginUrl
+        jjwxc_src = {
+            "bookSourceName": "晋江测试源",
+            "bookSourceUrl": "https://android.jjwxc.net",
+            "bookSourceType": 0,
+            "ruleToc": {"chapterList": "//dt[2]/following-sibling::dd/a"},
+            "loginUrl": '{"url": "null"}',
+        }
+        rep_jj = inspect_book_source(jjwxc_src)
+        self.assertEqual(rep_jj["level"], "green")
+
+        info_login_src = {
+            "bookSourceName": "整理包源",
+            "bookSourceUrl": "https://info.example",
+            "bookSourceType": 0,
+            "loginUrl": "https://space.bilibili.com/501149848",
+        }
+        self.assertEqual(inspect_book_source(info_login_src)["level"], "green")
+
+        real_login_src = {
+            "bookSourceName": "登录源",
+            "bookSourceUrl": "https://vip.example",
+            "bookSourceType": 0,
+            "loginUrl": "https://vip.example/login.php",
+        }
+        self.assertEqual(inspect_book_source(real_login_src)["level"], "yellow")
+
+        # 3. Source cookie GET/POST & optimize API
+        code_imp, _, _ = _invoke_handler(
+            self.store,
+            "POST",
+            "/api/legado/sources/import",
+            body={"sources": [jjwxc_src, real_login_src]},
+        )
+        self.assertEqual(code_imp, 200)
+
+        code_ck_set, _, raw_ck_set = _invoke_handler(
+            self.store,
+            "POST",
+            "/api/legado/sources/cookie",
+            body={"source_url": "https://vip.example", "cookie": "sid=abc123; uid=42"},
+        )
+        self.assertEqual(code_ck_set, 200)
+        self.assertTrue(json.loads(raw_ck_set.decode("utf-8"))["has_cookie"])
+
+        code_ck_get, _, raw_ck_get = _invoke_handler(
+            self.store,
+            "GET",
+            "/api/legado/sources/cookie?source_url=https%3A%2F%2Fvip.example",
+        )
+        self.assertEqual(code_ck_get, 200)
+        self.assertIn("sid=abc123", json.loads(raw_ck_get.decode("utf-8"))["cookie"])
+
+        code_opt, _, raw_opt = _invoke_handler(
+            self.store,
+            "POST",
+            "/api/legado/sources/optimize",
+            body={"reinspect": True, "disable_red": True},
+        )
+        self.assertEqual(code_opt, 200)
+        self.assertTrue(json.loads(raw_opt.decode("utf-8"))["ok"])
+
+        # 4. Chapter endpoint applies enabled replace_rules (and respects raw=1 opt-out)
+        code_r, _, _ = _invoke_handler(
+            self.store,
+            "POST",
+            "/api/reader/replace_rules/upsert",
+            body={"name": "去灯塔", "pattern": "灯塔", "replacement": "星塔", "is_regex": False, "enabled": True},
+        )
+        self.assertEqual(code_r, 200)
+        code_sh, _, raw_sh = _invoke_handler(self.store, "GET", "/api/reader/shelf")
+        self.assertEqual(code_sh, 200)
+        books = json.loads(raw_sh.decode("utf-8")).get("books") or []
+        local_bk = next((b for b in books if b.get("local_novel_id") == "demo_book"), None)
+        self.assertIsNotNone(local_bk)
+        code_ch, _, raw_ch = _invoke_handler(
+            self.store, "GET", f"/api/reader/chapter?book_id={local_bk['book_id']}&index=0"
+        )
+        self.assertEqual(code_ch, 200)
+        ch_data = json.loads(raw_ch.decode("utf-8"))
+        self.assertTrue(ch_data.get("purified"))
+        self.assertIn("星塔", ch_data.get("content", ""))
+        code_ch_raw, _, raw_ch_raw = _invoke_handler(
+            self.store, "GET", f"/api/reader/chapter?book_id={local_bk['book_id']}&index=0&raw=1"
+        )
+        self.assertEqual(code_ch_raw, 200)
+        self.assertIn("灯塔", json.loads(raw_ch_raw.decode("utf-8")).get("content", ""))
+
+    def test_legado_real_community_source_compat_fixes(self) -> None:
+        from core.legado_js_runtime import LegadoJsRuntime, quickjs_available
+        from core.legado_net import AnalyzeUrl
+        from core.legado_rules import AnalyzeRule
+
+        html_doc = (
+            "<div class='search_list'>"
+            "<a href='/book/1'>《斗破苍穹》</a>"
+            "<a href='/cat/1'>玄幻</a>"
+            "<a href='/author/1'>天蚕土豆</a>"
+            "<span class='meta-item'>第一项</span><span class='meta-item'>第二项</span>"
+            "<div class='pager'><a href='/page/2'>下一页</a></div>"
+            "</div>"
+        )
+        ar = AnalyzeRule(html_doc, base_url="https://novel.example")
+        # 1. Single ##regex delete + shorthand a.0 / a.2 / .meta-item.1
+        self.assertEqual(ar.get_string("a.0@text##《|》"), "斗破苍穹")
+        self.assertEqual(ar.get_string("a.2@text"), "天蚕土豆")
+        self.assertEqual(ar.get_string(".meta-item.1@text"), "第二项")
+        # 2. text.<keyword> selector
+        self.assertEqual(ar.get_string("text.下一页@href", is_url=True), "https://novel.example/page/2")
+        # 3. Jsoup :contains() and :eq()
+        self.assertEqual(ar.get_string("@css:a:contains(玄幻)@text"), "玄幻")
+        self.assertEqual(ar.get_string("@css:span.meta-item:eq(1)@text"), "第二项")
+        # 4. Single-brace {$.bookid} JSONPath interpolation
+        jar = AnalyzeRule('{"bookid": 9527, "title": "测试书"}', base_url="https://api.example")
+        self.assertEqual(
+            jar.get_string("https://api.example/info?id={$.bookid}", is_url=True),
+            "https://api.example/info?id=9527",
+        )
+        # 5. Built-in AnalyzeUrl {{java.encodeURI(key, 'gb2312')}} without requiring JS
+        au = AnalyzeUrl(
+            "/pserchs.php,{\"body\": \"s={{java.encodeURI(key, 'gb2312')}}&type=articlename\", \"method\": \"POST\"}",
+            key="斗破",
+            base_url="https://gbk.example",
+        )
+        self.assertIn("s=%B6%B7%C6%C6&type=articlename", au.body or "")
+        # 6. Rhino destructuring arrow normalization `[a, b] =>` + Array.toArray() + java.toNumChapter()
+        if quickjs_available():
+            rt = LegadoJsRuntime(timeout_ms=1000)
+            out = rt.eval_js(
+                "var res=[]; [['男频','0'],['女频','1']].map([t,g]=>res.push(t+':'+g)); res.toArray().join(',');"
+            )
+            self.assertEqual(out, "男频:0,女频:1")
+            self.assertEqual(rt.eval_js("java.toNumChapter('第一百二十章 初遇')"), "第120章 初遇")
+            # 7. Trailing @js: after extraction rule
+            self.assertEqual(ar.get_string("a.2@text@js:result + ' 著'"), "天蚕土豆 著")
 
 
 if __name__ == "__main__":

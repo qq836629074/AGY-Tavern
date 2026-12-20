@@ -7,12 +7,14 @@ the Legado engine.
 
 from __future__ import annotations
 
+import base64
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, timedelta
 import hashlib
 import json
 import logging
 from pathlib import Path
+import re
 import threading
 from typing import Any
 from urllib.parse import ParseResult, parse_qs, quote
@@ -22,6 +24,7 @@ from core.direct_read import _load_novel_chapters
 from core.legado_demo_sources import seed_demo_sources_if_empty
 from core.legado_engine import LegadoEngine
 from core.legado_net import NetworkFetchError, SSRFError, fetch_image_proxy
+from core.legado_replace import list_replace_rules, purify_text
 from core.reader_db import ReaderDB, get_reader_db, now_ms
 from core.reader_migration import migrate_v07_reader_data
 
@@ -29,6 +32,10 @@ logger = logging.getLogger(__name__)
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_ROOTS: set[str] = set()
+
+_CHAPTER_INFLIGHT_LOCK = threading.Lock()
+_CHAPTER_INFLIGHT: dict[tuple[str, int], dict[str, Any]] = {}
+_PREFETCH_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="reader-prefetch")
 
 _BOOK_UPDATE_WHITELIST = (
     "name",
@@ -128,7 +135,7 @@ def _load_source_dict(db: ReaderDB, source_url: str) -> dict[str, Any] | None:
 
 
 def _extract_local_chapter_text(chapter_item: dict[str, Any]) -> str:
-    content = chapter_item.get("content")
+    content = chapter_item.get("content") or chapter_item.get("text")
     if isinstance(content, str) and content:
         return content
     file_path = chapter_item.get("file")
@@ -158,7 +165,8 @@ def _load_local_chapter_text(
     if not local_novel_id:
         return cached or ""
     try:
-        _manifest, chapters = _load_novel_chapters(store, local_novel_id)
+        root_path = Path(getattr(store, "root", store))
+        _manifest, chapters = _load_novel_chapters(root_path, local_novel_id)
     except Exception as exc:
         logger.warning("Failed to load local novel %s: %s", local_novel_id, exc)
         return cached or ""
@@ -314,6 +322,152 @@ def _handle_get_shelf(handler: Any, db: ReaderDB, qs: dict[str, list[str]]) -> b
     return True
 
 
+def _count_cached_chapters(db: ReaderDB, book_id: str) -> int:
+    with db.transaction() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM chapters WHERE book_id = ? AND cached_path IS NOT NULL AND cached_path != ''",
+            (book_id,),
+        ).fetchone()
+    return int(row[0]) if row else 0
+
+
+def _cover_storage_dir(handler: Any) -> Path:
+    root = Path(getattr(handler.store, "root", Path.cwd()))
+    d = root / "data" / "reader" / "covers"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _safe_cover_stem(book_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(book_id or "").strip())[:80] or "book"
+
+
+def _detect_image_ext_and_mime(raw: bytes) -> tuple[str, str]:
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png", "image/png"
+    if raw.startswith(b"\xff\xd8\xff"):
+        return ".jpg", "image/jpeg"
+    if raw.startswith(b"GIF87a") or raw.startswith(b"GIF89a"):
+        return ".gif", "image/gif"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return ".webp", "image/webp"
+    return ".png", "image/png"
+
+
+def _handle_get_book_cover(handler: Any, db: ReaderDB, qs: dict[str, list[str]]) -> bool:
+    book_id = _qs_first(qs, "book_id").strip()
+    if not book_id:
+        handler._send_json({"ok": False, "error": "book_id is required"}, status=400)
+        return True
+    cover_dir = _cover_storage_dir(handler)
+    stem = _safe_cover_stem(book_id)
+    for ext, mime in ((".webp", "image/webp"), (".png", "image/png"), (".jpg", "image/jpeg"), (".gif", "image/gif")):
+        p = cover_dir / f"{stem}{ext}"
+        if p.exists() and p.is_file():
+            handler._send_bytes(p.read_bytes(), mime, status=200, extra_headers={"Cache-Control": "no-cache"})
+            return True
+    handler._send_json({"ok": False, "error": "cover not found"}, status=404)
+    return True
+
+
+def _handle_post_book_cover(handler: Any, db: ReaderDB, body: dict[str, Any]) -> bool:
+    book_id = str(body.get("book_id") or "").strip()
+    if not book_id:
+        handler._send_json({"ok": False, "error": "book_id is required"}, status=400)
+        return True
+    book = db.get_book(book_id)
+    if not book:
+        handler._send_json({"ok": False, "error": "book not found"}, status=404)
+        return True
+
+    cover_dir = _cover_storage_dir(handler)
+    stem = _safe_cover_stem(book_id)
+    try:
+        extra = json.loads(str(book.get("extra_json") or "{}"))
+        if not isinstance(extra, dict):
+            extra = {}
+    except Exception:
+        extra = {}
+
+    if bool(body.get("clear", False)):
+        for ext in (".webp", ".png", ".jpg", ".gif"):
+            p = cover_dir / f"{stem}{ext}"
+            try:
+                if p.exists():
+                    p.unlink()
+            except Exception:
+                pass
+        restored = str(extra.pop("orig_cover_url", "") or "")
+        extra.pop("custom_cover", None)
+        ts = now_ms()
+        with db.transaction() as conn:
+            conn.execute(
+                "UPDATE books SET cover_url = ?, extra_json = ?, updated_at = ? WHERE book_id = ? AND deleted_at IS NULL",
+                (restored, json.dumps(extra, ensure_ascii=False), ts, book_id),
+            )
+        handler._send_json({"ok": True, "cover_url": restored, "book": db.get_book(book_id)})
+        return True
+
+    img_url = str(body.get("image_url") or "").strip()
+    raw_bytes = b""
+    if img_url:
+        fb_url = str(body.get("fallback_url") or "").strip()
+        try:
+            from core.image_sources import fetch_remote_image_for_proxy
+
+            raw_bytes, _ = fetch_remote_image_for_proxy(img_url, fallback_url=fb_url)
+        except Exception:
+            try:
+                raw_bytes, _ = fetch_image_proxy(img_url, source_url=str(book.get("origin") or ""), db=db)
+            except Exception as exc:
+                if fb_url and fb_url != img_url:
+                    raw_bytes, _ = fetch_image_proxy(fb_url, source_url=str(book.get("origin") or ""), db=db)
+                else:
+                    handler._send_json({"ok": False, "error": f"拉取封面图片失败：{exc}"}, status=502)
+                    return True
+    else:
+        raw_b64 = str(body.get("data_base64") or "").strip()
+        if raw_b64.startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[-1]
+        if not raw_b64:
+            handler._send_json({"ok": False, "error": "缺少封面图片数据"}, status=400)
+            return True
+        try:
+            raw_bytes = base64.b64decode(raw_b64)
+        except Exception:
+            handler._send_json({"ok": False, "error": "封面图片编码无效"}, status=400)
+            return True
+
+    if not raw_bytes or len(raw_bytes) > 6 * 1024 * 1024:
+        handler._send_json({"ok": False, "error": "封面图片为空或超过 6MB 限制"}, status=400)
+        return True
+
+    for ext in (".webp", ".png", ".jpg", ".gif"):
+        p = cover_dir / f"{stem}{ext}"
+        try:
+            if p.exists():
+                p.unlink()
+        except Exception:
+            pass
+    ext, _ = _detect_image_ext_and_mime(raw_bytes)
+    target_path = cover_dir / f"{stem}{ext}"
+    target_path.write_bytes(raw_bytes)
+
+    cur_cover = str(book.get("cover_url") or "")
+    if "orig_cover_url" not in extra and not cur_cover.startswith("/api/reader/book/cover"):
+        extra["orig_cover_url"] = cur_cover
+    extra["custom_cover"] = True
+    ts = now_ms()
+    new_cover_url = f"/api/reader/book/cover?book_id={quote(book_id)}&t={ts}"
+    with db.transaction() as conn:
+        conn.execute(
+            "UPDATE books SET cover_url = ?, extra_json = ?, updated_at = ? WHERE book_id = ? AND deleted_at IS NULL",
+            (new_cover_url, json.dumps(extra, ensure_ascii=False), ts, book_id),
+        )
+    handler._send_json({"ok": True, "cover_url": new_cover_url, "book": db.get_book(book_id)})
+    return True
+
+
 def _handle_get_book(handler: Any, db: ReaderDB, qs: dict[str, list[str]]) -> bool:
     book_id = _qs_first(qs, "book_id").strip()
     if not book_id:
@@ -327,6 +481,7 @@ def _handle_get_book(handler: Any, db: ReaderDB, qs: dict[str, list[str]]) -> bo
         "ok": True,
         "book": book,
         "bookmark_count": _count_bookmarks(db, book_id),
+        "cached_chapters": _count_cached_chapters(db, book_id),
     }
     if _qs_first(qs, "include_toc") == "1":
         payload["toc"] = _format_toc_response(db.list_chapters(book_id))
@@ -368,6 +523,125 @@ def _handle_get_toc(handler: Any, db: ReaderDB, qs: dict[str, list[str]]) -> boo
     return True
 
 
+def _fetch_online_chapter_coalesced(
+    db: ReaderDB,
+    book: dict[str, Any],
+    source: dict[str, Any],
+    idx: int,
+    title: str,
+    chapter_url: str,
+    *,
+    force_refresh: bool = False,
+) -> tuple[str, list[str], bool]:
+    """Fetch an online chapter with in-flight deduplication so prefetch & user reads share one request."""
+    book_id = str(book.get("book_id") or "")
+    key = (book_id, int(idx))
+    wait_slot: dict[str, Any] | None = None
+    own_slot: dict[str, Any] | None = None
+
+    with _CHAPTER_INFLIGHT_LOCK:
+        existing_slot = _CHAPTER_INFLIGHT.get(key)
+        if existing_slot is not None and not force_refresh:
+            wait_slot = existing_slot
+        else:
+            own_slot = {"event": threading.Event(), "text": "", "images": [], "error": None}
+            _CHAPTER_INFLIGHT[key] = own_slot
+
+    if wait_slot is not None:
+        wait_slot["event"].wait(timeout=20.0)
+        if wait_slot.get("error") is not None:
+            raise wait_slot["error"]
+        text = str(wait_slot.get("text") or "")
+        imgs = list(wait_slot.get("images") or [])
+        if text:
+            return text, imgs, True
+        # Fall back to DB check if completed silently
+        cached_txt = db.get_chapter_content(book_id, idx)
+        return str(cached_txt or ""), imgs, bool(cached_txt)
+
+    assert own_slot is not None
+    try:
+        engine = LegadoEngine(db=db)
+        result = engine.get_chapter_content(source, chapter_url, book_ctx=book)
+        text = str(result.get("content") or "")
+        raw_imgs = result.get("images")
+        images = [str(u) for u in raw_imgs if u] if isinstance(raw_imgs, list) else []
+        if text:
+            db.put_chapter_content(book_id, idx, text, title=title, enforce_lru=True)
+        own_slot["text"] = text
+        own_slot["images"] = images
+        return text, images, bool(text)
+    except Exception as exc:
+        own_slot["error"] = exc
+        raise
+    finally:
+        own_slot["event"].set()
+        with _CHAPTER_INFLIGHT_LOCK:
+            if _CHAPTER_INFLIGHT.get(key) is own_slot:
+                _CHAPTER_INFLIGHT.pop(key, None)
+
+
+def _schedule_backend_prefetch(
+    db: ReaderDB,
+    book: dict[str, Any],
+    chapters: list[dict[str, Any]],
+    cur_idx: int,
+    lookahead: int = 3,
+) -> None:
+    origin = str(book.get("origin") or "local")
+    if origin == "local" or not chapters:
+        return
+    book_id = str(book.get("book_id") or "")
+    source = _load_source_dict(db, origin)
+    if not source:
+        return
+    targets: list[tuple[int, str, str]] = []
+    if len(chapters) > cur_idx + 1:
+        total = len(chapters)
+        cand_rows = chapters[cur_idx + 1 : min(total, cur_idx + 1 + max(1, lookahead))]
+    else:
+        with db.transaction() as conn:
+            rows = conn.execute(
+                "SELECT chapter_index, title, chapter_url, is_volume, cached_path FROM chapters WHERE book_id = ? AND chapter_index > ? ORDER BY chapter_index ASC LIMIT ?",
+                (book_id, cur_idx, max(1, lookahead)),
+            ).fetchall()
+        cand_rows = [
+            {
+                "chapter_index": _parse_int(r[0], 0),
+                "title": str(r[1] or ""),
+                "chapter_url": str(r[2] or ""),
+                "is_volume": bool(r[3]),
+                "cached_path": str(r[4] or ""),
+            }
+            for r in rows
+        ]
+    for ch in cand_rows:
+        next_i = _parse_int(ch.get("chapter_index"), -1)
+        if next_i < 0:
+            continue
+        ch_url = str(ch.get("chapter_url") or "").strip()
+        if not ch_url or ch.get("is_volume"):
+            continue
+        if ch.get("cached_path") or db.get_chapter_content(book_id, next_i):
+            continue
+        with _CHAPTER_INFLIGHT_LOCK:
+            if (book_id, next_i) in _CHAPTER_INFLIGHT:
+                continue
+        targets.append((next_i, str(ch.get("title") or f"第{next_i + 1}章"), ch_url))
+
+    def _job(t_idx: int, t_title: str, t_url: str) -> None:
+        try:
+            _fetch_online_chapter_coalesced(db, book, source, t_idx, t_title, t_url, force_refresh=False)
+        except Exception:
+            pass
+
+    for t_idx, t_title, t_url in targets:
+        try:
+            _PREFETCH_POOL.submit(_job, t_idx, t_title, t_url)
+        except Exception:
+            break
+
+
 def _handle_get_chapter(handler: Any, db: ReaderDB, qs: dict[str, list[str]]) -> bool:
     book_id = _qs_first(qs, "book_id").strip()
     req_index = _parse_int(_qs_first(qs, "index", "0"), 0)
@@ -381,10 +655,52 @@ def _handle_get_chapter(handler: Any, db: ReaderDB, qs: dict[str, list[str]]) ->
         handler._send_json({"ok": False, "error": "book not found"}, status=404)
         return True
 
-    chapters = db.list_chapters(book_id)
-    if not chapters and book.get("origin") != "local":
+    if not include_toc and not refresh:
+        # Fast path: query only chapter count and requested row instead of scanning thousands of TOC rows
+        with db.transaction() as conn:
+            cnt_row = conn.execute("SELECT COUNT(*) FROM chapters WHERE book_id = ?", (book_id,)).fetchone()
+            total_fast = int(cnt_row[0]) if cnt_row else 0
+        if total_fast > 0:
+            idx = max(0, min(req_index, total_fast - 1))
+            with db.transaction() as conn:
+                r = conn.execute(
+                    "SELECT chapter_index, title, chapter_url, is_volume, cached_path FROM chapters WHERE book_id = ? AND chapter_index = ? LIMIT 1",
+                    (book_id, idx),
+                ).fetchone()
+            if r is not None:
+                chapters = [
+                    {
+                        "chapter_index": _parse_int(r[0], idx),
+                        "title": str(r[1] or ""),
+                        "chapter_url": str(r[2] or ""),
+                        "is_volume": bool(r[3]),
+                        "cached_path": str(r[4] or ""),
+                    }
+                ]
+                total = total_fast
+                ch = chapters[0]
+            else:
+                chapters = db.list_chapters(book_id)
+                total = len(chapters)
+                idx = max(0, min(req_index, total - 1)) if total > 0 else 0
+                ch = chapters[idx] if total > 0 else None
+        else:
+            chapters = []
+            total = 0
+            idx = 0
+            ch = None
+    else:
+        chapters = db.list_chapters(book_id)
+        total = len(chapters)
+        idx = max(0, min(req_index, total - 1)) if total > 0 else 0
+        ch = chapters[idx] if total > 0 else None
+
+    if total == 0 and book.get("origin") != "local":
         try:
             chapters = _refresh_online_toc(db, book)
+            total = len(chapters)
+            idx = max(0, min(req_index, total - 1)) if total > 0 else 0
+            ch = chapters[idx] if total > 0 else None
         except (ValueError, SSRFError, NetworkFetchError) as exc:
             handler._send_json({"ok": False, "error": str(exc)}, status=502)
             return True
@@ -393,13 +709,9 @@ def _handle_get_chapter(handler: Any, db: ReaderDB, qs: dict[str, list[str]]) ->
             handler._send_json({"ok": False, "error": "failed to fetch toc"}, status=502)
             return True
 
-    total = len(chapters)
-    if total == 0:
+    if total == 0 or ch is None:
         handler._send_json({"ok": False, "error": "no chapters available"}, status=404)
         return True
-
-    idx = max(0, min(req_index, total - 1))
-    ch = chapters[idx]
     title = str(ch.get("title") or f"第{idx + 1}章")
     is_volume = bool(ch.get("is_volume"))
     origin = str(book.get("origin") or "local")
@@ -426,15 +738,15 @@ def _handle_get_chapter(handler: Any, db: ReaderDB, qs: dict[str, list[str]]) ->
                 )
                 return True
             try:
-                engine = LegadoEngine(db=db)
-                result = engine.get_chapter_content(source, chapter_url, book_ctx=book)
-                text = str(result.get("content") or "")
-                raw_imgs = result.get("images")
-                if isinstance(raw_imgs, list):
-                    images = [str(u) for u in raw_imgs if u]
-                if text:
-                    db.put_chapter_content(book_id, idx, text, title=title, enforce_lru=True)
-                    cached = True
+                text, images, cached = _fetch_online_chapter_coalesced(
+                    db,
+                    book,
+                    source,
+                    idx,
+                    title,
+                    chapter_url,
+                    force_refresh=refresh,
+                )
             except (SSRFError, NetworkFetchError) as exc:
                 handler._send_json({"ok": False, "error": str(exc)}, status=502)
                 return True
@@ -442,6 +754,30 @@ def _handle_get_chapter(handler: Any, db: ReaderDB, qs: dict[str, list[str]]) ->
                 logger.warning("Failed to fetch chapter %s#%s: %s", book_id, idx, exc)
                 handler._send_json({"ok": False, "error": "failed to fetch chapter"}, status=502)
                 return True
+
+    if origin != "local" and _qs_first(qs, "prefetch", "0") in ("1", "true", "yes"):
+        _schedule_backend_prefetch(db, book, chapters, idx, lookahead=3)
+
+    raw_mode = _qs_first(qs, "raw", "0") in ("1", "true", "yes")
+    purified_applied = False
+    if text and not raw_mode:
+        try:
+            rules = list_replace_rules(db, enabled_only=True)
+            if rules:
+                purify_res = purify_text(
+                    text,
+                    rules,
+                    book_name=str(book.get("name") or ""),
+                    source_url=origin if origin != "local" else "",
+                    is_title=False,
+                    strip_duplicate_title=title,
+                )
+                new_text = purify_res.get("text", text) if isinstance(purify_res, dict) else str(purify_res)
+                if new_text != text:
+                    purified_applied = True
+                text = new_text
+        except Exception as exc:
+            logger.warning("Failed to apply replace_rules to chapter %s#%s: %s", book_id, idx, exc)
 
     payload: dict[str, Any] = {
         "ok": True,
@@ -455,6 +791,7 @@ def _handle_get_chapter(handler: Any, db: ReaderDB, qs: dict[str, list[str]]) ->
         "images": images,
         "is_volume": is_volume,
         "cached": cached,
+        "purified": purified_applied,
         "prev_index": idx - 1 if idx > 0 else None,
         "next_index": idx + 1 if idx + 1 < total else None,
     }
@@ -646,6 +983,8 @@ def handle_get(handler: Any, path: str, parsed: ParseResult) -> bool:
         return _handle_get_shelf(handler, db, qs)
     if path == "/api/reader/book":
         return _handle_get_book(handler, db, qs)
+    if path == "/api/reader/book/cover":
+        return _handle_get_book_cover(handler, db, qs)
     if path == "/api/reader/toc":
         return _handle_get_toc(handler, db, qs)
     if path == "/api/reader/chapter":
@@ -879,8 +1218,9 @@ def _handle_post_chapter_cache_batch(handler: Any, db: ReaderDB, body: dict[str,
         return True
 
     start_index = max(0, _parse_int(body.get("start_index"), 0))
-    count = max(1, min(_parse_int(body.get("count"), 10), 50))
+    count = max(1, min(_parse_int(body.get("count"), 20), 50))
     force = bool(body.get("force", False))
+    status_only = bool(body.get("status_only", False))
 
     chapters = db.list_chapters(book_id)
     if not chapters:
@@ -890,32 +1230,75 @@ def _handle_post_chapter_cache_batch(handler: Any, db: ReaderDB, body: dict[str,
             handler._send_json({"ok": False, "error": str(exc)}, status=502)
             return True
 
-    engine = LegadoEngine(db=db)
+    total_chapters = len(chapters)
+    if status_only:
+        handler._send_json(
+            {
+                "ok": True,
+                "cached": 0,
+                "skipped": 0,
+                "failed": 0,
+                "total_chapters": total_chapters,
+                "cached_total": _count_cached_chapters(db, book_id),
+                "next_index": start_index,
+                "has_more": start_index < total_chapters,
+            }
+        )
+        return True
+
+    batch = chapters[start_index : start_index + count]
     cached = 0
     skipped = 0
     failed = 0
-    for ch in chapters[start_index : start_index + count]:
+    to_fetch: list[tuple[int, str, str]] = []
+    for ch in batch:
         idx = _parse_int(ch.get("chapter_index"), 0)
         if not force and ch.get("cached_path"):
             skipped += 1
             continue
         url = str(ch.get("chapter_url") or "").strip()
-        if not url:
+        if not url or ch.get("is_volume"):
             skipped += 1
             continue
-        try:
-            res = engine.get_chapter_content(source, url, book_ctx=book)
-            text = str(res.get("content") or "")
-            if text:
-                db.put_chapter_content(book_id, idx, text, title=str(ch.get("title") or ""), enforce_lru=True)
-                cached += 1
-            else:
-                failed += 1
-        except Exception as exc:
-            logger.warning("cache_batch failed for %s#%s: %s", book_id, idx, exc)
-            failed += 1
+        to_fetch.append((idx, str(ch.get("title") or ""), url))
 
-    handler._send_json({"ok": True, "cached": cached, "skipped": skipped, "failed": failed})
+    def _fetch_one(item: tuple[int, str, str]) -> bool:
+        t_idx, t_title, t_url = item
+        try:
+            text, _, _ = _fetch_online_chapter_coalesced(
+                db, book, source, t_idx, t_title, t_url, force_refresh=force
+            )
+            return bool(text)
+        except Exception as exc:
+            logger.warning("cache_batch failed for %s#%s: %s", book_id, t_idx, exc)
+            return False
+
+    if to_fetch:
+        workers = min(6, len(to_fetch))
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="reader-batch") as pool:
+            futs = [pool.submit(_fetch_one, it) for it in to_fetch]
+            for fut in as_completed(futs):
+                try:
+                    if fut.result():
+                        cached += 1
+                    else:
+                        failed += 1
+                except Exception:
+                    failed += 1
+
+    next_index = start_index + len(batch)
+    handler._send_json(
+        {
+            "ok": True,
+            "cached": cached,
+            "skipped": skipped,
+            "failed": failed,
+            "total_chapters": total_chapters,
+            "cached_total": _count_cached_chapters(db, book_id),
+            "next_index": next_index,
+            "has_more": next_index < total_chapters,
+        }
+    )
     return True
 
 
@@ -1015,6 +1398,8 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         return False
     db = ensure_reader_db(handler.store)
 
+    if path == "/api/reader/book/cover":
+        return _handle_post_book_cover(handler, db, body)
     if path == "/api/reader/shelf/add":
         return _handle_post_shelf_add(handler, db, body)
     if path == "/api/reader/shelf/update":

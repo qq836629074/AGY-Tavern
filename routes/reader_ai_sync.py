@@ -146,17 +146,61 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         if mode not in ("fast", "distill"):
             mode = "fast"
         butterfly_wish = str(data.get("butterfly_wish") or "").strip()
+        persona_id = str(data.get("persona_id") or "").strip() or None
+        preset_id = str(data.get("preset_id") or "").strip() or None
+        player_role = str(data.get("player_role") or "").strip()
+        extra_note = str(data.get("extra_note") or "").strip()
+        custom_opening = str(data.get("custom_opening") or "").strip() or None
+        custom_time = str(data.get("custom_time") or "").strip() or None
+        custom_location = str(data.get("custom_location") or "").strip() or None
+        dice_enabled = bool(data.get("dice_enabled", False))
+        auto_start = bool(data.get("auto_start", True))
+
+        # Merge extra design notes / butterfly wish cleanly into dynamic wish text (never static prompt)
+        combined_wish_parts = [p for p in (butterfly_wish, player_role and f"玩家身份：{player_role}", extra_note) if p]
+        combined_wish = "\n".join(combined_wish_parts)
+
         db = ensure_reader_db(handler.store)
         result = transmigrate_from_chapter(
-            root,
+            handler.store,
             db,
             book_id=book_id,
             chapter_index=chapter_index,
             protagonist_name=protagonist_name,
+            player_role=player_role,
             mode=mode,
-            butterfly_wish=butterfly_wish,
+            butterfly_wish=combined_wish,
         )
-        handler._send_json({"ok": True, **(result if isinstance(result, dict) else {"result": result})})
+        res_dict = dict(result) if isinstance(result, dict) else {"result": result}
+        scenario_id = str(res_dict.get("scenario_id") or "").strip()
+
+        # If a real direct-read scenario was created and auto_start is requested, start a real session with player's 2-step setup
+        if auto_start and scenario_id and hasattr(handler.store, "start_session") and hasattr(handler.store, "get_scenario"):
+            try:
+                if handler.store.get_scenario(scenario_id):
+                    sess = handler.store.start_session(
+                        scenario_id=scenario_id,
+                        start_act=res_dict.get("start_act") or None,
+                        persona_id=persona_id,
+                        preset_id=preset_id,
+                        custom_opening=custom_opening,
+                        custom_time=custom_time,
+                        custom_location=custom_location,
+                        dice_enabled=dice_enabled,
+                    )
+                    if isinstance(sess, dict) and sess.get("id"):
+                        res_dict["session_id"] = sess["id"]
+                        res_dict["session"] = sess
+                        # Persist dynamic butterfly wish / extra_note onto the started session's author note (dynamic slot, preserves prefix cache)
+                        if combined_wish and hasattr(handler.store, "update_author_note"):
+                            try:
+                                handler.store.update_author_note(sess["id"], combined_wish)
+                            except Exception:
+                                pass
+            except Exception as exc:
+                res_dict["start_warning"] = str(exc)
+
+        handler._send_json({"ok": True, **res_dict})
         return True
 
     if path == "/api/reader/continue/prepare":
