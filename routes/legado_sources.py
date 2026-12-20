@@ -24,7 +24,7 @@ _INIT_DONE: set[str] = set()
 def _get_db(store: Any) -> ReaderDB:
     """Return the ReaderDB instance and perform idempotent first-time setup."""
     root = getattr(store, "root", None)
-    db = get_reader_db(store) if store is not None else get_reader_db()
+    db = get_reader_db(root) if root is not None else get_reader_db(store)
     key = str(root or id(db))
     if key not in _INIT_DONE:
         _INIT_DONE.add(key)
@@ -42,6 +42,9 @@ def _get_db(store: Any) -> ReaderDB:
 
 def _send_json(handler: Any, payload: dict[str, Any], status: int = 200) -> bool:
     """Send a JSON response using handler helpers if present, else standard HTTP methods."""
+    if hasattr(handler, "_send_json"):
+        handler._send_json(payload, status=status)
+        return True
     if hasattr(handler, "send_json"):
         handler.send_json(payload, status=status)
         return True
@@ -57,6 +60,14 @@ def _send_json(handler: Any, payload: dict[str, Any], status: int = 200) -> bool
 def _send_file_json(handler: Any, payload: Any, filename: str = "legado_sources.json") -> bool:
     """Send a downloadable JSON attachment."""
     data = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+    if hasattr(handler, "_send_bytes"):
+        handler._send_bytes(
+            data,
+            "application/json; charset=utf-8",
+            status=200,
+            extra_headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+        )
+        return True
     handler.send_response(200)
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Disposition", f'attachment; filename="{filename}"')
@@ -165,8 +176,8 @@ def _upsert_source(db: ReaderDB, src: dict[str, Any]) -> tuple[str, dict[str, An
     health_level = str(report.get("level") or "green").lower()
     if health_level not in {"green", "yellow", "red"}:
         health_level = "yellow"
-    health_note = str(report.get("note") or "")
     reasons = report.get("reasons") or []
+    health_note = str(report.get("note") or "; ".join(str(r) for r in reasons if r))
 
     enabled = 1 if _parse_bool(src.get("enabled"), True) else 0
     if health_level == "red":
@@ -449,7 +460,7 @@ def handle_get(handler: Any, path: str, parsed: ParseResult) -> bool:
     return False
 
 
-def handle_post(handler: Any, path: str, body: dict[str, Any]) -> bool:
+def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, Any]) -> bool:
     """Handle POST requests under /api/legado/*."""
     if not path.startswith("/api/legado/"):
         return False
@@ -795,10 +806,9 @@ def handle_post(handler: Any, path: str, body: dict[str, Any]) -> bool:
             )
 
         db = _get_db(store)
-        book_row = db.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
-        if book_row is None:
+        book = db.get_book(book_id)
+        if book is None:
             return _send_json(handler, {"ok": False, "error": "book not found"}, status=404)
-        book = _row_to_dict(book_row)
 
         src_row = _get_source_row(db, target_source_url)
         if src_row is None:
@@ -815,8 +825,8 @@ def handle_post(handler: Any, path: str, body: dict[str, Any]) -> bool:
         except Exception as exc:
             return _send_json(handler, {"ok": False, "error": str(exc)}, status=500)
 
-        current_index = _parse_int(book.get("current_chapter_index") or book.get("dur_chapter_index"), 0)
-        current_title = str(book.get("current_chapter_title") or book.get("dur_chapter_title") or "")
+        current_index = _parse_int(book.get("dur_chapter_index"), 0)
+        current_title = str(book.get("dur_chapter_title") or "")
         current_total = _parse_int(book.get("total_chapters"), 0)
 
         matched_index = match_chapter_for_source_switch(
@@ -830,51 +840,46 @@ def handle_post(handler: Any, path: str, body: dict[str, Any]) -> bool:
             ch = target_chapters[matched_index]
             matched_title = str(ch.get("title") or ch.get("name") or "")
 
-        ts = now_ms()
-        # Update books table conservatively using known columns
+        extra: dict[str, Any] = {}
         try:
-            db.execute(
-                """
-                UPDATE books
-                SET source_url = ?, book_url = ?, toc_url = ?,
-                    current_chapter_index = ?, current_chapter_title = ?,
-                    total_chapters = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    target_source_url,
-                    target_book_url,
-                    target_toc_url,
-                    matched_index,
-                    matched_title,
-                    len(target_chapters),
-                    ts,
-                    book_id,
-                ),
-            )
+            raw_extra = book.get("extra_json")
+            if isinstance(raw_extra, str) and raw_extra.strip():
+                extra = json.loads(raw_extra)
+            elif isinstance(raw_extra, dict):
+                extra = dict(raw_extra)
         except Exception:
-            pass
+            extra = {}
+        extra["toc_url"] = target_toc_url
+
+        updated_book = db.upsert_book(
+            {
+                **book,
+                "book_id": book_id,
+                "origin": target_source_url,
+                "origin_name": str(src.get("bookSourceName") or src_row.get("source_name") or ""),
+                "book_url": target_book_url,
+                "total_chapters": len(target_chapters),
+                "latest_chapter_title": str(target_chapters[-1].get("title") or "") if target_chapters else "",
+                "dur_chapter_index": matched_index,
+                "dur_chapter_title": matched_title,
+                "extra_json": json.dumps(extra, ensure_ascii=False),
+            }
+        )
 
         # Replace chapters rows for this book
-        try:
-            db.execute("DELETE FROM chapters WHERE book_id = ?", (book_id,))
-            for idx, ch in enumerate(target_chapters):
-                ch_title = str(ch.get("title") or ch.get("name") or f"Chapter {idx + 1}")
-                ch_url = str(ch.get("url") or ch.get("chapter_url") or "")
-                db.execute(
-                    """
-                    INSERT INTO chapters (book_id, chapter_index, title, url, updated_at)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (book_id, idx, ch_title, ch_url, ts),
-                )
-        except Exception:
-            pass
-
-        try:
-            db.commit()
-        except Exception:
-            pass
+        with db.transaction() as conn:
+            conn.execute("DELETE FROM chapters WHERE book_id = ?", (book_id,))
+        normalized_chapters = [
+            {
+                "chapter_index": idx,
+                "title": str(ch.get("title") or ch.get("name") or f"Chapter {idx + 1}"),
+                "chapter_url": str(ch.get("url") or ch.get("chapter_url") or ""),
+                "is_volume": 1 if ch.get("is_volume") else 0,
+                "update_time": str(ch.get("update_time") or ""),
+            }
+            for idx, ch in enumerate(target_chapters)
+        ]
+        db.upsert_chapters(book_id, normalized_chapters)
 
         return _send_json(
             handler,
@@ -886,6 +891,7 @@ def handle_post(handler: Any, path: str, body: dict[str, Any]) -> bool:
                 "matched_index": matched_index,
                 "matched_title": matched_title,
                 "total_chapters": len(target_chapters),
+                "book": updated_book,
                 "chapters": target_chapters,
             },
         )

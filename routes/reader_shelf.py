@@ -1010,7 +1010,7 @@ def _handle_post_stats_record(handler: Any, db: ReaderDB, body: dict[str, Any]) 
     return True
 
 
-def handle_post(handler: Any, path: str, body: dict[str, Any]) -> bool:
+def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, Any]) -> bool:
     if not path.startswith("/api/reader/"):
         return False
     db = ensure_reader_db(handler.store)

@@ -235,6 +235,15 @@ class ReaderDB:
     def now_ms(self) -> int:
         return now_ms()
 
+    def execute(self, sql: str, params: Any = ()) -> sqlite3.Cursor:
+        with self._write_lock:
+            return self._get_conn().execute(sql, params)
+
+    def commit(self) -> None:
+        conn = self._get_conn()
+        if conn.in_transaction:
+            conn.commit()
+
     def _get_conn(self) -> sqlite3.Connection:
         conns: dict[str, sqlite3.Connection] | None = getattr(self._local, "conns", None)
         if conns is None:

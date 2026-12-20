@@ -1120,7 +1120,7 @@ def inspect_book_source(source: Dict[str, Any]) -> Dict[str, Any]:
 
     if level != "red":
         if source.get("webView") or re.search(
-            r'(?:["\']?webView["\']?\s*:\s*true|["\']?webJs["\']?\s*:\s*["\'][^"\']+)',
+            r'(?:(?:\\?["\'])?webView(?:\\?["\'])?\s*:\s*true|(?:\\?["\'])?webJs(?:\\?["\'])?\s*:\s*\\?["\'][^"\']+)',
             blob,
             flags=re.IGNORECASE,
         ):
