@@ -82,6 +82,7 @@ def generate_ip_scenario(
     *,
     profile_id: str | None = None,
     auto_start: bool = False,
+    source_novel_id: str | None = None,
 ) -> dict[str, Any]:
     """Generate a full playable IP Scenario bundle (scenario + director card + lorebook + persona)."""
     idea = str(prompt_text or "").strip()
@@ -261,6 +262,11 @@ def generate_ip_scenario(
         "acts": acts,
         "director_rules": d_rules,
     }
+    clean_nid = str(source_novel_id or "").strip()
+    if clean_nid:
+        scenario_obj["source_novel_id"] = clean_nid
+        scenario_obj["source_novel"] = clean_nid
+        scenario_obj["workshop_prefetch_enabled"] = True
     saved_sc = store.save_scenario(scenario_obj)
     scen_id = saved_sc["id"]
 

@@ -422,8 +422,14 @@
       _updateStats();
     },
     _jumpLore() {
+      const targetCharId = _state.charId || "";
       closeEditor();
       if (typeof switchTab === "function") switchTab("lorebooks");
+      setTimeout(() => {
+        if (window.LoreManagerUI && typeof window.LoreManagerUI.openEmbeddedBook === "function") {
+          window.LoreManagerUI.openEmbeddedBook(targetCharId);
+        }
+      }, 120);
     },
     _selectOnly(charId, idx) {
       const sel = document.getElementById(`greet_${charId}`);

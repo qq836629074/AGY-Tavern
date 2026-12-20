@@ -596,27 +596,67 @@ def import_sprite_files(
     return info
 
 
+MAX_SPRITE_ZIP_SINGLE_BYTES = 20 * 1024 * 1024
+MAX_SPRITE_ZIP_TOTAL_BYTES = 150 * 1024 * 1024
+MAX_SPRITE_ZIP_FILES = 500
+SPRITE_ZIP_CHUNK_BYTES = 64 * 1024
+
+
 def import_sprite_pack_zip(
     avatars_dir: Path,
     avatar_key: str,
     zip_bytes: bytes,
 ) -> dict[str, Any]:
     """Import LingChat / SillyTavern sprite pack .zip into 8 canonical emotion slots."""
+    if not zip_bytes:
+        raise ValueError("立绘压缩包为空。")
+    if len(zip_bytes) > MAX_SPRITE_ZIP_TOTAL_BYTES:
+        raise ValueError("立绘压缩包超过 150 MB 安全上限。")
+
     try:
         zf = zipfile.ZipFile(io.BytesIO(zip_bytes), "r")
     except zipfile.BadZipFile as exc:
         raise ValueError(f"立绘压缩包无效: {exc}") from exc
 
     files: list[tuple[str, bytes]] = []
+    total_extracted = 0
     with zf:
-        for info in zf.infolist():
+        infos = zf.infolist()
+        if len(infos) > MAX_SPRITE_ZIP_FILES:
+            raise ValueError("立绘压缩包内文件数量超过 500 个安全上限。")
+
+        for info in infos:
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                raise ValueError(f"立绘压缩包包含非法的符号链接条目: {info.filename}")
+            raw_name = str(info.filename or "").replace("\\", "/")
+            parts = [p for p in raw_name.split("/") if p]
+            if not raw_name or raw_name.startswith("/") or "\x00" in raw_name or any(p == ".." or ":" in p for p in parts):
+                raise ValueError(f"立绘压缩包包含非法的路径穿越条目: {info.filename}")
             if info.is_dir():
                 continue
-            name = Path(info.filename).name
-            if name.startswith(".") or "__MACOSX" in info.filename:
+            name = Path(raw_name).name
+            if not name or name.startswith(".") or "__MACOSX" in parts:
                 continue
-            if Path(name).suffix.lower() in ALLOWED_IMAGE_EXTS:
-                files.append((name, zf.read(info)))
+            if Path(name).suffix.lower() not in ALLOWED_IMAGE_EXTS:
+                continue
+            if info.file_size > MAX_SPRITE_ZIP_SINGLE_BYTES:
+                raise ValueError(f"立绘压缩包内单文件体积超过 20 MB 安全上限: {name}")
+
+            chunks: list[bytes] = []
+            entry_bytes = 0
+            with zf.open(info, "r") as src:
+                while True:
+                    chunk = src.read(SPRITE_ZIP_CHUNK_BYTES)
+                    if not chunk:
+                        break
+                    entry_bytes += len(chunk)
+                    total_extracted += len(chunk)
+                    if entry_bytes > MAX_SPRITE_ZIP_SINGLE_BYTES:
+                        raise ValueError(f"立绘压缩包内单文件体积超过 20 MB 安全上限: {name}")
+                    if total_extracted > MAX_SPRITE_ZIP_TOTAL_BYTES:
+                        raise ValueError("立绘压缩包解压总大小超过 150 MB 安全上限。")
+                    chunks.append(chunk)
+            files.append((name, b"".join(chunks)))
     if not files:
         raise ValueError("压缩包内未找到 PNG/WEBP/JPG/GIF 立绘图片。")
     return import_sprite_files(avatars_dir, avatar_key, files)

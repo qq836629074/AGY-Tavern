@@ -74,10 +74,54 @@ def build_community_trial_profile(base_url: str) -> dict[str, Any]:
         "is_trial": True,
     }
 
+DEFAULT_AI_ROLES: dict[str, dict[str, Any]] = {
+    "director": {"enabled": False, "mode": "custom", "profile_id": ""},
+    "writer": {"enabled": True, "mode": "primary", "profile_id": ""},
+    "extractor": {"enabled": True, "mode": "follow_writer", "profile_id": ""},
+    "copilot": {"enabled": True, "mode": "follow_writer", "profile_id": ""},
+}
+
+
+def _is_profile_usable(prof: dict[str, Any] | None) -> bool:
+    """Return True if profile has an API key, points to localhost, or is the community trial profile."""
+    if not isinstance(prof, dict):
+        return False
+    base_u = str(prof.get("base_url") or "").lower()
+    is_local = any(h in base_u for h in ("127.0.0.1", "localhost", "::1"))
+    return bool(str(prof.get("api_key") or "").strip()) or is_local or is_community_trial_profile(prof)
+
+
+def _normalize_ai_roles(raw_roles: Any, valid_profile_ids: set[str]) -> dict[str, dict[str, Any]]:
+    """Normalize ai_roles dict against valid profile IDs and per-role defaults."""
+    out: dict[str, dict[str, Any]] = {}
+    src_map = raw_roles if isinstance(raw_roles, dict) else {}
+    for role, defaults in DEFAULT_AI_ROLES.items():
+        raw_item = src_map.get(role)
+        item = raw_item if isinstance(raw_item, dict) else {}
+        enabled = True if role == "writer" else bool(item.get("enabled", defaults["enabled"]))
+        raw_mode = str(item.get("mode") or defaults["mode"]).strip().lower()
+        if role == "writer":
+            mode = raw_mode if raw_mode in ("primary", "custom") else "primary"
+        else:
+            mode = raw_mode if raw_mode in ("follow_writer", "custom") else defaults["mode"]
+        pid = str(item.get("profile_id") or "").strip()
+        if pid and pid not in valid_profile_ids:
+            pid = ""
+        out[role] = {
+            "enabled": enabled,
+            "mode": mode,
+            "profile_id": pid,
+        }
+        if role == "extractor" and isinstance(item.get("async_split"), bool):
+            out[role]["async_split"] = bool(item["async_split"])
+    return out
+
+
 DEFAULT_API_CONFIG: dict[str, Any] = {
     "engine_mode": "api",  # "antigravity" | "api"
     "active_profile": "deepseek_official",
     "aux_profile": "",  # Optional cheaper/free profile for summary/fallback choices ("" = follow active_profile)
+    "ai_roles": copy.deepcopy(DEFAULT_AI_ROLES),
     "profiles": [
         {
             "id": "openai_default",
@@ -275,12 +319,16 @@ def is_koboldcpp_endpoint(profile: dict[str, Any]) -> bool:
 def _normalize_koboldcpp_v1_base(base_url: str) -> str:
     """Normalize a KoboldCpp root or /api/v1 URL onto its OpenAI-compatible /v1 root."""
     b = str(base_url or "").strip().rstrip("/")
-    if not b or b.endswith("/chat/completions") or b.endswith("/v1"):
+    b_low = b.lower()
+    if not b or b_low.endswith("/chat/completions"):
         return b
     for tail in ("/api/v1/generate", "/api/extra/generate/stream", "/api/v1", "/api/extra", "/api"):
-        if b.lower().endswith(tail):
+        if b_low.endswith(tail):
             b = b[: len(b) - len(tail)].rstrip("/")
+            b_low = b.lower()
             break
+    if b_low.endswith("/v1"):
+        return b
     return f"{b}/v1"
 
 
@@ -386,9 +434,106 @@ class LLMApiManager:
             cfg["active_profile"] = cfg["profiles"][0]["id"]
         aux_p = str(raw.get("aux_profile") or "").strip()
         cfg["aux_profile"] = aux_p if (aux_p and any(p.get("id") == aux_p for p in cfg["profiles"])) else ""
+        valid_ids = {str(p.get("id") or "") for p in cfg["profiles"] if isinstance(p, dict) and p.get("id")}
+        cfg["ai_roles"] = _normalize_ai_roles(raw.get("ai_roles"), valid_ids)
         if isinstance(raw.get("image_api"), dict):
             cfg["image_api"] = copy.deepcopy(raw["image_api"])
         return cfg
+
+    def is_role_enabled(self, role: str) -> bool:
+        """Return whether the specified AI role is enabled."""
+        r = str(role or "").strip().lower()
+        if r == "writer":
+            return True
+        if r not in DEFAULT_AI_ROLES:
+            return False
+        cfg = self.get_config()
+        rcfg = (cfg.get("ai_roles") or {}).get(r)
+        if not isinstance(rcfg, dict):
+            return bool(DEFAULT_AI_ROLES[r]["enabled"])
+        return bool(rcfg.get("enabled", DEFAULT_AI_ROLES[r]["enabled"]))
+
+    def resolve_role_client(
+        self,
+        role: str,
+        *,
+        override_profile_id: str | None = None,
+        fallback_profile: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Resolve effective API profile for a given AI role, seamlessly falling back to writer."""
+        r = str(role or "writer").strip().lower()
+        cfg = self.get_config()
+        profiles = cfg.get("profiles") or []
+        by_id = {str(p.get("id") or ""): p for p in profiles if isinstance(p, dict) and p.get("id")}
+        writer_prof = (
+            fallback_profile
+            if isinstance(fallback_profile, dict)
+            else (by_id.get(str(cfg.get("active_profile") or "")) or profiles[0])
+        )
+
+        if override_profile_id:
+            ov = by_id.get(str(override_profile_id).strip())
+            if _is_profile_usable(ov):
+                return ov  # type: ignore[return-value]
+
+        roles_cfg = cfg.get("ai_roles") or {}
+        rcfg = roles_cfg.get(r) if isinstance(roles_cfg, dict) else None
+        rcfg = rcfg if isinstance(rcfg, dict) else DEFAULT_AI_ROLES.get(r, {})
+
+        if r == "writer":
+            if str(rcfg.get("mode") or "primary").strip().lower() == "custom":
+                cand = by_id.get(str(rcfg.get("profile_id") or "").strip())
+                if _is_profile_usable(cand):
+                    return cand  # type: ignore[return-value]
+            return writer_prof
+
+        mode = str(rcfg.get("mode") or "follow_writer").strip().lower()
+        pid = str(rcfg.get("profile_id") or "").strip()
+        if mode == "custom" and pid:
+            cand = by_id.get(pid)
+            if _is_profile_usable(cand):
+                return cand  # type: ignore[return-value]
+
+        # Backward compatibility: legacy aux_profile applies to extractor when mode == "follow_writer"
+        if r == "extractor" and mode == "follow_writer":
+            aux_id = str(cfg.get("aux_profile") or "").strip()
+            if aux_id:
+                aux_cand = by_id.get(aux_id)
+                if _is_profile_usable(aux_cand):
+                    return aux_cand  # type: ignore[return-value]
+
+        return writer_prof
+
+    def save_ai_roles(self, roles_patch: dict[str, Any]) -> dict[str, Any]:
+        """Merge and persist ai_roles configuration safely."""
+        if not isinstance(roles_patch, dict):
+            raise ValueError("ai_roles 配置必须是对象")
+        with self.store._store_lock():
+            cfg = self.get_config()
+            valid_ids = {str(p.get("id") or "") for p in cfg["profiles"] if isinstance(p, dict) and p.get("id")}
+            cur_roles = _normalize_ai_roles(cfg.get("ai_roles"), valid_ids)
+            for rname in DEFAULT_AI_ROLES:
+                patch = roles_patch.get(rname)
+                if not isinstance(patch, dict):
+                    continue
+                entry = dict(cur_roles[rname])
+                if "enabled" in patch:
+                    entry["enabled"] = True if rname == "writer" else bool(patch["enabled"])
+                if "mode" in patch:
+                    m = str(patch["mode"] or "").strip().lower()
+                    if rname == "writer":
+                        entry["mode"] = m if m in ("primary", "custom") else "primary"
+                    else:
+                        entry["mode"] = m if m in ("follow_writer", "custom") else DEFAULT_AI_ROLES[rname]["mode"]
+                if "profile_id" in patch:
+                    pid = str(patch["profile_id"] or "").strip()
+                    if pid and pid not in valid_ids:
+                        raise ValueError(f"角色 {rname} 指定的 API 配置不存在: {pid}")
+                    entry["profile_id"] = pid
+                cur_roles[rname] = entry
+            cfg["ai_roles"] = _normalize_ai_roles(cur_roles, valid_ids)
+            self.store._write_json(self.config_path, cfg)
+        return self.get_public_config()
 
     def get_public_config(self) -> dict[str, Any]:
         """Return API config with API keys masked for safe frontend rendering."""
@@ -404,10 +549,26 @@ class LLMApiManager:
             item["api_key_masked"] = "免填 Key · 公益限流" if is_trial else mask_api_key(raw_key)
             item.pop("api_key", None)
             pub_profiles.append(item)
+        ai_roles = copy.deepcopy(cfg.get("ai_roles") or DEFAULT_AI_ROLES)
+        resolved_roles: dict[str, dict[str, Any]] = {}
+        for rname in ("director", "writer", "extractor", "copilot"):
+            rcfg = ai_roles.get(rname) if isinstance(ai_roles.get(rname), dict) else DEFAULT_AI_ROLES[rname]
+            eff = self.resolve_role_client(rname)
+            resolved_roles[rname] = {
+                "enabled": True if rname == "writer" else bool(rcfg.get("enabled", DEFAULT_AI_ROLES[rname]["enabled"])),
+                "mode": str(rcfg.get("mode") or DEFAULT_AI_ROLES[rname]["mode"]),
+                "profile_id": str(rcfg.get("profile_id") or ""),
+                "effective_profile_id": str(eff.get("id") or ""),
+                "effective_name": str(eff.get("name") or eff.get("id") or ""),
+                "effective_model": str(eff.get("model") or ""),
+                "has_key": _is_profile_usable(eff),
+            }
         return {
             "engine_mode": cfg["engine_mode"],
             "active_profile": cfg["active_profile"],
             "aux_profile": cfg.get("aux_profile", ""),
+            "ai_roles": ai_roles,
+            "resolved_roles": resolved_roles,
             "trial_proxy_configured": bool(trial_url),
             "trial_proxy_base_url": trial_url,
             "profiles": pub_profiles,
@@ -514,9 +675,9 @@ class LLMApiManager:
                 "reasoning_effort": str(data.get("reasoning_effort") or "").strip().lower(),
                 "enable_meta_sync": bool(data.get("enable_meta_sync", True)),
                 "is_trial": is_trial,
-                "input_price_per_m": max(0.0, float(data.get("input_price_per_m") or (existing.get("input_price_per_m", 0.0) if existing else 0.0) or 0.0)),
-                "cached_price_per_m": max(0.0, float(data.get("cached_price_per_m") or (existing.get("cached_price_per_m", 0.0) if existing else 0.0) or 0.0)),
-                "output_price_per_m": max(0.0, float(data.get("output_price_per_m") or (existing.get("output_price_per_m", 0.0) if existing else 0.0) or 0.0)),
+                "input_price_per_m": max(0.0, float(data["input_price_per_m"] if data.get("input_price_per_m") not in (None, "") else (existing.get("input_price_per_m", 0.0) if existing else 0.0))),
+                "cached_price_per_m": max(0.0, float(data["cached_price_per_m"] if data.get("cached_price_per_m") not in (None, "") else (existing.get("cached_price_per_m", 0.0) if existing else 0.0))),
+                "output_price_per_m": max(0.0, float(data["output_price_per_m"] if data.get("output_price_per_m") not in (None, "") else (existing.get("output_price_per_m", 0.0) if existing else 0.0))),
             }
             if existing:
                 existing.update(rec)
@@ -537,6 +698,11 @@ class LLMApiManager:
                 cfg["active_profile"] = cfg["profiles"][0]["id"]
             if cfg.get("aux_profile") == profile_id:
                 cfg["aux_profile"] = ""
+            roles = cfg.get("ai_roles")
+            if isinstance(roles, dict):
+                for rcfg in roles.values():
+                    if isinstance(rcfg, dict) and rcfg.get("profile_id") == profile_id:
+                        rcfg["profile_id"] = ""
             self.store._write_json(self.config_path, cfg)
         return self.get_public_config()
 
@@ -599,6 +765,7 @@ def build_chat_messages(
     as_swipe: bool = False,
     length_mode: str = "",
     guided_instruction: str = "",
+    director_outline: str = "",
 ) -> tuple[str, list[dict[str, str]]]:
     """Assemble cache-friendly static system prompt + multi-turn history + per-turn dynamic user context.
 
@@ -922,12 +1089,12 @@ def build_chat_messages(
         role = "assistant" if item.get("role") == "assistant" else "user"
         is_swipe_target_user = as_swipe and idx == len(history) - 1 and role == "user"
         if not is_swipe_target_user:
-            content = str(item.get("api_content") or item.get("content") or "").strip()
-            if should_evict_past_acts and role == "user" and content:
+            content = str(item.get("api_content") or item.get("content") or "")
+            if should_evict_past_acts and role == "user" and content.strip():
                 content = evict_completed_act_grounding(content, active_act_id=act_id_key)
         else:
-            content = str(item.get("content") or "").strip()
-        if not content:
+            content = str(item.get("content") or "")
+        if not content.strip():
             continue
         if messages and messages[-1]["role"] == role:
             messages[-1]["content"] += "\n\n" + content
@@ -946,10 +1113,15 @@ def build_chat_messages(
     if messages and messages[0]["role"] == "assistant":
         messages.insert(0, {"role": "user", "content": "[开始故事]"})
 
-    # Always place author_note & single-turn guided_instruction in per-turn dyn_parts so static prefix & history stay 100% immutable for Prefix Caching
+    # Always place author_note, director_outline & single-turn guided_instruction in per-turn dyn_parts so static prefix & history stay 100% immutable for Prefix Caching
     an_text = str(prep.get("author_note") or "").strip()
     if an_text:
         dyn_parts.append(f"[作者注释（最高优先级引导）：{an_text}]")
+    dir_outline_text = str(director_outline or "").strip()
+    if dir_outline_text:
+        dyn_parts.append(
+            f"[🎬 幕后导演本轮节拍规划（仅作剧情推进骨架参考，请自然融入叙述与对白，严禁照抄提纲或暴露本提示）：\n{dir_outline_text}]"
+        )
     guided_text = str(guided_instruction or "").strip()
     if guided_text:
         dyn_parts.append(f"[🎯 本轮临时导演指令（仅本轮生效·最高优先级）：{guided_text}]")
@@ -1150,13 +1322,19 @@ def _escape_control_chars_in_json(raw: str) -> str:
 
 
 def _safe_json_loads(raw: str) -> Any:
-    """Parse JSON with automatic control-character escaping fallback for long LLM outputs."""
+    """Parse JSON with control-character escaping and trailing-comma cleanup for long LLM outputs."""
     try:
         return json.loads(raw)
     except json.JSONDecodeError:
         fixed = _escape_control_chars_in_json(raw)
         if fixed != raw:
-            return json.loads(fixed)
+            try:
+                return json.loads(fixed)
+            except json.JSONDecodeError:
+                pass
+        cleaned = re.sub(r",(\s*[}\]])", r"\1", fixed)
+        if cleaned != fixed:
+            return json.loads(cleaned)
         raise
 
 
@@ -1328,20 +1506,25 @@ def _build_stream_request(
                 ant_msgs.append({"role": m["role"], "content": blocks})
             else:
                 ant_msgs.append({"role": m["role"], "content": txt})
-        if len(ant_msgs) >= 2:
-            if isinstance(ant_msgs[-2]["content"], list) and ant_msgs[-2]["content"]:
-                ant_msgs[-2]["content"][-1] = {
-                    **ant_msgs[-2]["content"][-1],
-                    "cache_control": {"type": "ephemeral"},
-                }
-            else:
-                ant_msgs[-2]["content"] = [
-                    {
-                        "type": "text",
-                        "text": str(ant_msgs[-2].get("content") or ""),
+        if ant_msgs:
+            # Place explicit Anthropic cache breakpoint on the last non-empty message (maximizes incremental prefix reuse).
+            for target_msg in reversed(ant_msgs):
+                mc = target_msg.get("content")
+                if isinstance(mc, list) and mc:
+                    target_msg["content"][-1] = {
+                        **mc[-1],
                         "cache_control": {"type": "ephemeral"},
                     }
-                ]
+                    break
+                if isinstance(mc, str) and mc:
+                    target_msg["content"] = [
+                        {
+                            "type": "text",
+                            "text": mc,
+                            "cache_control": {"type": "ephemeral"},
+                        }
+                    ]
+                    break
         payload = {
             "model": model,
             "system": [
@@ -1468,6 +1651,15 @@ def _build_stream_request(
                     payload["thinking"] = {"type": "disabled"}
                 else:
                     payload["thinking"] = {"type": "enabled"}
+                    payload["reasoning_effort"] = effort
+        elif is_deepseek and effort in ("none", "minimal", "low", "medium", "high", "max"):
+            # DeepSeek native thinking switch (prevents HTTP 400 fallback silently re-enabling default thinking).
+            if effort in ("none", "minimal"):
+                payload["thinking"] = {"type": "disabled"}
+            else:
+                payload["thinking"] = {"type": "enabled"}
+                # DeepSeek thinking mode ignores/rejects temperature & penalty overrides on official API
+                if not model_low.startswith("deepseek-reasoner"):
                     payload["reasoning_effort"] = effort
         elif effort in ("none", "minimal", "low", "medium", "high", "max"):
             payload["reasoning_effort"] = effort
@@ -1751,6 +1943,9 @@ def _update_usage_from_chunk(
             ot = u.get("candidatesTokenCount")
             if isinstance(ot, (int, float)) and int(ot) > 0:
                 usage_out["completion_tokens"] = int(ot)
+            rt = u.get("thoughtsTokenCount")
+            if isinstance(rt, (int, float)) and int(rt) > 0:
+                usage_out["reasoning_tokens"] = int(rt)
         return
     if provider == "anthropic":
         u = None
@@ -1786,6 +1981,10 @@ def _update_usage_from_chunk(
         ot = u.get("completion_tokens")
         if isinstance(ot, (int, float)) and int(ot) > 0:
             usage_out["completion_tokens"] = int(ot)
+        ct_det = u.get("completion_tokens_details")
+        rt = ct_det.get("reasoning_tokens") if isinstance(ct_det, dict) else u.get("reasoning_tokens")
+        if isinstance(rt, (int, float)) and int(rt) > 0:
+            usage_out["reasoning_tokens"] = int(rt)
 
 
 def _estimate_tokens_fast(text: str) -> int:
@@ -2037,10 +2236,11 @@ def stream_llm_events(
                 code == 400
                 and not stripped_reasoning
                 and str(active_prof.get("reasoning_effort") or "").strip()
-                and any(k in det_low for k in ("reasoning", "thinking", "unsupported", "unknown", "invalid"))
+                and any(k in det_low for k in ("reasoning", "thinking", "budget_tokens", "reasoning_effort"))
             ):
                 stripped_reasoning = True
                 active_prof = copy.deepcopy(active_prof)
+                # Keep explicit disable intent marker if user asked to turn thinking off; only strip rejected param
                 active_prof["reasoning_effort"] = ""
                 continue
             if attempt == 0 and code in (429, 502, 503, 504):
@@ -2253,6 +2453,303 @@ def _make_fast_aux_profile(profile: dict[str, Any], max_tokens: int = 512, tempe
     elif str(fast_prof.get("provider") or "").lower() in ("gemini", "anthropic"):
         fast_prof["reasoning_effort"] = "none"
     return fast_prof
+
+
+def generate_director_beat(
+    profile: dict[str, Any],
+    prep: dict[str, Any],
+    user_input: str,
+    *,
+    timeout_sec: int = 18,
+) -> tuple[str, dict[str, Any], str]:
+    """Generate a compact 80~150 char hidden plot beat outline (no prose) for the Writer role.
+
+    Returns `(outline_text, usage_dict, err_reason)`. Gracefully returns `("", usage, reason)` on error/timeout.
+    """
+    usage_out: dict[str, Any] = {}
+    try:
+        raw_temp = float(profile.get("temperature", 0.6))
+    except (TypeError, ValueError):
+        raw_temp = 0.6
+    temp = max(0.5, min(0.7, raw_temp))
+    eff_timeout = max(5, int(timeout_sec or 18))
+    dir_prof = _make_fast_aux_profile(profile, max_tokens=360, temperature=temp, timeout=eff_timeout)
+    dir_prof["timeout"] = eff_timeout
+    dir_prof["frequency_penalty"] = 0.0
+    dir_prof["presence_penalty"] = 0.0
+
+    char = prep.get("character") if isinstance(prep.get("character"), dict) else {}
+    persona = prep.get("persona") if isinstance(prep.get("persona"), dict) else {}
+    st = prep.get("current_state") if isinstance(prep.get("current_state"), dict) else {}
+    sc = prep.get("scenario") if isinstance(prep.get("scenario"), dict) else None
+    cur_act = None
+    if isinstance(sc, dict):
+        cur_act = next((a for a in (sc.get("acts") or []) if isinstance(a, dict) and a.get("status") == "active"), None)
+
+    sys_p = (
+        "你是互动叙事幕后导演（Director）。你的唯一职责是为正文作家规划本轮剧情节拍大纲。\n"
+        "严格要求：\n"
+        "1. 输出 80~150 字纯中文精炼节拍大纲（可用 2~3 个短分点或紧凑段落），聚焦：角色即时反应与真实动机、本轮核心信息/冲突推进、需要呼应或保留的伏笔、节奏走向；\n"
+        "2. 严禁直接写剧情正文、台词描写、心理抒情或玩家选项；\n"
+        "3. 严禁输出 JSON、Markdown 标题或元解释；\n"
+        "4. 严禁提前剧透后续未到达的幕次，严禁替主角做决定。"
+    )
+
+    ctx_lines = [
+        f"世界/角色卡：{char.get('name', '未知')} | 主角：{persona.get('name', '旅人')}",
+        f"当前状态：时间={st.get('time', '未知')} | 地点={st.get('location', '未知')} | 心情={st.get('mood', '平静')} | 停留轮数={int(prep.get('stall_turns') or 0)}",
+    ]
+    if char.get("personality"):
+        ctx_lines.append(f"角色性格动机：{str(char['personality']).strip()[:240]}")
+    if cur_act:
+        act_bits = [f"当前幕：{cur_act.get('title', '')}", f"目标：{cur_act.get('goal', '')}"]
+        if cur_act.get("hints"):
+            act_bits.append(f"导演提示：{str(cur_act['hints']).strip()[:180]}")
+        if cur_act.get("ending_condition"):
+            act_bits.append(f"转折条件：{str(cur_act['ending_condition']).strip()[:120]}")
+        ctx_lines.append(" | ".join(act_bits))
+
+    cg = prep.get("chapter_grounding")
+    if isinstance(cg, dict) and cg.get("foreshadowing_radar"):
+        r_names = [str(r.get("name") or "").strip() for r in (cg.get("foreshadowing_radar") or [])[:4] if isinstance(r, dict) and r.get("name")]
+        if r_names:
+            ctx_lines.append(f"伏笔防写死雷达人物：{'、'.join(r_names)}")
+
+    facts_preview: list[str] = []
+    for f in (prep.get("pinned_facts") or [])[:4]:
+        if isinstance(f, dict) and f.get("text"):
+            facts_preview.append(str(f["text"]).strip()[:80])
+    if facts_preview:
+        ctx_lines.append("核心既定事实：" + "；".join(facts_preview))
+
+    recent = list(prep.get("recent_history") or [])[-4:]
+    if recent:
+        hist_lines = []
+        for m in recent:
+            spk = "主角" if m.get("role") == "user" else "剧情"
+            txt = re.sub(r"\s+", " ", str(m.get("content") or "")).strip()
+            if txt:
+                hist_lines.append(f"[{spk}] {txt[:200]}")
+        if hist_lines:
+            ctx_lines.append("近轮剧情：\n" + "\n".join(hist_lines))
+
+    ctx_lines.append(f"玩家本轮输入：{str(user_input or '').strip()[:300]}")
+    ctx_lines.append("请直接输出 80~150 字本轮节拍大纲：")
+
+    chunks: list[str] = []
+    try:
+        for kind, delta in stream_llm_events(
+            dir_prof,
+            sys_p,
+            [{"role": "user", "content": "\n".join(ctx_lines)}],
+            usage_out=usage_out,
+        ):
+            if kind == "content" and delta:
+                chunks.append(delta)
+    except Exception as exc:
+        if dir_prof.get("model"):
+            usage_out.setdefault("model", str(dir_prof["model"]))
+        return "", usage_out, str(exc)[:200]
+
+    if dir_prof.get("model"):
+        usage_out.setdefault("model", str(dir_prof["model"]))
+    outline = re.sub(r"^```(?:\w+)?\s*|\s*```$", "", "".join(chunks).strip(), flags=re.IGNORECASE).strip()
+    if not outline:
+        return "", usage_out, "empty_director_outline"
+    return outline, usage_out, ""
+
+
+def extract_turn_meta_structured(
+    profile: dict[str, Any],
+    prep: dict[str, Any],
+    user_input: str,
+    assistant_reply: str,
+    *,
+    temperature: float = 0.2,
+    max_tokens: int = 1800,
+    timeout: int = 45,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Extract complete structured turn meta JSON at low temperature (thinking off) from the latest turn.
+
+    Returns `(meta_dict, usage_dict)`.
+    """
+    usage_out: dict[str, Any] = {}
+    reply_txt = str(assistant_reply or "").strip()
+    if not reply_txt:
+        return {}, usage_out
+
+    temp = max(0.1, min(0.3, float(temperature)))
+    eff_max_tokens = max(512, int(max_tokens))
+    eff_timeout = max(10, int(timeout))
+    ext_prof = _make_fast_aux_profile(profile, max_tokens=eff_max_tokens, temperature=temp, timeout=eff_timeout)
+    ext_prof["timeout"] = eff_timeout
+    ext_prof["frequency_penalty"] = 0.0
+    ext_prof["presence_penalty"] = 0.0
+    if str(ext_prof.get("provider") or "openai_compat").lower() in ("openai_compat", "gemini", "anthropic"):
+        m_low = str(ext_prof.get("model") or "").lower()
+        ext_prof["reasoning_effort"] = "low" if m_low.startswith("glm-5.3") else "none"
+
+    char = prep.get("character") if isinstance(prep.get("character"), dict) else {}
+    persona = prep.get("persona") if isinstance(prep.get("persona"), dict) else {}
+    st = prep.get("current_state") if isinstance(prep.get("current_state"), dict) else {}
+    sc = prep.get("scenario") if isinstance(prep.get("scenario"), dict) else None
+    cur_act = None
+    if isinstance(sc, dict):
+        cur_act = next((a for a in (sc.get("acts") or []) if isinstance(a, dict) and a.get("status") == "active"), None)
+    p_name = str(persona.get("name") or "主角").strip() or "主角"
+
+    sys_p = (
+        "你是 AGY-Tavern 的低温结构化状态与记忆提取器（Extractor）。\n"
+        "请根据最新一轮玩家输入与剧情正文，提取完整、准确、无幻觉的结构化 JSON 对象。\n"
+        "铁律：只输出一个严格合法的 JSON 对象，严禁输出 Markdown 代码块或任何解释。\n"
+        f"玩家扮演主角「{p_name}」：`choices` 必须提供 3 个 100% 站在主角视角的行动选项（格式 [\"A. ...\", \"B. ...\", \"C. ...\"]，A 顺势深入，B 换角度试探/引入变数，C 推进/转场），绝不可用 NPC 口吻问主角。\n"
+        "支持字段（未发生变动的字段可省略或置空，已发生变动的字段必须如实输出）：\n"
+        "- title: 本楼 4~10 字剧情短标题\n"
+        "- time: 最新时间（无变化可省略）\n"
+        "- location: 最新地点（无变化可省略）\n"
+        "- mood: 当前氛围/情绪（2~6字）\n"
+        "- inner_thought: 核心角色当前内心独白（1句话，无则省略）\n"
+        "- affection_delta: 主角与核心角色本轮好感度变化整数（如 2 或 -3，无变化为 0 或省略）\n"
+        "- char_aff: 角色好感变化数组，格式 [\"角色名:+5\", \"角色名:-2\"]\n"
+        "- custom: 发生变动的自定义状态键值对象（如 {\"余额\": \"320元\"}）\n"
+        "- inventory_add: 本轮新获得物品字符串数组\n"
+        "- inventory_remove: 本轮消耗/失去物品字符串数组\n"
+        "- npcs: 新出场或状态更新的 NPC 数组，格式 [\"姓名|身份|外貌性格或现状|态度|好感\"]\n"
+        "- remove_npcs: 已死亡或永久离场需移出图鉴的 NPC 姓名数组\n"
+        "- companions: 新晋升伙伴数组\n"
+        "- marry: 新缔结伴侣/结婚数组，格式 [\"姓名|誓约简述\"]\n"
+        "- children: 新诞生子嗣数组\n"
+        "- player_info: 主角基础资料变更数组（如 [\"称号=...\"]）\n"
+        "- player_abilities: 主角新增/升级能力数组\n"
+        "- choices: 3 个主角视角行动选项数组（必填）\n"
+        "- facts: 本轮不可逆关键事实数组（0~3条）\n"
+        "- summary: 仅当本轮发生阶段性重大转折时输出简要摘要增量，否则省略\n"
+        "- act_next: 布尔值，仅当当前幕核心通关/转折条件已明确达成时为 true，否则 false\n"
+        "- clock_delta: 整数，世界时钟推进增量（无则省略）"
+    )
+
+    if len(reply_txt) > 4200:
+        reply_excerpt = reply_txt[:2200] + "\n……（中段省略）……\n" + reply_txt[-1800:]
+    else:
+        reply_excerpt = reply_txt
+
+    ctx_lines = [
+        f"世界/角色卡：{char.get('name', '剧情舞台')} | 主角：{p_name}",
+        f"上轮状态：时间={st.get('time', '未知')} | 地点={st.get('location', '未知')} | 心情={st.get('mood', '平静')} | 好感={st.get('affection', 50)}",
+        f"当前物品：{', '.join(st.get('inventory') or []) or '空'}",
+    ]
+    if st.get("custom"):
+        ctx_lines.append(f"当前自定义状态：{json.dumps(st['custom'], ensure_ascii=False)}")
+    if cur_act:
+        ctx_lines.append(
+            f"当前幕：{cur_act.get('title', '')} | 目标：{cur_act.get('goal', '')} | 转折条件：{cur_act.get('ending_condition', '')}"
+        )
+    known_names = [str(n.get("name") or "") for n in (prep.get("known_companions") or []) + (prep.get("known_npcs") or []) if isinstance(n, dict) and n.get("name")]
+    if known_names:
+        ctx_lines.append(f"已知人物：{'、'.join(known_names[:20])}")
+    if prep.get("memory_summary"):
+        ctx_lines.append(f"前文摘要：{str(prep['memory_summary'])[-400:]}")
+    ctx_lines.append(f"玩家本轮输入：{str(user_input or '').strip()[:400]}")
+    ctx_lines.append(f"本轮剧情正文：\n{reply_excerpt}")
+    ctx_lines.append("请直接输出完整结构化 JSON 对象：")
+
+    chunks: list[str] = []
+    try:
+        for kind, delta in stream_llm_events(
+            ext_prof,
+            sys_p,
+            [{"role": "user", "content": "\n".join(ctx_lines)}],
+            usage_out=usage_out,
+        ):
+            if kind == "content" and delta:
+                chunks.append(delta)
+    except Exception:
+        if ext_prof.get("model"):
+            usage_out.setdefault("model", str(ext_prof["model"]))
+        return {}, usage_out
+
+    if ext_prof.get("model"):
+        usage_out.setdefault("model", str(ext_prof["model"]))
+
+    raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", "".join(chunks).strip(), flags=re.IGNORECASE).strip()
+    if not raw:
+        return {}, usage_out
+
+    obj: dict[str, Any] = {}
+    m_obj = re.search(r"\{[\s\S]*\}", raw)
+    if m_obj:
+        try:
+            parsed = _safe_json_loads(m_obj.group(0))
+            if isinstance(parsed, dict):
+                obj = parsed
+        except json.JSONDecodeError:
+            obj = {}
+
+    if not obj:
+        done_ch, _, _ = extract_streaming_choices(raw)
+        if done_ch:
+            obj["choices"] = done_ch
+        for field in ("title", "mood", "location", "time"):
+            fm = re.search(rf'"{field}"\s*:\s*"([^"]+)"', raw)
+            if fm:
+                obj[field] = fm.group(1).strip()
+
+    if not obj:
+        return {}, usage_out
+
+    meta: dict[str, Any] = {}
+    for sfield in ("title", "time", "location", "mood", "inner_thought", "summary"):
+        val = str(obj.get(sfield) or "").strip()
+        if val:
+            meta[sfield] = val
+
+    if obj.get("affection_delta") not in (None, ""):
+        try:
+            ad = int(obj["affection_delta"])
+            if ad != 0:
+                meta["affection_delta"] = max(-50, min(50, ad))
+        except (TypeError, ValueError):
+            pass
+
+    if obj.get("clock_delta") not in (None, ""):
+        try:
+            cd = int(obj["clock_delta"])
+            if cd != 0:
+                meta["clock_delta"] = cd
+        except (TypeError, ValueError):
+            pass
+
+    if "act_next" in obj:
+        meta["act_next"] = bool(obj["act_next"])
+
+    if isinstance(obj.get("custom"), dict) and obj["custom"]:
+        meta["custom"] = {str(k).strip(): str(v).strip() for k, v in obj["custom"].items() if str(k).strip()}
+
+    if isinstance(obj.get("choices"), list):
+        ch = [_clean_choice_text(x) for x in obj["choices"] if _clean_choice_text(x)]
+        if ch:
+            meta["choices"] = ch[:4]
+
+    for lfield in (
+        "char_aff",
+        "inventory_add",
+        "inventory_remove",
+        "npcs",
+        "remove_npcs",
+        "companions",
+        "marry",
+        "children",
+        "player_info",
+        "player_abilities",
+        "facts",
+    ):
+        raw_list = obj.get(lfield)
+        if isinstance(raw_list, list):
+            cleaned_list = [str(x).strip() for x in raw_list if str(x).strip()]
+            if cleaned_list:
+                meta[lfield] = cleaned_list
+
+    return meta, usage_out
 
 
 def generate_fallback_meta(

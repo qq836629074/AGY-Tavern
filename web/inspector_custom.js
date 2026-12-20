@@ -175,24 +175,89 @@ function estimateUsageCostCny(totals, profile) {
 
 function renderSessionBillingBox(sess) {
   const t = (sess && sess.usage_totals) || {};
-  const pt = Number(t.prompt_tokens || 0);
-  if (!pt) return "";
-  const ct = Number(t.cached_tokens || 0);
-  const ot = Number(t.completion_tokens || 0);
+  const roleTotals = (sess && sess.role_usage_totals && typeof sess.role_usage_totals === "object")
+    ? sess.role_usage_totals
+    : {};
+  const roleOrder = [
+    ["director", "导演"],
+    ["writer", "写手"],
+    ["extractor", "提取"],
+    ["copilot", "管家"],
+  ];
+  const activeRoles = roleOrder.filter(([rk]) => {
+    const ru = roleTotals[rk];
+    return ru && (Number(ru.prompt_tokens || 0) > 0 || Number(ru.completion_tokens || 0) > 0 || Number(ru.calls || 0) > 0);
+  });
+
+  let pt = Number(t.prompt_tokens || 0);
+  let ct = Number(t.cached_tokens || 0);
+  let ot = Number(t.completion_tokens || 0);
+  let rt = Number(t.reasoning_tokens || 0);
+  if (!pt && activeRoles.length) {
+    for (const [rk] of activeRoles) {
+      const ru = roleTotals[rk];
+      pt += Number(ru.prompt_tokens || 0);
+      ct += Number(ru.cached_tokens || 0);
+      ot += Number(ru.completion_tokens || 0);
+      rt += Number(ru.reasoning_tokens || 0);
+    }
+  }
+  if (!pt && !activeRoles.length) return "";
+
   const turns = Number(t.turns || 0);
   const pct = pt > 0 ? Math.min(100, Math.round((ct * 100) / pt)) : 0;
-  const activeProf = (DATA && DATA.api_config && Array.isArray(DATA.api_config.profiles))
-    ? DATA.api_config.profiles.find(p => p.id === DATA.api_config.active_profile)
-    : null;
-  const est = estimateUsageCostCny(t, activeProf);
+  const profiles = (DATA && DATA.api_config && Array.isArray(DATA.api_config.profiles))
+    ? DATA.api_config.profiles
+    : [];
+  const activeProf = profiles.find(p => p.id === DATA.api_config.active_profile) || null;
   const fmtK = n => (n >= 10000 ? `${(n / 1000).toFixed(1)}k` : String(n));
+
+  let est = null;
+  let roleBreakdownHtml = "";
+  if (activeRoles.length) {
+    let totalCost = 0;
+    let hasAnyCost = false;
+    let anyHint = false;
+    const roleRows = activeRoles.map(([rk, label]) => {
+      const ru = roleTotals[rk];
+      const matchedProf = (ru.profile_id && profiles.find(p => p.id === ru.profile_id))
+        || activeProf
+        || (ru.model ? { model: ru.model } : null);
+      const rEst = estimateUsageCostCny(ru, matchedProf);
+      if (rEst) {
+        totalCost += rEst.cost;
+        hasAnyCost = true;
+        if (rEst.isEstimatedHint) anyHint = true;
+      }
+      return { rk, label, ru, rEst };
+    });
+    if (hasAnyCost) {
+      est = { cost: totalCost, isEstimatedHint: anyHint };
+    }
+    if (roleRows.length > 1) {
+      roleBreakdownHtml = `<div style="flex-basis:100%;display:flex;flex-wrap:wrap;gap:4px 8px;padding-top:4px;margin-top:2px;border-top:1px dashed var(--border);font-size:10.5px;color:var(--text-muted);">${roleRows.map(({ label, ru, rEst }) => {
+        const rPt = Number(ru.prompt_tokens || 0);
+        const rCt = Number(ru.cached_tokens || 0);
+        const rOt = Number(ru.completion_tokens || 0);
+        const rCalls = Number(ru.calls || 0);
+        const rCost = rEst ? ` ￥${rEst.cost < 0.01 ? rEst.cost.toFixed(4) : rEst.cost.toFixed(2)}` : "";
+        const rTip = `${label}${ru.model ? ` (${ru.model})` : ""}：${rCalls}次 · 入 ${rPt} / 缓存 ${rCt} / 出 ${rOt}`;
+        return `<span title="${esc(rTip)}">${esc(label)} ${rCalls}次 · ${fmtK(rPt + rOt)}t${esc(rCost)}</span>`;
+      }).join(`<span style="opacity:0.4;">·</span>`)}</div>`;
+    }
+  } else {
+    est = estimateUsageCostCny(t, activeProf);
+  }
+
   const costTxt = est
     ? ` · 约 ￥${est.cost < 0.01 ? est.cost.toFixed(4) : est.cost.toFixed(2)}${est.isEstimatedHint ? "(参考)" : ""}`
     : "";
+  const rtPart = rt > 0 ? ` · 思 ${fmtK(rt)}` : "";
   return `
-    <div class="insp-billing-box" title="本局已记录 ${turns} 轮 API 消耗：总输入 ${pt} / 命中缓存 ${ct} (${pct}%) / 总输出 ${ot}">
+    <div class="insp-billing-box" title="本局已记录 ${turns} 轮 API 消耗：总输入 ${pt} / 命中缓存 ${ct} (${pct}%) / 总输出 ${ot}${rt > 0 ? ` / 思考 ${rt}` : ""}">
       <span>📊 本局账单（${turns}轮）</span>
-      <span>入 ${fmtK(pt)} · 缓存 ${pct}% · 出 ${fmtK(ot)}<strong>${esc(costTxt)}</strong></span>
+      <span>入 ${fmtK(pt)} · 缓存 ${pct}% · 出 ${fmtK(ot)}${rtPart}<strong>${esc(costTxt)}</strong></span>
+      ${roleBreakdownHtml}
     </div>
   `;
 }

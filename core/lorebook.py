@@ -175,6 +175,7 @@ def evaluate_lorebooks(
     freeze_probability: bool = False,
     state: dict[str, Any] | None = None,
     diagnostics: dict[str, Any] | None = None,
+    worldline_overlay: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, int]]]:
     """Evaluate all active lorebooks and return (triggered_entries, updated_timed_effects).
 
@@ -184,6 +185,29 @@ def evaluate_lorebooks(
     effects: dict[str, dict[str, int]] = {
         k: dict(v) for k, v in (timed_effects or {}).items()
     }
+
+    # Build Worldline Overlay rules (suppress / override / append) + standalone/memoir pools
+    overlay_entries_raw: list[dict[str, Any]] = []
+    overlay_memoirs_raw: list[dict[str, Any]] = []
+    rules_by_target: dict[str, dict[str, Any]] = {}
+    matched_rule_ids: set[int] = set()
+    suppressed_base_uids: list[str] = []
+
+    if isinstance(worldline_overlay, dict):
+        for idx, raw_oe in enumerate(worldline_overlay.get("entries") or []):
+            if not isinstance(raw_oe, dict) or not raw_oe.get("enabled", True):
+                continue
+            oe = dict(raw_oe)
+            oe["_idx"] = idx
+            overlay_entries_raw.append(oe)
+            t_uid = str(oe.get("target_base_uid") or "").strip()
+            mode = str(oe.get("mode") or "add").strip().lower()
+            if t_uid and mode in ("suppress", "override", "append"):
+                rules_by_target[t_uid] = oe
+
+        for raw_mem in worldline_overlay.get("memoirs") or []:
+            if isinstance(raw_mem, dict) and raw_mem.get("enabled", True):
+                overlay_memoirs_raw.append(raw_mem)
 
     all_entries: list[tuple[str, dict[str, Any]]] = []
     max_recursion = 0
@@ -203,8 +227,118 @@ def evaluate_lorebooks(
             recursive_enabled = True
             max_recursion = max(max_recursion, int(book.get("max_recursion_steps", 3)))
         for entry in book.get("entries", []):
-            if entry.get("enabled", True) and entry.get("content"):
+            if not entry.get("enabled", True):
+                continue
+            raw_uid = str(entry.get("uid") or "")
+            full_uid = f"{bid}:{raw_uid}"
+            rule = rules_by_target.get(full_uid) or rules_by_target.get(raw_uid)
+            if rule is not None:
+                matched_rule_ids.add(int(rule["_idx"]))
+                rmode = str(rule.get("mode") or "").strip().lower()
+                if rmode == "suppress":
+                    sup_id = str(rule.get("target_base_uid") or raw_uid)
+                    if sup_id and sup_id not in suppressed_base_uids:
+                        suppressed_base_uids.append(sup_id)
+                    continue
+                if rmode == "override":
+                    ov_entry = dict(entry)
+                    ov_content = str(rule.get("content") or "").strip()
+                    if ov_content:
+                        ov_entry["content"] = ov_content
+                    ov_title = str(rule.get("title") or "").strip()
+                    if ov_title:
+                        ov_entry["comment"] = ov_title
+                    rule_keys = [str(k).strip() for k in (rule.get("keys") or []) if str(k).strip()]
+                    if rule_keys:
+                        ov_entry["keys"] = list(
+                            dict.fromkeys(list(entry.get("keys") or []) + rule_keys)
+                        )
+                    ov_entry["order"] = max(int(entry.get("order", 100)), 950)
+                    ov_entry["_worldline_mode"] = "override"
+                    if ov_entry.get("content"):
+                        all_entries.append((bid, ov_entry))
+                    continue
+                if rmode == "append":
+                    ap_entry = dict(entry)
+                    ap_content = str(rule.get("content") or "").strip()
+                    base_content = str(entry.get("content") or "")
+                    if ap_content and base_content:
+                        ap_entry["content"] = f"{base_content}\n\n[世界线演化补充] {ap_content}"
+                    elif ap_content:
+                        ap_entry["content"] = ap_content
+                    rule_keys = [str(k).strip() for k in (rule.get("keys") or []) if str(k).strip()]
+                    if rule_keys:
+                        ap_entry["keys"] = list(
+                            dict.fromkeys(list(entry.get("keys") or []) + rule_keys)
+                        )
+                    ap_entry["order"] = max(int(entry.get("order", 100)), 900)
+                    ap_entry["_worldline_mode"] = "append"
+                    if ap_entry.get("content"):
+                        all_entries.append((bid, ap_entry))
+                    continue
+            if entry.get("content"):
                 all_entries.append((bid, entry))
+
+    # Inject synthetic dynamic lorebooks for standalone overlay entries & character memoirs
+    if overlay_entries_raw:
+        added_standalone = False
+        for oe in overlay_entries_raw:
+            rmode = str(oe.get("mode") or "add").strip().lower()
+            if rmode == "suppress":
+                continue
+            was_matched = int(oe["_idx"]) in matched_rule_ids
+            if rmode != "add" and was_matched:
+                continue
+            content = str(oe.get("content") or "").strip()
+            if not content:
+                continue
+            keys = [str(k).strip() for k in (oe.get("keys") or []) if str(k).strip()]
+            syn_entry = {
+                "uid": str(oe.get("uid") or f"wl_{oe['_idx']}"),
+                "comment": str(oe.get("title") or oe.get("category") or oe.get("uid") or "世界线演化"),
+                "content": content,
+                "keys": keys,
+                "constant": False,
+                "enabled": True,
+                "order": 920,
+                "_worldline_mode": rmode,
+                "_worldline_category": str(oe.get("category") or ""),
+                "_source_floor": int(oe.get("source_floor") or 0),
+            }
+            all_entries.append(("__worldline_overlay__", syn_entry))
+            added_standalone = True
+        if added_standalone:
+            recursive_enabled = True
+            max_recursion = max(max_recursion, 3)
+
+    if overlay_memoirs_raw:
+        added_memoirs = False
+        for m_idx, mem in enumerate(overlay_memoirs_raw):
+            content = str(mem.get("content") or "").strip()
+            if not content:
+                continue
+            entity_name = str(mem.get("entity_name") or "").strip()
+            raw_keys = [str(k).strip() for k in (mem.get("keys") or []) if str(k).strip()]
+            merged_keys = list(dict.fromkeys(([entity_name] if entity_name else []) + raw_keys))
+            if not merged_keys:
+                continue
+            syn_mem = {
+                "uid": str(mem.get("uid") or f"mem_{m_idx}"),
+                "comment": f"人物回忆录·{entity_name}" if entity_name else str(mem.get("uid") or "人物回忆录"),
+                "content": content,
+                "keys": merged_keys,
+                "constant": False,
+                "enabled": True,
+                "order": 880,
+                "_worldline_mode": "memoir",
+                "_entity_name": entity_name,
+                "_floor_range": mem.get("floor_range") or [0, 0],
+            }
+            all_entries.append(("__character_memoirs__", syn_mem))
+            added_memoirs = True
+        if added_memoirs:
+            recursive_enabled = True
+            max_recursion = max(max_recursion, 3)
 
     if budget_chars is None:
         # Honor configured lorebook token_budget (~1.4 chars/token for mixed CJK), clamped cleanly
@@ -309,7 +443,7 @@ def evaluate_lorebooks(
     # Sort by insertion order (higher order = higher priority, or SillyTavern order)
     ordered = sorted(
         activated.values(),
-        key=lambda e: (0 if e.get("constant") else 1, -int(e.get("order", 100)), e["uid"]),
+        key=lambda e: (0 if e.get("constant") else 1, -int(e.get("order", 100)), str(e.get("uid", ""))),
     )
 
     # Split budget pools: Constant entries NEVER starve dynamic keyword/sticky entries
@@ -344,6 +478,8 @@ def evaluate_lorebooks(
         diagnostics["dynamic_chars"] = dynamic_used
         diagnostics["effective_budget"] = effective_budget
         diagnostics["dropped_entries"] = dropped_entries
+        if worldline_overlay is not None or suppressed_base_uids:
+            diagnostics["suppressed_base_uids"] = suppressed_base_uids
 
     # Commit staged sticky/cooldown timers ONLY for entries that survived budget pruning
     for ek, eff in pending_effects.items():

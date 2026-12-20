@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import re
 from typing import Any, Iterator
@@ -96,7 +97,12 @@ def _looks_like_action_body_start(buf: str) -> str:
     if not s:
         return "pending" if len(buf) <= 32 else "no"
     if s.startswith("{"):
-        return "yes"
+        after_brace = s[1:].lstrip()
+        if not after_brace:
+            return "pending" if len(s[1:]) <= 32 else "no"
+        if after_brace[0] in ('"', "'", "}"):
+            return "yes"
+        return "no"
     if s.startswith("`"):
         # Could be ```json\n{...} fence inside <agent_action>, or inline backtick prose like `<agent_action>`
         if s.startswith("```"):
@@ -106,11 +112,33 @@ def _looks_like_action_body_start(buf: str) -> str:
             rest_stripped = rest.lstrip()
             if not rest_stripped:
                 return "pending" if len(rest) <= 24 else "no"
-            return "yes" if rest_stripped.startswith("{") else "no"
+            if rest_stripped.startswith("{"):
+                after_brace = rest_stripped[1:].lstrip()
+                if not after_brace:
+                    return "pending" if len(rest_stripped[1:]) <= 32 else "no"
+                return "yes" if after_brace[0] in ('"', "'", "}") else "no"
+            return "no"
         if len(s) < 3 and set(s) == {"`"}:
             return "pending"
         return "no"
     return "no"
+
+
+def _is_action_json_block(inner: str) -> bool:
+    """Return True if a closed <agent_action>...</agent_action> body is a JSON/tool block."""
+    if _looks_like_action_body_start(inner) != "yes":
+        return False
+    acts, _ = _parse_action_json_blob(inner)
+    if acts:
+        return True
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", (inner or "").strip(), flags=re.IGNORECASE).strip()
+    if not cleaned.startswith("{"):
+        return False
+    try:
+        obj = json.loads(re.sub(r",\s*([}\]])", r"\1", cleaned))
+        return isinstance(obj, dict)
+    except Exception:
+        return '"tool"' in cleaned or "'tool'" in cleaned
 
 
 def _parse_action_json_blob(blob: str) -> tuple[list[dict[str, Any]], list[str]]:
@@ -153,13 +181,17 @@ def _extract_actions_with_errors(text: str) -> tuple[list[dict[str, Any]], list[
         acts, errs = _parse_action_json_blob(inner)
         actions.extend(acts)
         errors.extend(errs)
-    # Recover unclosed trailing <agent_action>{...} only when it actually starts a JSON object
+    # Recover unclosed trailing <agent_action>{...} only when it actually starts a JSON tool call
     tail = raw[last_end:]
     open_m = UNCLOSED_ACTION_JSON_RE.search(tail)
     if open_m:
-        acts, errs = _parse_action_json_blob(open_m.group(1))
-        actions.extend(acts)
-        errors.extend(errs)
+        body = open_m.group(1)
+        acts, errs = _parse_action_json_blob(body)
+        if acts:
+            actions.extend(acts)
+            errors.extend(errs)
+        elif '"tool"' in body or "'tool'" in body:
+            errors.extend(errs)
     return actions, errors
 
 
@@ -168,12 +200,13 @@ def _extract_actions(text: str) -> list[dict[str, Any]]:
 
 
 def sanitize_copilot_text(text: str) -> str:
-    """Remove real action blocks, stray unquoted action tags, and leaked DeepSeek DSML markers."""
+    """Remove real closed action blocks, stray unquoted action tags, and leaked DeepSeek DSML markers."""
     s = str(text or "")
+
     def _strip_action_block(m: re.Match[str]) -> str:
-        return "" if _looks_like_action_body_start(m.group(1)) == "yes" else m.group(0)
+        return "" if _is_action_json_block(m.group(1)) else m.group(0)
+
     s = ACTION_BLOCK_RE.sub(_strip_action_block, s)
-    s = ACTION_RE.sub("", s)
     s = STRAY_UNQUOTED_ACTION_TAG_RE.sub("", s)
     s = DSML_BLOCK_RE.sub("", s)
     s = DSML_TAG_RE.sub("", s)
@@ -187,6 +220,7 @@ def _stream_filtered_step(
     messages: list[dict[str, str]],
     step: int,
     stream_fn: Any = None,
+    usage_out: dict[str, Any] | None = None,
 ) -> Iterator[tuple[str, Any]]:
     """Stream one LLM step while filtering real <agent_action> JSON blocks and DSML noise without truncating prose."""
     raw_parts: list[str] = []
@@ -196,7 +230,9 @@ def _stream_filtered_step(
     action_confirmed = False
     action_open_raw = ""
     action_buf = ""
+    quoted_action_depth = 0
     close_len = len(ACTION_CLOSE_TAG)
+    max_action_buf_chars = 256 * 1024
 
     def _last_visible_char() -> str:
         for p in reversed(visible_parts):
@@ -213,7 +249,24 @@ def _stream_filtered_step(
             yield ("event", {"type": "delta", "text": cleaned, "step": step})
 
     _streamer = stream_fn if callable(stream_fn) else stream_llm_events
-    for kind, delta in _streamer(agent_prof, sys_prompt, messages):
+    if usage_out is not None:
+        supports_usage = _streamer is stream_llm_events
+        if not supports_usage:
+            try:
+                sig = inspect.signature(_streamer)
+                supports_usage = "usage_out" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                )
+            except (TypeError, ValueError):
+                supports_usage = False
+        event_iter = (
+            _streamer(agent_prof, sys_prompt, messages, usage_out=usage_out)
+            if supports_usage
+            else _streamer(agent_prof, sys_prompt, messages)
+        )
+    else:
+        event_iter = _streamer(agent_prof, sys_prompt, messages)
+    for kind, delta in event_iter:
         if kind == "thinking":
             yield ("event", {"type": "thinking", "text": delta, "step": step})
             continue
@@ -224,65 +277,45 @@ def _stream_filtered_step(
 
         while pending:
             if in_action:
+                action_buf += pending
+                pending = ""
+                idx = action_buf.lower().find(ACTION_CLOSE_TAG)
+                if idx != -1:
+                    inner = action_buf[:idx]
+                    close_raw = action_buf[idx : idx + close_len]
+                    after = action_buf[idx + close_len :]
+                    if not _is_action_json_block(inner):
+                        yield from _emit_clean(action_open_raw + inner + close_raw, allow_quoted_tag=True)
+                    pending = after
+                    in_action = False
+                    action_confirmed = False
+                    action_open_raw = ""
+                    action_buf = ""
+                    continue
+
                 if not action_confirmed:
-                    # Wait until we can decide whether this <agent_action> actually starts a JSON tool call
-                    idx = pending.lower().find(ACTION_CLOSE_TAG)
-                    if idx != -1:
-                        probe = action_buf + pending[:idx]
-                        if _looks_like_action_body_start(probe) == "yes":
-                            pending = pending[idx + close_len :]
-                            in_action = False
-                            action_confirmed = False
-                            action_open_raw = ""
-                            action_buf = ""
-                            continue
-                        # Not a JSON tool block; emit original prose safely
-                        yield from _emit_clean(action_open_raw + probe + pending[idx : idx + close_len], allow_quoted_tag=True)
-                        pending = pending[idx + close_len :]
-                        in_action = False
-                        action_confirmed = False
-                        action_open_raw = ""
-                        action_buf = ""
-                        continue
-                    action_buf += pending
-                    pending = ""
                     verdict = _looks_like_action_body_start(action_buf)
                     if verdict == "yes":
                         action_confirmed = True
-                        # Re-check in case closing tag is already inside action_buf
-                        c_idx = action_buf.lower().find(ACTION_CLOSE_TAG)
-                        if c_idx != -1:
-                            pending = action_buf[c_idx + close_len :]
-                            in_action = False
-                            action_confirmed = False
-                            action_open_raw = ""
-                            action_buf = ""
-                        else:
-                            pending = action_buf[-close_len:]
-                            action_buf = ""
-                            break
                     elif verdict == "no":
-                        # False positive (e.g. prose mentioning `<agent_action>`); release without truncation
+                        # False positive (e.g. prose mentioning <agent_action>); release without truncation
                         yield from _emit_clean(action_open_raw, allow_quoted_tag=True)
                         pending = action_buf
                         in_action = False
                         action_confirmed = False
                         action_open_raw = ""
                         action_buf = ""
-                    else:
-                        break
-                else:
-                    idx = pending.lower().find(ACTION_CLOSE_TAG)
-                    if idx != -1:
-                        pending = pending[idx + close_len :]
+                        continue
+
+                if len(action_buf) > max_action_buf_chars:
+                    acts, _ = _parse_action_json_blob(action_buf)
+                    if not acts:
+                        yield from _emit_clean(action_open_raw + action_buf, allow_quoted_tag=True)
                         in_action = False
                         action_confirmed = False
                         action_open_raw = ""
                         action_buf = ""
-                    else:
-                        if len(pending) > close_len:
-                            pending = pending[-close_len:]
-                        break
+                break
             else:
                 lt = pending.find("<")
                 if lt == -1:
@@ -299,7 +332,11 @@ def _stream_filtered_step(
                     open_raw = pending[: len(ACTION_OPEN_TAG)]
                     rest = pending[len(ACTION_OPEN_TAG) :]
                     # Inline-code reference like `<agent_action>` is prose, never a tool call
-                    if _last_visible_char() == "`" or rest.startswith("`"):
+                    prev_bt = _last_visible_char() == "`"
+                    next_bt = rest.startswith("`")
+                    if prev_bt or next_bt:
+                        if prev_bt and not next_bt:
+                            quoted_action_depth += 1
                         yield from _emit_clean(open_raw, allow_quoted_tag=True)
                         pending = rest
                         continue
@@ -310,7 +347,9 @@ def _stream_filtered_step(
                     action_buf = ""
                     continue
                 if low.startswith(ACTION_CLOSE_TAG):
-                    if _last_visible_char() == "`":
+                    if _last_visible_char() == "`" or pending[close_len:].startswith("`") or quoted_action_depth > 0:
+                        if quoted_action_depth > 0:
+                            quoted_action_depth -= 1
                         yield from _emit_clean(pending[:close_len], allow_quoted_tag=True)
                     pending = pending[close_len:]
                     continue
@@ -320,7 +359,7 @@ def _stream_filtered_step(
                 if gt != -1:
                     tag_candidate = pending[: gt + 1]
                     if STRAY_ACTION_TAG_RE.fullmatch(tag_candidate):
-                        if _last_visible_char() == "`":
+                        if _last_visible_char() == "`" or pending[gt + 1 :].startswith("`") or quoted_action_depth > 0:
                             yield from _emit_clean(tag_candidate, allow_quoted_tag=True)
                         pending = pending[gt + 1 :]
                         continue
@@ -340,11 +379,16 @@ def _stream_filtered_step(
                 yield from _emit_clean(pending[0])
                 pending = pending[1:]
 
-    if in_action and not action_confirmed:
-        # Unclosed prose mention at EOF — flush instead of silently dropping
-        if action_buf:
+    if in_action:
+        if action_confirmed:
+            acts, _ = _parse_action_json_blob(action_buf)
+            if not acts:
+                # Unclosed non-tool text at EOF — flush safely instead of swallowing prose
+                yield from _emit_clean(action_open_raw + action_buf, allow_quoted_tag=True)
+        else:
+            # Unclosed prose mention at EOF — flush instead of silently dropping
             yield from _emit_clean(action_open_raw + action_buf, allow_quoted_tag=True)
-    elif pending and not in_action:
+    elif pending:
         yield from _emit_clean(pending)
 
     raw_full = "".join(raw_parts)
@@ -507,6 +551,7 @@ def run_tavern_agent_stream(
     max_steps: int = 10,
     attachments: list[dict[str, Any]] | None = None,
     stream_fn: Any = None,
+    usage_out: dict[str, Any] | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Run multi-step ReAct Copilot loop and yield SSE events cleanly."""
     sys_prompt = _build_agent_system_prompt()
@@ -548,15 +593,30 @@ def run_tavern_agent_stream(
     last_step_had_visible_reply = False
     parse_retry_count = 0
 
+    def _accumulate_step_usage(step_u: dict[str, Any]) -> None:
+        if usage_out is None:
+            return
+        for k in ("prompt_tokens", "cached_tokens", "completion_tokens", "reasoning_tokens", "calls"):
+            usage_out.setdefault(k, 0)
+        usage_out["calls"] = int(usage_out.get("calls") or 0) + 1
+        for k in ("prompt_tokens", "cached_tokens", "completion_tokens", "reasoning_tokens"):
+            usage_out[k] = int(usage_out.get(k) or 0) + max(0, int(step_u.get(k) or 0))
+        if agent_prof.get("model") and not usage_out.get("model"):
+            usage_out["model"] = str(agent_prof.get("model"))
+
     for step in range(1, max_steps + 1):
         raw_full = ""
         vis_text = ""
+        step_usage: dict[str, Any] = {}
         try:
-            for tag, payload in _stream_filtered_step(agent_prof, sys_prompt, messages, step, stream_fn=stream_fn):
+            for tag, payload in _stream_filtered_step(
+                agent_prof, sys_prompt, messages, step, stream_fn=stream_fn, usage_out=step_usage
+            ):
                 if tag == "event":
                     yield payload
                 elif tag == "result":
                     raw_full, vis_text = payload
+            _accumulate_step_usage(step_usage)
         except RuntimeError as exc:
             err_low = str(exc).lower()
             has_imgs = any(isinstance(m, dict) and m.get("images") for m in messages)
@@ -566,11 +626,15 @@ def run_tavern_agent_stream(
                     for m in messages:
                         if isinstance(m, dict):
                             m.pop("images", None)
-                    for tag, payload in _stream_filtered_step(agent_prof, sys_prompt, messages, step, stream_fn=stream_fn):
+                    retry_usage: dict[str, Any] = {}
+                    for tag, payload in _stream_filtered_step(
+                        agent_prof, sys_prompt, messages, step, stream_fn=stream_fn, usage_out=retry_usage
+                    ):
                         if tag == "event":
                             yield payload
                         elif tag == "result":
                             raw_full, vis_text = payload
+                    _accumulate_step_usage(retry_usage)
                 else:
                     raise RuntimeError(
                         "当前模型不支持直接识图（Vision），请在「🔌 API 接入」切换到支持多模态的模型（如 Gemini / Claude / GPT-4o / GLM-4V）后重试。"
@@ -670,12 +734,16 @@ def run_tavern_agent_stream(
         if final_visible_parts:
             yield {"type": "delta", "text": "\n\n", "step": max_steps + 1}
         summary_vis = ""
+        summary_usage: dict[str, Any] = {}
         try:
-            for tag, payload in _stream_filtered_step(agent_prof, summary_sys, summary_msgs, max_steps + 1, stream_fn=stream_fn):
+            for tag, payload in _stream_filtered_step(
+                agent_prof, summary_sys, summary_msgs, max_steps + 1, stream_fn=stream_fn, usage_out=summary_usage
+            ):
                 if tag == "event":
                     yield payload
                 elif tag == "result":
                     _, summary_vis = payload
+            _accumulate_step_usage(summary_usage)
         except Exception:
             summary_vis = ""
 

@@ -111,6 +111,69 @@ def _backup_existing_json(store: TavernStore, kind: str, obj_id: str, path: Path
         pass
 
 
+CHARACTER_ALLOWED_FIELDS: frozenset[str] = frozenset(
+    {
+        # AGY-Tavern native / extended fields
+        "id",
+        "genre",
+        "avatar",
+        "initial_state",
+        "initial_choices",
+        "codex_schema",
+        "regex_scripts",
+        "era_sanitized",
+        # SillyTavern Character Card V1 / V2 / V3 standard fields
+        "spec",
+        "spec_version",
+        "data",
+        "name",
+        "description",
+        "personality",
+        "scenario",
+        "first_mes",
+        "alternate_greetings",
+        "group_only_greetings",
+        "mes_example",
+        "system_prompt",
+        "post_history_instructions",
+        "creator_notes",
+        "creator_notes_multilingual",
+        "creator",
+        "character_version",
+        "nickname",
+        "source",
+        "creation_date",
+        "modification_date",
+        "tags",
+        "character_book",
+        "extensions",
+        "assets",
+        "creatorcomment",
+    }
+)
+
+
+def _filter_character_patch_fields(raw_args: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    """Filter save_character args against CHARACTER_ALLOWED_FIELDS and collect unknown keys."""
+    cleaned: dict[str, Any] = {}
+    ignored: list[str] = []
+    for k, v in raw_args.items():
+        if k not in CHARACTER_ALLOWED_FIELDS:
+            ignored.append(str(k))
+            continue
+        if k == "data" and isinstance(v, dict):
+            sub_clean: dict[str, Any] = {}
+            for sk, sv in v.items():
+                if sk == "data" or sk not in CHARACTER_ALLOWED_FIELDS:
+                    ignored.append(f"data.{sk}")
+                else:
+                    sub_clean[sk] = sv
+            cleaned["data"] = sub_clean
+        else:
+            cleaned[k] = v
+    return cleaned, ignored
+
+
 def _merge_existing_character(old_card: dict[str, Any], patch_args: dict[str, Any], card_id: str) -> dict[str, Any]:
     """Incrementally merge non-empty fields from patch_args into an existing character card."""
     merged = copy.deepcopy(old_card)
@@ -118,13 +181,14 @@ def _merge_existing_character(old_card: dict[str, Any], patch_args: dict[str, An
     src_data = patch_args.get("data") if isinstance(patch_args.get("data"), dict) else {}
     combined_src: dict[str, Any] = {}
     for k, v in patch_args.items():
-        if k != "data":
+        if k != "data" and k in CHARACTER_ALLOWED_FIELDS:
             combined_src[k] = v
     for k, v in src_data.items():
-        combined_src[k] = v
+        if k != "data" and k in CHARACTER_ALLOWED_FIELDS:
+            combined_src[k] = v
 
     for k, v in combined_src.items():
-        if k == "id" or not _is_non_empty_patch_value(v):
+        if k == "id" or k not in CHARACTER_ALLOWED_FIELDS or not _is_non_empty_patch_value(v):
             continue
         if k == "character_book" and isinstance(v, dict):
             book_name = str(merged.get("name") or combined_src.get("name") or card_id).strip()
@@ -1389,11 +1453,12 @@ def execute_agent_tool(
         return {"ok": True, "player_profile": store.update_player_profile(patch)}
 
     if t == "save_character":
-        raw_id = str(a.get("id") or "").strip()
+        filtered_args, ignored_unknown_fields = _filter_character_patch_fields(a)
+        raw_id = str(filtered_args.get("id") or "").strip()
         raw_name = str(
-            (a.get("data") or {}).get("name")
-            if isinstance(a.get("data"), dict) and (a.get("data") or {}).get("name")
-            else a.get("name") or "Unnamed"
+            (filtered_args.get("data") or {}).get("name")
+            if isinstance(filtered_args.get("data"), dict) and (filtered_args.get("data") or {}).get("name")
+            else filtered_args.get("name") or "Unnamed"
         ).strip()
         target_id = raw_id or slugify(raw_name)
         target_path = safe_id_path(store.chars_dir, target_id, ".json")
@@ -1405,17 +1470,23 @@ def execute_agent_tool(
                     old_card = None
                 _backup_existing_json(store, "characters", target_id, target_path, keep=10)
                 if isinstance(old_card, dict):
-                    card = _merge_existing_character(old_card, a, target_id)
+                    card = _merge_existing_character(old_card, filtered_args, target_id)
                 else:
-                    card = normalize_character_card(a, card_id=target_id)
-                    if a.get("initial_choices"):
-                        card["initial_choices"] = [str(c) for c in a["initial_choices"] if str(c).strip()][:5]
+                    card = normalize_character_card(filtered_args, card_id=target_id)
+                    if filtered_args.get("initial_choices"):
+                        card["initial_choices"] = [str(c) for c in filtered_args["initial_choices"] if str(c).strip()][:5]
             else:
-                card = normalize_character_card(a, card_id=target_id)
-                if a.get("initial_choices"):
-                    card["initial_choices"] = [str(c) for c in a["initial_choices"] if str(c).strip()][:5]
+                card = normalize_character_card(filtered_args, card_id=target_id)
+                if filtered_args.get("initial_choices"):
+                    card["initial_choices"] = [str(c) for c in filtered_args["initial_choices"] if str(c).strip()][:5]
             store._write_json(target_path, card)
-        return {"ok": True, "id": card["id"], "name": card["name"]}
+        res_out: dict[str, Any] = {"ok": True, "id": card["id"], "name": card["name"]}
+        if ignored_unknown_fields:
+            res_out["ignored_unknown_fields"] = ignored_unknown_fields
+            res_out["warning"] = (
+                f"已过滤并忽略未知角色卡字段（未写入卡文件）：{', '.join(ignored_unknown_fields)}"
+            )
+        return res_out
 
     if t == "delete_character":
         return {"ok": store.delete_character(str(a["id"]))}

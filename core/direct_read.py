@@ -13,7 +13,9 @@ from __future__ import annotations
 
 import json
 import re
+import os
 import threading
+import time
 from collections import Counter, OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -66,9 +68,33 @@ _NOVEL_CHAPTER_INDEX_CACHE: OrderedDict[str, tuple[tuple[int, int], int, list[di
 _NOVEL_CHAPTER_CACHE_MAX_BOOKS = 8
 _NOVEL_CHAPTER_CACHE_MAX_CHARS = 12_000_000
 
+_PREFETCH_LOCK = threading.Lock()
+_PREFETCH_STATE: dict[str, dict[str, Any]] = {}
+_PREFETCH_COOLDOWN_UNTIL: dict[str, float] = {}
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    """Safely coerce numeric/string IDs, indices, and orders without crashing on string UIDs."""
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val)
+    s = str(val).strip()
+    if not s:
+        return default
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        try:
+            return int(float(s))
+        except (TypeError, ValueError):
+            return default
 
 
 def _save_character_file(store: Any, card: dict[str, Any]) -> None:
@@ -137,13 +163,13 @@ def load_single_novel_chapter(
     raw_items = [
         item
         for item in (manifest.get("chapters") or [])
-        if isinstance(item, dict) and int(item.get("index") or 0) > 0
+        if isinstance(item, dict) and _safe_int(item.get("index"), 0) > 0
     ]
     if not raw_items:
         raise FileNotFoundError(f"该小说暂无可阅读章节：{nid}")
 
-    idx_list = [int(item["index"]) for item in raw_items]
-    req_idx = int(index or idx_list[0])
+    idx_list = [_safe_int(item.get("index"), 0) for item in raw_items]
+    req_idx = _safe_int(index, idx_list[0]) if index not in (None, "", 0) else idx_list[0]
     pos = 0
     if req_idx in idx_list:
         pos = idx_list.index(req_idx)
@@ -158,7 +184,7 @@ def load_single_novel_chapter(
                 break
 
     item = raw_items[pos]
-    actual_idx = int(item["index"])
+    actual_idx = _safe_int(item.get("index"), idx_list[pos])
     ch_dir_res = (novel_dir / "chapters").resolve()
     novel_dir_res = novel_dir.resolve()
     fp = _resolve_chapter_file(ch_dir_res, novel_dir_res, item, actual_idx)
@@ -175,7 +201,7 @@ def load_single_novel_chapter(
         "total_chapters": len(raw_items),
         "index": actual_idx,
         "chapter_title": str(item.get("title") or f"第{actual_idx}章").strip(),
-        "chars": int(item.get("chars") or len(re.sub(r"\s+", "", content))),
+        "chars": _safe_int(item.get("chars"), 0) or len(re.sub(r"\s+", "", content)),
         "content": content,
         "prev_index": idx_list[pos - 1] if pos > 0 else None,
         "next_index": idx_list[pos + 1] if pos + 1 < len(raw_items) else None,
@@ -183,9 +209,9 @@ def load_single_novel_chapter(
     if include_toc:
         result["toc"] = [
             {
-                "index": int(it["index"]),
-                "title": str(it.get("title") or f"第{int(it['index'])}章").strip(),
-                "chars": int(it.get("chars") or 0),
+                "index": _safe_int(it.get("index"), 0),
+                "title": str(it.get("title") or f"第{_safe_int(it.get('index'), 0)}章").strip(),
+                "chars": _safe_int(it.get("chars"), 0),
             }
             for it in raw_items
         ]
@@ -211,11 +237,11 @@ def search_novel_text(
     if manifest is None:
         raise FileNotFoundError(f"未找到小说：{nid}")
     q_low = q.lower()
-    cap = max(1, min(int(limit or 40), 100))
+    cap = max(1, min(_safe_int(limit, 40) or 40, 100))
     matches: list[dict[str, Any]] = []
     total_hits = 0
     for ch in chapters:
-        idx = int(ch.get("index") or 0)
+        idx = _safe_int(ch.get("index"), 0)
         title = str(ch.get("title") or f"第{idx}章").strip()
         text = str(ch.get("text") or "")
         low = text.lower()
@@ -242,7 +268,7 @@ def search_novel_text(
                     "title": title,
                     "snippet": snippet,
                     "count": cnt,
-                    "chars": int(ch.get("chars") or len(text)),
+                    "chars": _safe_int(ch.get("chars"), 0) or len(text),
                 }
             )
     return {
@@ -290,7 +316,7 @@ def _load_novel_chapters(root: Path, novel_id: str) -> tuple[dict[str, Any] | No
     for item in manifest.get("chapters") or []:
         if not isinstance(item, dict):
             continue
-        idx = int(item.get("index") or 0)
+        idx = _safe_int(item.get("index"), 0)
         if idx <= 0:
             continue
         fp = _resolve_chapter_file(ch_dir_res, novel_dir_res, item, idx)
@@ -305,7 +331,7 @@ def _load_novel_chapters(root: Path, novel_id: str) -> tuple[dict[str, Any] | No
             {
                 "index": idx,
                 "title": str(item.get("title") or f"第{idx}章").strip(),
-                "chars": int(item.get("chars") or len(txt)),
+                "chars": _safe_int(item.get("chars"), 0) or len(txt),
                 "text": txt,
             }
         )
@@ -327,11 +353,14 @@ def build_fast_act_slices(
     *,
     target_chars: int = 12000,
     max_chapters_per_act: int = 6,
-    max_acts: int = 40,
+    max_acts: int | None = 40,
+    first_active: bool = True,
 ) -> list[dict[str, Any]]:
     """Pure-Python zero-token chapter-boundary act slicer for Direct-Read mode."""
-    target = max(4000, min(20000, int(target_chars or 12000)))
-    max_ch = max(1, min(15, int(max_chapters_per_act or 6)))
+    target = max(4000, min(20000, _safe_int(target_chars, 12000) or 12000))
+    max_ch = max(1, min(15, _safe_int(max_chapters_per_act, 6) or 6))
+    act_cap = _safe_int(max_acts, 0) if max_acts is not None else 0
+    has_cap = act_cap > 0
     acts: list[dict[str, Any]] = []
     if not chapters:
         return acts
@@ -343,8 +372,8 @@ def build_fast_act_slices(
         nonlocal buf, buf_chars
         if not buf:
             return
-        s_idx = int(buf[0]["index"])
-        e_idx = int(buf[-1]["index"])
+        s_idx = _safe_int(buf[0].get("index"), 0)
+        e_idx = _safe_int(buf[-1].get("index"), s_idx)
         act_id = f"ch{s_idx:02d}_{e_idx:02d}" if s_idx != e_idx else f"ch{s_idx:02d}"
         first_title = re.sub(r"^第\s*[0-9零〇一二两三四五六七八九十百千]+\s*章[\s·:：\-—]*", "", buf[0]["title"]).strip()
         ch_span = f"第{s_idx}-{e_idx}章" if s_idx != e_idx else f"第{s_idx}章"
@@ -352,6 +381,8 @@ def build_fast_act_slices(
         titles_preview = " / ".join(c["title"] for c in buf[:4])
         opening_raw = str(buf[0].get("text") or "").strip()
         opening_snip = opening_raw[:420].rstrip() + ("……" if len(opening_raw) > 420 else "")
+        is_first = first_active and (not acts)
+        src_chs = [_safe_int(c.get("index"), 0) for c in buf if _safe_int(c.get("index"), 0) > 0]
         acts.append(
             {
                 "id": act_id,
@@ -360,24 +391,139 @@ def build_fast_act_slices(
                 "hints": f"覆盖章节：{titles_preview}（本幕合计约 {buf_chars} 字；新登场关键人物请顺手记入档案，换幕时自动沉淀活摘要）",
                 "location": "原著场景",
                 "time": ch_span,
-                "opening": opening_snip if not acts else "",
-                "status": "active" if not acts else "pending",
+                "opening": opening_snip if is_first else "",
+                "status": "active" if is_first else "pending",
+                "source_chapters": src_chs,
             }
         )
         buf = []
         buf_chars = 0
 
     for ch in chapters:
-        c_len = int(ch.get("chars") or len(ch.get("text") or ""))
+        c_len = _safe_int(ch.get("chars"), 0) or len(ch.get("text") or "")
         if buf and (buf_chars + c_len > target or len(buf) >= max_ch):
             _flush()
-            if len(acts) >= max_acts:
+            if has_cap and len(acts) >= act_cap:
                 break
         buf.append(ch)
         buf_chars += c_len
-    if buf and len(acts) < max_acts:
+    if buf and (not has_cap or len(acts) < act_cap):
         _flush()
     return acts
+
+
+def extend_direct_read_acts(
+    store: Any,
+    scenario_id_or_dict: str | dict[str, Any],
+    novel_id: str | None = None,
+    batch_size: int = 40,
+    *,
+    target_chars_per_act: int | None = None,
+) -> list[dict[str, Any]]:
+    """Lazily slice and append the next batch of acts for long Direct-Read novels.
+
+    Supports either a scenario ID string or an in-memory scenario dict (e.g. `session['scenario']`).
+    Updates `acts`, `sliced_until_chapter`, and `has_more_acts`, persists to disk, and returns
+    only the newly appended act list.
+    """
+    from .chapter_grounding import parse_act_chapter_range
+
+    is_str_input = isinstance(scenario_id_or_dict, str)
+    if is_str_input:
+        sc = store.get_scenario(str(scenario_id_or_dict).strip())
+    elif isinstance(scenario_id_or_dict, dict):
+        sc = scenario_id_or_dict
+    else:
+        return []
+
+    nid = str(novel_id or sc.get("source_novel_id") or sc.get("source_novel") or "").strip()
+    if not nid:
+        return []
+
+    _, chapters = _load_novel_chapters(store.root, nid)
+    if not chapters:
+        sc["has_more_acts"] = False
+        return []
+
+    existing_acts = [a for a in (sc.get("acts") or []) if isinstance(a, dict)]
+    max_act_ch = max(
+        (rng[1] for a in existing_acts for rng in [parse_act_chapter_range(a)] if rng),
+        default=0,
+    )
+    cur_max_ch = max(_safe_int(sc.get("sliced_until_chapter"), 0), max_act_ch)
+    max_novel_ch = max((_safe_int(c.get("index"), 0) for c in chapters), default=0)
+
+    remaining = [c for c in chapters if _safe_int(c.get("index"), 0) > cur_max_ch]
+    if not remaining:
+        sc["sliced_until_chapter"] = max(cur_max_ch, max_novel_ch)
+        sc["has_more_acts"] = False
+        if is_str_input and hasattr(store, "save_scenario"):
+            store.save_scenario(sc)
+        return []
+
+    eff_batch = _safe_int(batch_size, 40)
+    max_acts_arg: int | None = eff_batch if eff_batch > 0 else None
+    t_chars = _safe_int(target_chars_per_act or sc.get("target_chars_per_act"), 12000) or 12000
+    new_acts = build_fast_act_slices(
+        remaining,
+        target_chars=t_chars,
+        max_acts=max_acts_arg,
+        first_active=not bool(existing_acts),
+    )
+    if not new_acts:
+        sc["sliced_until_chapter"] = max(cur_max_ch, max_novel_ch)
+        sc["has_more_acts"] = False
+        return []
+
+    used_ids = {str(a.get("id") or "") for a in existing_acts if a.get("id")}
+    for na in new_acts:
+        if existing_acts:
+            na["status"] = "pending"
+            na["opening"] = ""
+        base_aid = str(na.get("id") or "act")
+        cand = base_aid
+        suffix = 2
+        while cand in used_ids:
+            cand = f"{base_aid}_{suffix}"
+            suffix += 1
+        na["id"] = cand
+        used_ids.add(cand)
+
+    existing_acts.extend(new_acts)
+    sc["acts"] = existing_acts
+    new_max_ch = max(
+        (rng[1] for a in new_acts for rng in [parse_act_chapter_range(a)] if rng),
+        default=cur_max_ch,
+    )
+    sc["sliced_until_chapter"] = new_max_ch
+    sc["has_more_acts"] = new_max_ch < max_novel_ch
+
+    # Persist back to disk scenario file without dropping existing statuses on live session dict
+    if is_str_input:
+        if hasattr(store, "save_scenario"):
+            store.save_scenario(sc)
+    else:
+        sc_id = str(sc.get("id") or "").strip()
+        if sc_id and hasattr(store, "get_scenario") and hasattr(store, "save_scenario"):
+            try:
+                with store._store_lock():
+                    disk_sc = store.get_scenario(sc_id)
+                    if isinstance(disk_sc, dict):
+                        disk_acts = [a for a in (disk_sc.get("acts") or []) if isinstance(a, dict)]
+                        disk_ids = {str(a.get("id") or "") for a in disk_acts}
+                        for na in new_acts:
+                            if str(na.get("id") or "") not in disk_ids:
+                                disk_acts.append(dict(na))
+                        disk_sc["acts"] = disk_acts
+                        disk_sc["sliced_until_chapter"] = sc["sliced_until_chapter"]
+                        disk_sc["has_more_acts"] = sc["has_more_acts"]
+                        store.save_scenario(disk_sc)
+            except FileNotFoundError:
+                pass
+            except Exception:
+                pass
+
+    return new_acts
 
 
 def scan_foreshadowing_radar(
@@ -436,7 +582,7 @@ def scan_foreshadowing_radar(
                 fut_hits += hits
                 fut_ch_cnt += 1
                 if not first_fut_ch:
-                    first_fut_ch = int(fc["index"])
+                    first_fut_ch = _safe_int(fc.get("index"), 0)
         if fut_hits >= min_future_hits and fut_ch_cnt >= min_future_chapters:
             alerts.append(
                 {
@@ -543,7 +689,7 @@ def consolidate_cleared_act_to_lore(
         existing["enabled"] = True
         existing["updated_at"] = _now_iso()
     else:
-        max_uid = max((int(e.get("uid") or 0) for e in entries), default=0)
+        max_uid = max((_safe_int(e.get("uid"), 0) for e in entries if isinstance(e, dict)), default=0)
         entries.append(
             {
                 "uid": max_uid + 1,
@@ -600,9 +746,9 @@ def create_direct_read_world(
         raise ValueError(f"未找到小说或章节内容：{novel_id}")
 
     title = str(manifest.get("title") or novel_id).strip()
-    req_start_ch = max(1, int(start_chapter or 1))
+    req_start_ch = max(1, _safe_int(start_chapter, 1) or 1)
     base_slug = slugify(f"{novel_id}_dr")
-    acts = build_fast_act_slices(chapters, target_chars=target_chars_per_act)
+    acts = build_fast_act_slices(chapters, target_chars=target_chars_per_act, max_acts=40)
     if not acts:
         raise ValueError("小说章节为空，无法生成极速直读分幕")
 
@@ -617,15 +763,21 @@ def create_direct_read_world(
 
     start_act_obj = _find_act_for_chapter(acts, req_start_ch)
     if start_act_obj is None and req_start_ch > 1:
-        tail_chapters = [c for c in chapters if int(c["index"]) >= req_start_ch]
+        tail_chapters = [c for c in chapters if _safe_int(c.get("index"), 0) >= req_start_ch]
         if tail_chapters:
-            acts = build_fast_act_slices(tail_chapters, target_chars=target_chars_per_act)
+            acts = build_fast_act_slices(tail_chapters, target_chars=target_chars_per_act, max_acts=40)
             start_act_obj = acts[0] if acts else None
             base_slug = slugify(f"{novel_id}_dr_ch{req_start_ch}")
     if start_act_obj is None:
         start_act_obj = acts[0]
     start_act_id = str(start_act_obj.get("id") or acts[0]["id"])
-    target_ch_obj = next((c for c in chapters if int(c["index"]) == req_start_ch), chapters[0])
+    target_ch_obj = next((c for c in chapters if _safe_int(c.get("index"), 0) == req_start_ch), chapters[0])
+    max_novel_ch = max((_safe_int(c.get("index"), 0) for c in chapters), default=0)
+    sliced_until_ch = max(
+        (rng[1] for a in acts for rng in [parse_act_chapter_range(a)] if rng),
+        default=_safe_int(target_ch_obj.get("index"), 1),
+    )
+    has_more_acts = sliced_until_ch < max_novel_ch
     if req_start_ch > 1 and not str(start_act_obj.get("opening") or "").strip():
         raw_open = str(target_ch_obj.get("text") or "").strip()
         start_act_obj["opening"] = (
@@ -664,7 +816,7 @@ def create_direct_read_world(
     persona_name = clean_protag or (top_names[0] if top_names else f"《{title}》主角")
     persona_desc = (
         player_role.strip()
-        or f"《{title}》世界线核心主角（{persona_name}），身处原著第{int(target_ch_obj['index'])}章局势之中，允许按玩家意志自由推进命运与改写关键节点。"
+        or f"《{title}》世界线核心主角（{persona_name}），身处原著第{_safe_int(target_ch_obj.get('index'), 1)}章局势之中，允许按玩家意志自由推进命运与改写关键节点。"
     )
     preset_name = f"《{title}》· 原著语感文风"
     preset_sys = (
@@ -685,7 +837,7 @@ def create_direct_read_world(
 
         api_mgr = LLMApiManager(store)
         try:
-            profile = api_mgr.get_active_profile(profile_id or None)
+            profile = api_mgr.resolve_role_client("extractor") if not profile_id else api_mgr.get_active_profile(profile_id)
         except Exception:
             profile = None
         if profile:
@@ -876,6 +1028,9 @@ def create_direct_read_world(
         "source_novel_id": novel_id,
         "source_novel": novel_id,
         "direct_read_mode": True,
+        "target_chars_per_act": target_chars_per_act,
+        "sliced_until_chapter": sliced_until_ch,
+        "has_more_acts": has_more_acts,
         "book_anchor": book_anchor,
         "recommended_char": char_id,
         "recommended_persona": persona_id,
@@ -893,7 +1048,9 @@ def create_direct_read_world(
         "mode": "agy_light" if (build_agy_prompt and not llm_used) else ("light_llm" if llm_used else "zero_token"),
         "chapters_count": len(chapters),
         "acts_count": len(acts),
-        "start_chapter": int(target_ch_obj["index"]),
+        "sliced_until_chapter": sliced_until_ch,
+        "has_more_acts": has_more_acts,
+        "start_chapter": _safe_int(target_ch_obj.get("index"), 1),
         "start_act": start_act_id,
         "top_names": top_names[:10],
         "character_id": char_id,
@@ -982,16 +1139,16 @@ def archive_early_floors_to_dossier(
             cur = nodes[cur].get("parent")
         chain.reverse()
 
-        keep_n = max(6, int(keep_recent or 40))
+        keep_n = max(6, _safe_int(keep_recent, 40) or 40)
         if len(chain) <= keep_n + 2:
             raise ValueError(f"当前分支共 {len(chain)} 楼，保留最近 {keep_n} 楼后暂无需要归档的早期楼层")
 
-        candidates = [n for n in chain[:-keep_n] if not n.get("archived_dossier_id") and int(n.get("floor") or 0) > 0]
+        candidates = [n for n in chain[:-keep_n] if not n.get("archived_dossier_id") and _safe_int(n.get("floor"), 0) > 0]
         if not candidates:
             raise ValueError("可归档的早期楼层均已归档进卷宗啦")
 
-        f_start = int(candidates[0].get("floor") or 1)
-        f_end = int(candidates[-1].get("floor") or f_start)
+        f_start = _safe_int(candidates[0].get("floor"), 1) or 1
+        f_end = _safe_int(candidates[-1].get("floor"), f_start) or f_start
         dossier_id = f"dossier_f{f_start}_f{f_end}"
         label = dossier_title.strip() or f"剧情卷宗 F{f_start}～F{f_end}"
 
@@ -999,10 +1156,10 @@ def archive_early_floors_to_dossier(
         digest_lines = [f"【{label}（共归档 {len(candidates)} 楼）】"]
         key_pool: Counter[str] = Counter()
         for n in candidates:
-            fl = int(n.get("floor") or 0)
+            fl = _safe_int(n.get("floor"), 0)
             role = n.get("role")
             swipes = n.get("swipes") or []
-            act = int(n.get("active_swipe") or 0)
+            act = _safe_int(n.get("active_swipe"), 0)
             txt = str(swipes[act] if 0 <= act < len(swipes) else "").strip()
             ntitle = str(n.get("title") or "").strip()
             if role == "user":
@@ -1038,7 +1195,7 @@ def archive_early_floors_to_dossier(
                 "entries": [],
             }
         entries = list(book.get("entries") or [])
-        max_uid = max((int(e.get("uid") or 0) for e in entries), default=0)
+        max_uid = max((_safe_int(e.get("uid"), 0) for e in entries if isinstance(e, dict)), default=0)
         entries.append(
             {
                 "uid": max_uid + 1,
@@ -1206,10 +1363,11 @@ def _upsert_lorebook_ops(
         }
 
     entries = list(book.get("entries") or [])
-    max_uid = max([int(e.get("uid") or 0) for e in entries if isinstance(e, dict)] or [0])
+    max_uid = max([_safe_int(e.get("uid"), 0) for e in entries if isinstance(e, dict)] or [0])
     cat_order = {"rule": 95, "faction": 85, "char": 80, "item": 75}
     added = 0
     updated = 0
+    skipped_constant = 0
 
     for item in lore_ops:
         if not isinstance(item, dict):
@@ -1235,7 +1393,7 @@ def _upsert_lorebook_ops(
         primary_key = keys[0].lower()
         comment_low = comment.lower()
 
-        # Match existing non-constant entry by comment or primary key
+        # Match existing entry by comment or primary key
         match_idx = -1
         for idx, e in enumerate(entries):
             if not isinstance(e, dict):
@@ -1247,8 +1405,12 @@ def _upsert_lorebook_ops(
                 break
 
         if match_idx >= 0:
-            # Update in-place (prevents duplicate fighting entries even if model emitted op="add")
             target = dict(entries[match_idx])
+            # #4: Never update or overwrite constant entries (protects Prefix Cache static prefix)
+            if bool(target.get("constant")):
+                skipped_constant += 1
+                continue
+            # Update in-place (prevents duplicate fighting entries even if model emitted op="add")
             old_keys = [str(k).strip() for k in (target.get("keys") or []) if str(k).strip()]
             merged_keys = list(dict.fromkeys(old_keys + keys))[:16]
             old_content = str(target.get("content") or "").strip()
@@ -1288,7 +1450,845 @@ def _upsert_lorebook_ops(
     if book_id not in lb_ids:
         lb_ids.append(book_id)
         session["lorebook_ids"] = lb_ids
-    return {"lorebook_id": book_id, "added": added, "updated": updated}
+    return {"lorebook_id": book_id, "added": added, "updated": updated, "skipped_constant": skipped_constant}
+
+
+def make_distill_task_key(novel_id: str, session_id: str, act_idx: int) -> str:
+    """Canonical deduplication key for per-act background pre-distillation."""
+    return f"distill:{str(novel_id or '').strip()}:{str(session_id or '').strip()}:{int(act_idx)}"
+
+
+def _pending_act_file_path(root: Path, novel_id: str, act_idx: int) -> Path:
+    novel_dir = safe_id_path(root / "data" / "novels", str(novel_id or "").strip(), "")
+    return novel_dir / "pending_acts" / f"act_{int(act_idx)}.json"
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    data = json.dumps(payload, ensure_ascii=False, indent=2)
+    try:
+        tmp_path.write_text(data, encoding="utf-8")
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _read_pending_act_payload(root: Path, novel_id: str, act_idx: int) -> dict[str, Any] | None:
+    try:
+        fp = _pending_act_file_path(root, novel_id, act_idx)
+    except ValueError:
+        return None
+    if not fp.is_file():
+        return None
+    try:
+        raw = json.loads(fp.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except Exception:
+        return None
+
+
+def _is_pending_act_valid(payload: dict[str, Any] | None, *, act_id: str = "") -> bool:
+    if not isinstance(payload, dict):
+        return False
+    if str(payload.get("status") or "").strip().lower() != "ready":
+        return False
+    if not isinstance(payload.get("act_patch"), dict):
+        return False
+    want_id = str(act_id or "").strip()
+    have_id = str(payload.get("act_id") or "").strip()
+    if want_id and have_id and want_id != have_id:
+        return False
+    return True
+
+
+def _is_rate_limit_or_timeout_error(exc: Exception) -> bool:
+    msg = str(exc or "").lower()
+    markers = (
+        "429",
+        "rate limit",
+        "ratelimit",
+        "too many requests",
+        "quota",
+        "限流",
+        "频率",
+        "timeout",
+        "timed out",
+        "read timeout",
+        "connect timeout",
+        "503",
+        "502",
+    )
+    return isinstance(exc, TimeoutError) or any(m in msg for m in markers)
+
+
+def _get_cooldown_remaining(novel_id: str) -> float:
+    now = time.time()
+    with _PREFETCH_LOCK:
+        until = max(
+            float(_PREFETCH_COOLDOWN_UNTIL.get(str(novel_id or ""), 0.0)),
+            float(_PREFETCH_COOLDOWN_UNTIL.get("__global__", 0.0)),
+        )
+    return max(0.0, until - now)
+
+
+def _set_prefetch_cooldown(novel_id: str, cooldown_sec: int) -> float:
+    sec = max(0, int(cooldown_sec or 0))
+    if sec <= 0:
+        return 0.0
+    until = time.time() + sec
+    with _PREFETCH_LOCK:
+        if novel_id:
+            _PREFETCH_COOLDOWN_UNTIL[str(novel_id)] = max(
+                float(_PREFETCH_COOLDOWN_UNTIL.get(str(novel_id), 0.0)),
+                until,
+            )
+        _PREFETCH_COOLDOWN_UNTIL["__global__"] = max(
+            float(_PREFETCH_COOLDOWN_UNTIL.get("__global__", 0.0)),
+            until,
+        )
+    return until
+
+
+def _update_prefetch_state(task_key: str, **fields: Any) -> None:
+    if not task_key:
+        return
+    with _PREFETCH_LOCK:
+        cur = dict(_PREFETCH_STATE.get(task_key) or {})
+        cur.update(fields)
+        cur["updated_at"] = time.time()
+        _PREFETCH_STATE[task_key] = cur
+
+
+def _collect_lore_index_lines(store: Any, sc: dict[str, Any], session: dict[str, Any]) -> list[str]:
+    lore_index_lines: list[str] = []
+    lb_candidates = list(
+        dict.fromkeys(
+            [str(x) for x in (sc.get("recommended_lorebooks") or []) if x]
+            + [str(x) for x in (session.get("lorebook_ids") or []) if x]
+        )
+    )
+    for lid in lb_candidates[:4]:
+        try:
+            lb = store.get_lorebook(lid)
+        except Exception:
+            lb = None
+        if not isinstance(lb, dict):
+            continue
+        for ent in (lb.get("entries") or [])[:80]:
+            if not isinstance(ent, dict):
+                continue
+            cm = str(ent.get("comment") or "").strip()
+            ks = [str(k).strip() for k in (ent.get("keys") or []) if str(k).strip()][:6]
+            if cm or ks:
+                lore_index_lines.append(f"- {cm or ks[0]}（关键词：{', '.join(ks)}）")
+    return lore_index_lines[:60]
+
+
+def _extract_act_chapters_text(
+    store: Any,
+    novel_id: str,
+    acts: list[dict[str, Any]],
+    target_act: dict[str, Any],
+    target_idx: int,
+) -> tuple[str, str]:
+    from .chapter_grounding import parse_act_chapter_range
+
+    _, chapters = _load_novel_chapters(store.root, novel_id)
+    if not chapters:
+        return "", f"未找到原著章节内容：{novel_id}"
+
+    ch_map = {_safe_int(c.get("index"), 0): c for c in chapters}
+    src_idxs = [n for n in (_safe_int(i, 0) for i in (target_act.get("source_chapters") or [])) if n > 0]
+    if not src_idxs:
+        parsed_rng = parse_act_chapter_range(target_act)
+        if parsed_rng:
+            src_idxs = list(range(parsed_rng[0], parsed_rng[1] + 1))
+    if src_idxs:
+        act_chapters = [ch_map[i] for i in src_idxs if i in ch_map]
+    else:
+        act_chapters = []
+    if not act_chapters:
+        per = max(1, len(chapters) // max(1, len(acts)))
+        st_i = target_idx * per
+        act_chapters = chapters[st_i : st_i + per] or chapters[:2]
+
+    act_raw_text = "\n\n".join(f"=== 第{c['index']}章 {c['title']} ===\n{c['text']}" for c in act_chapters)
+    if len(act_raw_text) > 28000:
+        act_raw_text = act_raw_text[:28000] + "\n……（本幕原著过长，后半段已截断）"
+    return act_raw_text, ""
+
+
+def _apply_act_patch_to_dict(act_dict: dict[str, Any], act_patch: dict[str, Any]) -> None:
+    if act_patch.get("title"):
+        act_dict["title"] = str(act_patch["title"]).strip()
+    if act_patch.get("goal"):
+        act_dict["goal"] = str(act_patch["goal"]).strip()
+    if act_patch.get("key_beats"):
+        act_dict["key_beats"] = [str(b).strip() for b in act_patch["key_beats"] if str(b).strip()][:5]
+    if act_patch.get("ending_condition"):
+        act_dict["ending_condition"] = str(act_patch["ending_condition"]).strip()
+    if act_patch.get("butterfly_notes"):
+        act_dict["butterfly_notes"] = str(act_patch["butterfly_notes"]).strip()
+    act_dict["micro_distilled"] = True
+    act_dict["micro_distilled_at"] = _now_iso()
+    act_dict["micro_distill_status"] = "ok"
+    act_dict.pop("micro_distill_error", None)
+
+
+def pre_distill_act_to_pending(
+    store: Any,
+    session_id: str,
+    act_idx: int,
+    *,
+    profile_id: str = "",
+    force: bool = False,
+    ctx: Any = None,
+) -> dict[str, Any]:
+    """Background Spoiler-Guard pre-distillation for a future act `act_idx`.
+
+    Strictly isolates output in `data/novels/<novel_id>/pending_acts/act_<idx>.json` and
+    NEVER mutates active `session['scenario']['acts']` or active lorebooks.
+    Silently degrades on 429/rate-limit/network errors without interrupting gameplay.
+    """
+    from .chapter_grounding import resolve_source_novel_id
+    from .llm_api import LLMApiManager, stream_llm_completion
+    from .session import get_distill_prefetch_config
+
+    sid = store.resolve_session_id(session_id=session_id)
+    if not sid:
+        return {"ok": False, "status": "failed", "error": "当前没有激活的会话"}
+    session = store.get_session(sid)
+    if not isinstance(session, dict):
+        return {"ok": False, "status": "failed", "error": "会话不存在"}
+    sc = session.get("scenario")
+    if not isinstance(sc, dict) or not isinstance(sc.get("acts"), list):
+        return {"ok": False, "status": "failed", "error": "当前会话未绑定分幕剧本"}
+    acts = sc["acts"]
+    idx = int(act_idx)
+    if idx < 0 or idx >= len(acts) or not isinstance(acts[idx], dict):
+        return {"ok": False, "status": "failed", "error": f"无效的幕次下标：{idx}"}
+
+    target_act = acts[idx]
+    aid = str(target_act.get("id") or f"act_{idx + 1}")
+    atitle = str(target_act.get("title") or aid)
+    sc_id = str(session.get("scenario_id") or sc.get("id") or "").strip()
+    novel_id = str(sc.get("source_novel_id") or sc.get("source_novel") or "").strip()
+    if not novel_id:
+        novel_id = resolve_source_novel_id(store.root, sc, scenario_id=sc_id) or ""
+    if not novel_id:
+        return {"ok": False, "status": "failed", "act_id": aid, "act_idx": idx, "error": "当前剧本未绑定原著小说"}
+
+    task_key = make_distill_task_key(novel_id, sid, idx)
+    cfg = get_distill_prefetch_config(store, session)
+
+    if target_act.get("micro_distilled") and not force:
+        _update_prefetch_state(task_key, status="ready", error="", act_id=aid, act_idx=idx)
+        res = {"ok": True, "skipped": True, "status": "ready", "act_id": aid, "act_idx": idx, "task_key": task_key}
+        if ctx is not None:
+            ctx.emit({"type": "done", **res})
+        return res
+
+    existing_pending = _read_pending_act_payload(store.root, novel_id, idx)
+    if not force and _is_pending_act_valid(existing_pending, act_id=aid):
+        _update_prefetch_state(task_key, status="ready", error="", act_id=aid, act_idx=idx)
+        res = {
+            "ok": True,
+            "skipped": True,
+            "already_pending": True,
+            "status": "ready",
+            "act_id": aid,
+            "act_idx": idx,
+            "task_key": task_key,
+        }
+        if ctx is not None:
+            ctx.emit({"type": "done", **res})
+        return res
+
+    if not force:
+        rem = _get_cooldown_remaining(novel_id)
+        if rem > 0:
+            _update_prefetch_state(task_key, status="cooldown", retry_after=round(rem, 1), act_id=aid, act_idx=idx)
+            res = {
+                "ok": False,
+                "status": "cooldown",
+                "retry_after": round(rem, 1),
+                "act_id": aid,
+                "act_idx": idx,
+                "task_key": task_key,
+                "error": f"预蒸馏处于限流冷却期（剩余 {int(rem)} 秒）",
+            }
+            if ctx is not None:
+                ctx.emit({"type": "error", **res})
+            return res
+
+    act_raw_text, ch_err = _extract_act_chapters_text(store, novel_id, acts, target_act, idx)
+    if ch_err:
+        _update_prefetch_state(task_key, status="failed", error=ch_err, act_id=aid, act_idx=idx)
+        res = {"ok": False, "status": "failed", "act_id": aid, "act_idx": idx, "task_key": task_key, "error": ch_err}
+        if ctx is not None:
+            ctx.emit({"type": "error", **res})
+        return res
+
+    # Spoiler Guard: only read established base canon anchors (book_anchor + existing lorebook titles/keys)
+    book_anchor = _build_default_book_anchor(sc, session)
+    lore_index_lines = _collect_lore_index_lines(store, sc, session)
+    lore_index_txt = "\n".join(lore_index_lines) if lore_index_lines else "（暂无已有世界书词条）"
+    base_canon_anchors = {
+        "book_anchor": book_anchor,
+        "lore_index": lore_index_lines,
+    }
+
+    api_mgr = LLMApiManager(store)
+    try:
+        profile = api_mgr.resolve_role_client("extractor") if not profile_id else api_mgr.get_active_profile(profile_id)
+    except Exception:
+        profile = None
+    if not profile or not str(profile.get("model") or "").strip():
+        err_msg = "未配置可用 API 模型，跳过后台预蒸馏"
+        _update_prefetch_state(task_key, status="failed", error=err_msg, act_id=aid, act_idx=idx)
+        res = {"ok": False, "status": "failed", "act_id": aid, "act_idx": idx, "task_key": task_key, "error": err_msg}
+        if ctx is not None:
+            ctx.emit({"type": "error", **res})
+        return res
+
+    _update_prefetch_state(
+        task_key,
+        status="running",
+        error="",
+        act_id=aid,
+        act_idx=idx,
+        task_id=getattr(ctx, "task_id", "") if ctx is not None else "",
+    )
+    if ctx is not None:
+        ctx.emit(
+            {
+                "type": "status",
+                "status": "running",
+                "act_id": aid,
+                "act_idx": idx,
+                "act_title": atitle,
+                "task_key": task_key,
+                "message": f"正在后台预蒸馏「{atitle}」…",
+            }
+        )
+
+    sys_prompt = (
+        "你是 AGY-Tavern 后台预蒸馏导演。你的任务是将即将到达的下一幕原著正文提炼为结构化单幕导演补丁与增量世界书操作。\n"
+        "硬性规则：\n"
+        "1. 严格保持防剧透隔离：只提炼本幕覆盖章节内的信息，严禁提前剧透本幕之后章节的底牌或结局。\n"
+        "2. 对照【已有世界书标题与关键词清单】，若某角色/势力/设定已存在且本幕有新进展，使用 op=\"update\" 并沿用原 comment 标题合并更新；全新重要设定用 op=\"add\"，不收录路人杂鱼。\n"
+        "3. 只输出一个合法 JSON 对象，字符串内严禁出现未转义英文双引号 \"，台词请用中文引号 “”。"
+    )
+    user_prompt = (
+        f"【全书总基调与锚点（<=500字）】\n{book_anchor}\n\n"
+        f"【目标预蒸馏幕】{atitle}（id={aid}，act_idx={idx}）\n\n"
+        f"【当前世界书已有词条标题与关键词清单（仅标题，防重复新增）】\n{lore_index_txt}\n\n"
+        f"【本幕原著章节原文】\n{act_raw_text}\n\n"
+        "请只返回如下结构 JSON：\n"
+        "{\n"
+        '  "act_patch": {\n'
+        '    "title": "精炼本幕标题",\n'
+        '    "goal": "本幕核心游玩目标",\n'
+        '    "key_beats": ["关键节拍1", "关键节拍2", "关键节拍3"],\n'
+        '    "ending_condition": "进入下一幕的自然触发/通关条件",\n'
+        '    "butterfly_notes": "预蒸馏阶段填写无"\n'
+        "  },\n"
+        '  "lore_ops": [\n'
+        '    {"op": "add", "comment": "词条标题", "keys": ["主关键词", "别名"], "content": "截至本幕的精炼设定/人物状态（禁剧透后续）", "category": "char"}\n'
+        "  ]\n"
+        "}"
+    )
+
+    try:
+        run_profile = dict(profile)
+        run_profile["max_tokens"] = max(2400, min(_safe_int(profile.get("max_tokens"), 4096) or 4096, 4096))
+        run_profile["temperature"] = 0.35
+        run_profile["timeout"] = min(_safe_int(profile.get("timeout"), 90) or 90, 90)
+        chunks: list[str] = []
+        for delta in stream_llm_completion(
+            run_profile,
+            sys_prompt,
+            [{"role": "user", "content": user_prompt}],
+        ):
+            if ctx is not None and ctx.is_cancelled():
+                _update_prefetch_state(task_key, status="cancelled", error="已取消", act_id=aid, act_idx=idx)
+                return {"ok": False, "status": "cancelled", "act_id": aid, "act_idx": idx, "task_key": task_key}
+            if delta:
+                chunks.append(delta)
+                if ctx is not None:
+                    ctx.emit({"type": "delta", "text": delta})
+        parsed = _parse_micro_distill_json("".join(chunks))
+    except Exception as exc:
+        is_rl = _is_rate_limit_or_timeout_error(exc)
+        retry_after = 0.0
+        if is_rl:
+            cd_sec = int(cfg.get("cooldown_sec_on_rate_limit", 30) or 30)
+            _set_prefetch_cooldown(novel_id, cd_sec)
+            retry_after = float(cd_sec)
+        err_str = str(exc)[:240]
+        _update_prefetch_state(
+            task_key,
+            status="failed",
+            error=err_str,
+            retry_after=retry_after,
+            act_id=aid,
+            act_idx=idx,
+        )
+        res = {
+            "ok": False,
+            "status": "failed",
+            "rate_limited": is_rl,
+            "retry_after": retry_after,
+            "act_id": aid,
+            "act_idx": idx,
+            "task_key": task_key,
+            "error": err_str,
+        }
+        if ctx is not None:
+            ctx.emit({"type": "error", **res})
+        return res
+
+    raw_patch = parsed.get("act_patch") if isinstance(parsed.get("act_patch"), dict) else {}
+    raw_ops = parsed.get("lore_ops") if isinstance(parsed.get("lore_ops"), list) else []
+    clean_beats = [str(b).strip() for b in (raw_patch.get("key_beats") or []) if str(b).strip()][:5]
+    act_patch = {
+        "title": str(raw_patch.get("title") or atitle).strip() or atitle,
+        "goal": str(raw_patch.get("goal") or target_act.get("goal") or "").strip(),
+        "key_beats": clean_beats,
+        "ending_condition": str(raw_patch.get("ending_condition") or "").strip(),
+        "butterfly_notes": str(raw_patch.get("butterfly_notes") or "").strip(),
+    }
+    clean_lore_ops = [dict(op) for op in raw_ops if isinstance(op, dict)]
+    source_tag = "direct_read" if bool(sc.get("direct_read_mode")) else "workshop"
+
+    pending_payload: dict[str, Any] = {
+        "schema_version": 1,
+        "novel_id": novel_id,
+        "session_id": sid,
+        "scenario_id": sc_id,
+        "act_idx": idx,
+        "act_id": aid,
+        "status": "ready",
+        "act_patch": act_patch,
+        "lore_ops": clean_lore_ops,
+        "base_canon_anchors": base_canon_anchors,
+        "created_at": _now_iso(),
+        "source": source_tag,
+    }
+    try:
+        pending_path = _pending_act_file_path(store.root, novel_id, idx)
+        _atomic_write_json(pending_path, pending_payload)
+    except Exception as exc:
+        err_str = f"写入隔离预蒸馏文件失败：{exc}"[:240]
+        _update_prefetch_state(task_key, status="failed", error=err_str, act_id=aid, act_idx=idx)
+        res = {"ok": False, "status": "failed", "act_id": aid, "act_idx": idx, "task_key": task_key, "error": err_str}
+        if ctx is not None:
+            ctx.emit({"type": "error", **res})
+        return res
+
+    _update_prefetch_state(task_key, status="ready", error="", retry_after=0.0, act_id=aid, act_idx=idx)
+    done_res = {
+        "ok": True,
+        "status": "ready",
+        "act_id": aid,
+        "act_idx": idx,
+        "act_title": act_patch["title"],
+        "task_key": task_key,
+        "pending_path": str(pending_path),
+        "source": source_tag,
+    }
+    if ctx is not None:
+        ctx.emit({"type": "done", **done_res})
+    return done_res
+
+
+def commit_pending_act_if_ready(
+    store: Any,
+    session: dict[str, Any],
+    act_idx: int,
+) -> dict[str, Any] | None:
+    """Atomically commit a ready Spoiler-Guard pending act into the live session, disk scenario, and lorebook."""
+    from .chapter_grounding import resolve_source_novel_id
+
+    if not isinstance(session, dict):
+        return None
+    sc = session.get("scenario")
+    if not isinstance(sc, dict) or not isinstance(sc.get("acts"), list):
+        return None
+    acts = sc["acts"]
+    idx = int(act_idx)
+    if idx < 0 or idx >= len(acts) or not isinstance(acts[idx], dict):
+        return None
+
+    target_act = acts[idx]
+    aid = str(target_act.get("id") or f"act_{idx + 1}")
+    sid = str(session.get("id") or "").strip()
+    sc_id = str(session.get("scenario_id") or sc.get("id") or "").strip()
+    novel_id = str(sc.get("source_novel_id") or sc.get("source_novel") or "").strip()
+    if not novel_id:
+        novel_id = resolve_source_novel_id(store.root, sc, scenario_id=sc_id) or ""
+    if not novel_id:
+        return None
+
+    payload = _read_pending_act_payload(store.root, novel_id, idx)
+    if not _is_pending_act_valid(payload, act_id=aid):
+        return None
+    assert payload is not None
+
+    raw_patch = payload.get("act_patch") if isinstance(payload.get("act_patch"), dict) else {}
+    raw_ops = payload.get("lore_ops") if isinstance(payload.get("lore_ops"), list) else []
+    atitle = str(target_act.get("title") or aid)
+    clean_beats = [str(b).strip() for b in (raw_patch.get("key_beats") or []) if str(b).strip()][:5]
+    act_patch = {
+        "title": str(raw_patch.get("title") or atitle).strip() or atitle,
+        "goal": str(raw_patch.get("goal") or target_act.get("goal") or "").strip(),
+        "key_beats": clean_beats,
+        "ending_condition": str(raw_patch.get("ending_condition") or "").strip(),
+        "butterfly_notes": str(raw_patch.get("butterfly_notes") or "").strip(),
+    }
+
+    anchors = payload.get("base_canon_anchors") if isinstance(payload.get("base_canon_anchors"), dict) else {}
+    book_anchor = str(anchors.get("book_anchor") or "").strip()
+
+    with store._store_lock():
+        if book_anchor and not sc.get("book_anchor"):
+            sc["book_anchor"] = book_anchor
+        _apply_act_patch_to_dict(target_act, act_patch)
+
+        lore_res = _upsert_lorebook_ops(
+            store,
+            session,
+            sc,
+            raw_ops,
+            act_title=act_patch["title"],
+        )
+
+        persisted_scenario = False
+        if sc_id and hasattr(store, "get_scenario") and hasattr(store, "save_scenario"):
+            try:
+                disk_sc = store.get_scenario(sc_id)
+                if isinstance(disk_sc, dict):
+                    if book_anchor and not disk_sc.get("book_anchor"):
+                        disk_sc["book_anchor"] = book_anchor
+                    disk_acts = disk_sc.get("acts") or []
+                    matched_disk = False
+                    for da in disk_acts:
+                        if isinstance(da, dict) and str(da.get("id") or "") == aid:
+                            _apply_act_patch_to_dict(da, act_patch)
+                            matched_disk = True
+                            break
+                    if not matched_disk and 0 <= idx < len(disk_acts) and isinstance(disk_acts[idx], dict):
+                        _apply_act_patch_to_dict(disk_acts[idx], act_patch)
+                    store.save_scenario(disk_sc)
+                    persisted_scenario = True
+            except Exception:
+                persisted_scenario = False
+
+        try:
+            pending_path = _pending_act_file_path(store.root, novel_id, idx)
+            pending_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    task_key = make_distill_task_key(novel_id, sid, idx)
+    _update_prefetch_state(task_key, status="committed", error="", retry_after=0.0, act_id=aid, act_idx=idx)
+    return {
+        "ok": True,
+        "committed": True,
+        "from_pending": True,
+        "fallback": False,
+        "act_id": aid,
+        "act_idx": idx,
+        "act_title": act_patch["title"],
+        "act_patch": act_patch,
+        "lore_ops_applied": lore_res,
+        "persisted_scenario": persisted_scenario,
+    }
+
+
+def trigger_act_prefetch(
+    store: Any,
+    session_id: str | None = None,
+    *,
+    act_idx: int | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """Idempotently schedule background pre-distillation for upcoming acts via TASK_MANAGER."""
+    from .chapter_grounding import resolve_source_novel_id
+    from .session import get_distill_prefetch_config
+    from .task_manager import TASK_MANAGER
+
+    sid = store.resolve_session_id(session_id=session_id)
+    if not sid:
+        return {"ok": False, "enabled": False, "lookahead_steps": 0, "novel_id": "", "current_act_idx": -1, "items": [], "error": "当前没有激活的会话"}
+    session = store.get_session(sid)
+    if not isinstance(session, dict):
+        return {"ok": False, "enabled": False, "lookahead_steps": 0, "novel_id": "", "current_act_idx": -1, "items": [], "error": "会话不存在"}
+    sc = session.get("scenario")
+    if not isinstance(sc, dict) or not isinstance(sc.get("acts"), list) or not sc["acts"]:
+        return {"ok": True, "enabled": False, "lookahead_steps": 0, "novel_id": "", "current_act_idx": -1, "items": []}
+
+    cfg = get_distill_prefetch_config(store, session)
+    acts = sc["acts"]
+    cur_idx = next((i for i, a in enumerate(acts) if isinstance(a, dict) and a.get("status") == "active"), 0)
+    sc_id = str(session.get("scenario_id") or sc.get("id") or "").strip()
+    novel_id = str(sc.get("source_novel_id") or sc.get("source_novel") or "").strip()
+    if not novel_id:
+        novel_id = resolve_source_novel_id(store.root, sc, scenario_id=sc_id) or ""
+
+    if not novel_id or not cfg["enabled"]:
+        return {
+            "ok": True,
+            "enabled": bool(cfg["enabled"]),
+            "lookahead_steps": int(cfg["lookahead_steps"]),
+            "novel_id": novel_id,
+            "current_act_idx": cur_idx,
+            "items": [],
+        }
+
+    if act_idx is not None:
+        t_idx = int(act_idx)
+        target_indices = [t_idx] if 0 <= t_idx < len(acts) else []
+    else:
+        steps = int(cfg["lookahead_steps"])
+        if steps <= 0:
+            return {
+                "ok": True,
+                "enabled": True,
+                "lookahead_steps": 0,
+                "novel_id": novel_id,
+                "current_act_idx": cur_idx,
+                "items": [],
+            }
+        target_indices = list(range(cur_idx + 1, min(len(acts), cur_idx + 1 + steps)))
+
+    items: list[dict[str, Any]] = []
+    for idx in target_indices:
+        act = acts[idx]
+        if not isinstance(act, dict):
+            continue
+        aid = str(act.get("id") or f"act_{idx + 1}")
+        atitle = str(act.get("title") or aid)
+        task_key = make_distill_task_key(novel_id, sid, idx)
+
+        if act.get("micro_distilled") and not force:
+            items.append(
+                {
+                    "act_idx": idx,
+                    "act_id": aid,
+                    "title": atitle,
+                    "status": "ready",
+                    "started": False,
+                    "task_id": "",
+                    "task_key": task_key,
+                    "retry_after": 0.0,
+                    "error": "",
+                }
+            )
+            continue
+
+        pending = _read_pending_act_payload(store.root, novel_id, idx)
+        if not force and _is_pending_act_valid(pending, act_id=aid):
+            items.append(
+                {
+                    "act_idx": idx,
+                    "act_id": aid,
+                    "title": atitle,
+                    "status": "ready",
+                    "started": False,
+                    "task_id": "",
+                    "task_key": task_key,
+                    "retry_after": 0.0,
+                    "error": "",
+                }
+            )
+            continue
+
+        rem = _get_cooldown_remaining(novel_id) if not force else 0.0
+        if rem > 0:
+            items.append(
+                {
+                    "act_idx": idx,
+                    "act_id": aid,
+                    "title": atitle,
+                    "status": "cooldown",
+                    "started": False,
+                    "task_id": "",
+                    "task_key": task_key,
+                    "retry_after": round(rem, 1),
+                    "error": "",
+                }
+            )
+            continue
+
+        def _make_worker(_sid: str, _idx: int, _force: bool):
+            def _worker(ctx: Any) -> None:
+                pre_distill_act_to_pending(store, _sid, _idx, force=_force, ctx=ctx)
+
+            return _worker
+
+        rec, started = TASK_MANAGER.start_or_attach_task(
+            "distill_prefetch",
+            _make_worker(sid, idx, bool(force)),
+            task_key=task_key,
+            session_id=sid,
+            meta={"novel_id": novel_id, "act_idx": idx, "act_id": aid, "title": atitle},
+        )
+        items.append(
+            {
+                "act_idx": idx,
+                "act_id": aid,
+                "title": atitle,
+                "status": "running",
+                "started": started,
+                "task_id": rec.task_id,
+                "task_key": task_key,
+                "retry_after": 0.0,
+                "error": "",
+            }
+        )
+
+    cached_count = 0
+    if novel_id:
+        for idx, act in enumerate(acts):
+            if not isinstance(act, dict):
+                continue
+            aid = str(act.get("id") or f"act_{idx + 1}")
+            if act.get("micro_distilled") or _is_pending_act_valid(_read_pending_act_payload(store.root, novel_id, idx), act_id=aid):
+                cached_count += 1
+
+    return {
+        "ok": True,
+        "enabled": bool(cfg["enabled"]),
+        "lookahead_steps": int(cfg["lookahead_steps"]),
+        "config": cfg,
+        "cached_count": cached_count,
+        "total_acts": len(acts),
+        "novel_id": novel_id,
+        "current_act_idx": cur_idx,
+        "items": items,
+    }
+
+
+def get_act_prefetch_status(store: Any, session_id: str | None = None) -> dict[str, Any]:
+    """Return current pre-distillation status for the active session's lookahead window."""
+    from .chapter_grounding import resolve_source_novel_id
+    from .session import get_distill_prefetch_config
+    from .task_manager import TASK_MANAGER
+
+    sid = store.resolve_session_id(session_id=session_id)
+    if not sid:
+        return {
+            "ok": True,
+            "enabled": False,
+            "lookahead_steps": 0,
+            "novel_id": "",
+            "current_act_idx": -1,
+            "items": [],
+        }
+    session = store.get_session(sid)
+    if not isinstance(session, dict):
+        return {
+            "ok": True,
+            "enabled": False,
+            "lookahead_steps": 0,
+            "novel_id": "",
+            "current_act_idx": -1,
+            "items": [],
+        }
+    sc = session.get("scenario")
+    cfg = get_distill_prefetch_config(store, session)
+    if not isinstance(sc, dict) or not isinstance(sc.get("acts"), list) or not sc["acts"]:
+        return {
+            "ok": True,
+            "enabled": bool(cfg["enabled"]),
+            "lookahead_steps": int(cfg["lookahead_steps"]),
+            "novel_id": "",
+            "current_act_idx": -1,
+            "items": [],
+        }
+
+    acts = sc["acts"]
+    cur_idx = next((i for i, a in enumerate(acts) if isinstance(a, dict) and a.get("status") == "active"), 0)
+    sc_id = str(session.get("scenario_id") or sc.get("id") or "").strip()
+    novel_id = str(sc.get("source_novel_id") or sc.get("source_novel") or "").strip()
+    if not novel_id:
+        novel_id = resolve_source_novel_id(store.root, sc, scenario_id=sc_id) or ""
+
+    steps = max(1, int(cfg["lookahead_steps"])) if cfg["enabled"] else int(cfg["lookahead_steps"])
+    indices = list(range(cur_idx + 1, min(len(acts), cur_idx + 1 + steps))) if novel_id and steps > 0 else []
+    cooldown_rem = _get_cooldown_remaining(novel_id) if novel_id else 0.0
+
+    items: list[dict[str, Any]] = []
+    for idx in indices:
+        act = acts[idx]
+        if not isinstance(act, dict):
+            continue
+        aid = str(act.get("id") or f"act_{idx + 1}")
+        atitle = str(act.get("title") or aid)
+        task_key = make_distill_task_key(novel_id, sid, idx)
+        running_rec = TASK_MANAGER.find_by_key(task_key, running_only=True)
+        with _PREFETCH_LOCK:
+            st_rec = dict(_PREFETCH_STATE.get(task_key) or {})
+
+        status = "idle"
+        task_id = ""
+        error = str(st_rec.get("error") or "")
+        retry_after = round(cooldown_rem, 1) if cooldown_rem > 0 else 0.0
+
+        if act.get("micro_distilled"):
+            status = "ready"
+            error = ""
+        elif _is_pending_act_valid(_read_pending_act_payload(store.root, novel_id, idx), act_id=aid):
+            status = "ready"
+            error = ""
+        elif running_rec is not None:
+            status = "running"
+            task_id = running_rec.task_id
+            error = ""
+        elif cooldown_rem > 0:
+            status = "cooldown"
+        elif st_rec.get("status") == "failed":
+            status = "failed"
+
+        items.append(
+            {
+                "act_idx": idx,
+                "act_id": aid,
+                "title": atitle,
+                "status": status,
+                "task_id": task_id,
+                "task_key": task_key,
+                "retry_after": retry_after,
+                "error": error,
+            }
+        )
+
+    cached_count = 0
+    if novel_id:
+        for idx, act in enumerate(acts):
+            if not isinstance(act, dict):
+                continue
+            aid = str(act.get("id") or f"act_{idx + 1}")
+            if act.get("micro_distilled") or _is_pending_act_valid(_read_pending_act_payload(store.root, novel_id, idx), act_id=aid):
+                cached_count += 1
+
+    return {
+        "ok": True,
+        "enabled": bool(cfg["enabled"]),
+        "lookahead_steps": int(cfg["lookahead_steps"]),
+        "config": cfg,
+        "cached_count": cached_count,
+        "total_acts": len(acts),
+        "novel_id": novel_id,
+        "current_act_idx": cur_idx,
+        "items": items,
+    }
 
 
 def micro_distill_act(
@@ -1298,6 +2298,7 @@ def micro_distill_act(
     *,
     profile_id: str = "",
     force: bool = False,
+    wait: bool = False,
 ) -> dict[str, Any]:
     """Play-As-You-Distill v2: micro-distill a single act on entry using original chapters,
     book anchor, existing lorebook index (titles/keys only), and player butterfly effects.
@@ -1355,18 +2356,52 @@ def micro_distill_act(
         }
 
     # Resolve original novel chapters for this act
-    novel_id = str(sc.get("source_novel_id") or "").strip()
+    novel_id = str(sc.get("source_novel_id") or sc.get("source_novel") or "").strip()
     if not novel_id:
         novel_id = resolve_source_novel_id(store.root, sc, scenario_id=str(session.get("scenario_id") or sc.get("id") or ""))
     if not novel_id:
         return {"ok": False, "fallback": True, "act_id": aid, "error": "当前剧本未绑定原著小说，跳过微蒸馏"}
 
+    from .task_manager import TASK_MANAGER
+
+    task_key = make_distill_task_key(novel_id, sid, target_idx)
+    if not force:
+        if _is_pending_act_valid(_read_pending_act_payload(store.root, novel_id, target_idx), act_id=aid):
+            with store._store_lock():
+                fresh_sess = store.get_session(sid)
+                committed = commit_pending_act_if_ready(store, fresh_sess, target_idx) if isinstance(fresh_sess, dict) else None
+                if committed is not None:
+                    store.save_session(fresh_sess)
+                    return committed
+
+        running_rec = TASK_MANAGER.find_by_key(task_key, running_only=True)
+        if running_rec is not None:
+            if wait:
+                for _ in TASK_MANAGER.iter_events(running_rec.task_id, after_seq=-1, heartbeat_sec=5.0):
+                    pass
+                with store._store_lock():
+                    fresh_sess = store.get_session(sid)
+                    committed = commit_pending_act_if_ready(store, fresh_sess, target_idx) if isinstance(fresh_sess, dict) else None
+                    if committed is not None:
+                        store.save_session(fresh_sess)
+                        return committed
+            else:
+                return {
+                    "ok": True,
+                    "attached": True,
+                    "task_id": running_rec.task_id,
+                    "task_key": task_key,
+                    "act_id": aid,
+                    "act_idx": target_idx,
+                    "act_title": atitle,
+                }
+
     _, chapters = _load_novel_chapters(store.root, novel_id)
     if not chapters:
         return {"ok": False, "fallback": True, "act_id": aid, "error": f"未找到原著章节内容：{novel_id}"}
 
-    ch_map = {int(c["index"]): c for c in chapters}
-    src_idxs = [int(i) for i in (target_act.get("source_chapters") or []) if str(i).isdigit()]
+    ch_map = {_safe_int(c.get("index"), 0): c for c in chapters}
+    src_idxs = [n for n in (_safe_int(i, 0) for i in (target_act.get("source_chapters") or [])) if n > 0]
     if not src_idxs:
         parsed_rng = parse_act_chapter_range(target_act)
         if parsed_rng:
@@ -1418,7 +2453,7 @@ def micro_distill_act(
     # Resolve active API profile
     api_mgr = LLMApiManager(store)
     try:
-        profile = api_mgr.get_active_profile(profile_id or None)
+        profile = api_mgr.resolve_role_client("extractor") if not profile_id else api_mgr.get_active_profile(profile_id)
     except Exception:
         profile = None
     if not profile or not str(profile.get("model") or "").strip():
@@ -1455,9 +2490,9 @@ def micro_distill_act(
 
     try:
         run_profile = dict(profile)
-        run_profile["max_tokens"] = max(2400, min(int(profile.get("max_tokens") or 4096), 4096))
+        run_profile["max_tokens"] = max(2400, min(_safe_int(profile.get("max_tokens"), 4096) or 4096, 4096))
         run_profile["temperature"] = 0.35
-        run_profile["timeout"] = min(int(profile.get("timeout") or 90), 90)
+        run_profile["timeout"] = min(_safe_int(profile.get("timeout"), 90) or 90, 90)
         raw_out = "".join(
             stream_llm_completion(
                 run_profile,

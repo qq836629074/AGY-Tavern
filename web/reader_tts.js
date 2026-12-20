@@ -5,6 +5,27 @@
   const TAVERN_TTS_KEY = "agy_tavern_tts_v1";
   const RATES = [0.8, 1.0, 1.25, 1.5, 2.0];
   const TIMERS = [0, 15, 30, 60];
+  const ENGINES = ["edge", "system", "ext"];
+  const DEFAULT_EDGE_VOICE = "zh-CN-XiaoxiaoNeural";
+  const SILENT_WAV_DATA_URI =
+    "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+
+  const DEFAULT_EDGE_VOICES = [
+    { name: "zh-CN-XiaoxiaoNeural", label: "晓晓 · 温柔女声", locale: "zh-CN", gender: "Female", style: "自然温柔（推荐）" },
+    { name: "zh-CN-YunxiNeural", label: "云希 · 阳光男声", locale: "zh-CN", gender: "Male", style: "清朗叙事" },
+    { name: "zh-CN-XiaoyiNeural", label: "晓伊 · 灵动女声", locale: "zh-CN", gender: "Female", style: "活泼甜美" },
+    { name: "zh-CN-YunyangNeural", label: "云扬 · 播音男声", locale: "zh-CN", gender: "Male", style: "专业新闻/旁白" },
+    { name: "zh-CN-YunjianNeural", label: "云健 · 沉稳旁白", locale: "zh-CN", gender: "Male", style: "低沉有力" },
+    { name: "zh-CN-XiaohanNeural", label: "晓涵 · 沉稳女声", locale: "zh-CN", gender: "Female", style: "知性细腻" },
+    { name: "zh-CN-XiaoxuanNeural", label: "晓萱 · 知性女声", locale: "zh-CN", gender: "Female", style: "柔和舒缓" },
+    { name: "zh-CN-liaoning-XiaobeiNeural", label: "晓北 · 东北女声", locale: "zh-CN", gender: "Female", style: "东北方言" },
+    { name: "zh-CN-shaanxi-XiaoniNeural", label: "晓妮 · 陕西女声", locale: "zh-CN", gender: "Female", style: "关中方言" },
+    { name: "zh-TW-HsiaoChenNeural", label: "晓臻 · 台湾女声", locale: "zh-TW", gender: "Female", style: "国语温柔" },
+    { name: "zh-TW-YunJheNeural", label: "云哲 · 台湾男声", locale: "zh-TW", gender: "Male", style: "国语自然" },
+    { name: "zh-HK-HiuGaaiNeural", label: "晓佳 · 粤语女声", locale: "zh-HK", gender: "Female", style: "粤语自然" },
+    { name: "zh-HK-WanLungNeural", label: "云龙 · 粤语男声", locale: "zh-HK", gender: "Male", style: "粤语沉稳" },
+  ];
+
   const VOICE_LABELS = [
     [/xiaoxiao/i, "晓晓 · 温柔女声"],
     [/xiaoyi/i, "晓伊 · 灵动女声"],
@@ -35,11 +56,19 @@
     [/kangkang/i, "康康 · 本地男声"],
   ];
 
+  // Module-level strong references prevent Android/Chromium GC from dropping active Utterance callbacks
+  const UTTERANCE_POOL = [];
+  let currentUtterance = null;
+
   const T = {
     open: false,
     playing: false,
     paused: false,
-    engine: "system",
+    engine: "edge",
+    edgeVoice: DEFAULT_EDGE_VOICE,
+    edgeVoices: DEFAULT_EDGE_VOICES.slice(),
+    edgeVoicesLoaded: false,
+    edgeVoicesPromise: null,
     voiceURI: "",
     rate: 1.0,
     sleepMins: 0,
@@ -50,20 +79,35 @@
     token: 0,
     activeEl: null,
     audio: null,
+    audioUnlocked: false,
+    activeBlobUrl: "",
+    activeAbortCtrl: null,
+    previewAbortCtrl: null,
+    speechTimer: null,
+    cancelingSpeech: false,
     prefetch: new Map(),
+    edgeFallbackNotified: false,
     extFallbackNotified: false,
+    lastError: "",
     hooks: null,
   };
 
   const $ = (id) => document.getElementById(id);
 
+  function showMsg(msg, ms) {
+    if (T.hooks && typeof T.hooks.showToast === "function") {
+      T.hooks.showToast(msg, ms);
+    }
+  }
+
   function loadPrefs() {
     try {
       const p = JSON.parse(localStorage.getItem(TTS_PREFS_KEY) || "null");
       if (p && typeof p === "object") {
-        if (p.engine === "ext" || p.engine === "system") T.engine = p.engine;
+        if (ENGINES.includes(p.engine)) T.engine = p.engine;
         if (RATES.includes(Number(p.rate))) T.rate = Number(p.rate);
         if (typeof p.voiceURI === "string") T.voiceURI = p.voiceURI;
+        if (typeof p.edgeVoice === "string" && p.edgeVoice.trim()) T.edgeVoice = p.edgeVoice.trim();
       }
     } catch (_) {}
     if (!T.voiceURI) {
@@ -76,8 +120,108 @@
 
   function savePrefs() {
     try {
-      localStorage.setItem(TTS_PREFS_KEY, JSON.stringify({ engine: T.engine, rate: T.rate, voiceURI: T.voiceURI }));
+      localStorage.setItem(
+        TTS_PREFS_KEY,
+        JSON.stringify({
+          engine: T.engine,
+          edgeVoice: T.edgeVoice,
+          rate: T.rate,
+          voiceURI: T.voiceURI,
+        })
+      );
     } catch (_) {}
+  }
+
+  function getAudioEl() {
+    if (T.audio) {
+      if (document.body && !T.audio.isConnected) {
+        try { document.body.appendChild(T.audio); } catch (_) {}
+      }
+      return T.audio;
+    }
+    const el = document.createElement("audio");
+    el.id = "readerTtsAudio";
+    el.setAttribute("playsinline", "");
+    el.setAttribute("webkit-playsinline", "");
+    el.playsInline = true;
+    el.preload = "auto";
+    el.style.display = "none";
+    if (document.body) {
+      try { document.body.appendChild(el); } catch (_) {}
+    }
+    T.audio = el;
+    return el;
+  }
+
+  function unlockAudioElement() {
+    const el = getAudioEl();
+    if (!el || T.audioUnlocked) return;
+    if (!el.paused && T.activeBlobUrl) {
+      T.audioUnlocked = true;
+      return;
+    }
+    try {
+      el.dataset.unlocking = "1";
+      el.muted = true;
+      el.src = SILENT_WAV_DATA_URI;
+      const p = el.play();
+      if (p && typeof p.then === "function") {
+        p.then(() => {
+          T.audioUnlocked = true;
+          if (el.dataset.unlocking === "1") {
+            el.dataset.unlocking = "0";
+            try { el.pause(); } catch (_) {}
+            el.muted = false;
+          }
+        }).catch(() => {
+          el.dataset.unlocking = "0";
+          el.muted = false;
+        });
+      } else {
+        T.audioUnlocked = true;
+        el.dataset.unlocking = "0";
+        el.muted = false;
+      }
+    } catch (_) {
+      el.dataset.unlocking = "0";
+      el.muted = false;
+    }
+  }
+
+  function releaseActiveBlobUrl() {
+    if (T.activeBlobUrl) {
+      try { URL.revokeObjectURL(T.activeBlobUrl); } catch (_) {}
+      T.activeBlobUrl = "";
+    }
+  }
+
+  function clearSpeechRefs() {
+    currentUtterance = null;
+    while (UTTERANCE_POOL.length) {
+      const u = UTTERANCE_POOL.pop();
+      if (u) {
+        u.onend = null;
+        u.onerror = null;
+      }
+    }
+  }
+
+  function cancelSpeechIfActive() {
+    if (T.speechTimer) {
+      clearTimeout(T.speechTimer);
+      T.speechTimer = null;
+    }
+    if (!window.speechSynthesis) return false;
+    const active = Boolean(window.speechSynthesis.speaking || window.speechSynthesis.pending);
+    if (!active) {
+      clearSpeechRefs();
+      return false;
+    }
+    T.cancelingSpeech = true;
+    clearSpeechRefs();
+    try { window.speechSynthesis.cancel(); } catch (_) {}
+    setTimeout(() => { T.cancelingSpeech = false; }, 120);
+    return true;
   }
 
   function splitSentences(text, maxLen) {
@@ -148,6 +292,9 @@
 
   function clearPrefetch() {
     T.prefetch.forEach((entry) => {
+      if (entry && entry.ctrl) {
+        try { entry.ctrl.abort(); } catch (_) {}
+      }
       if (entry && entry.blobUrl) {
         try { URL.revokeObjectURL(entry.blobUrl); } catch (_) {}
       }
@@ -155,20 +302,34 @@
     T.prefetch.clear();
   }
 
-  function stopAudioOnly() {
+  function abortInflightAudio() {
+    if (T.activeAbortCtrl) {
+      try { T.activeAbortCtrl.abort(); } catch (_) {}
+      T.activeAbortCtrl = null;
+    }
+    if (T.previewAbortCtrl) {
+      try { T.previewAbortCtrl.abort(); } catch (_) {}
+      T.previewAbortCtrl = null;
+    }
+  }
+
+  function stopAudioOnly(opts) {
+    const options = opts || {};
+    abortInflightAudio();
     if (T.audio) {
       try {
+        T.audio.dataset.unlocking = "0";
         T.audio.onended = null;
         T.audio.onerror = null;
         T.audio.pause();
+        T.audio.muted = false;
         T.audio.removeAttribute("src");
         T.audio.load();
       } catch (_) {}
-      T.audio = null;
     }
-    if (window.speechSynthesis) {
-      try { window.speechSynthesis.cancel(); } catch (_) {}
-    }
+    releaseActiveBlobUrl();
+    if (options.skipSpeechCancel) return false;
+    return cancelSpeechIfActive();
   }
 
   function voiceRank(v) {
@@ -198,6 +359,22 @@
     if (!v) return "自动";
     const full = friendlyVoiceName(v);
     const left = full.split("·")[0].trim();
+    return left.length > 6 ? left.slice(0, 6) : left;
+  }
+
+  function findEdgeVoiceObj(voiceName) {
+    const target = String(voiceName || T.edgeVoice || DEFAULT_EDGE_VOICE);
+    return (
+      T.edgeVoices.find((v) => v.name === target || v.short_name === target) ||
+      T.edgeVoices[0] ||
+      DEFAULT_EDGE_VOICES[0]
+    );
+  }
+
+  function shortEdgeVoiceName(voiceName) {
+    const v = findEdgeVoiceObj(voiceName);
+    const label = String((v && (v.label || v.name)) || "晓晓");
+    const left = label.split("·")[0].trim();
     return left.length > 6 ? left.slice(0, 6) : left;
   }
 
@@ -232,48 +409,190 @@
     );
   }
 
+  function loadEdgeVoices() {
+    if (T.edgeVoicesLoaded) return Promise.resolve(T.edgeVoices);
+    if (T.edgeVoicesPromise) return T.edgeVoicesPromise;
+    T.edgeVoicesPromise = fetch("/api/tts/edge/voices", { credentials: "same-origin" })
+      .then((resp) => (resp.ok ? resp.json() : null))
+      .then((data) => {
+        const list = Array.isArray(data)
+          ? data
+          : (data && Array.isArray(data.voices) ? data.voices : (data && Array.isArray(data.items) ? data.items : null));
+        if (list && list.length) {
+          T.edgeVoices = list.map((item) => ({
+            name: String(item.name || item.short_name || item.id || DEFAULT_EDGE_VOICE),
+            short_name: String(item.short_name || item.name || item.id || DEFAULT_EDGE_VOICE),
+            label: String(item.label || item.friendly_name || item.name || ""),
+            locale: String(item.locale || "zh-CN"),
+            gender: String(item.gender || ""),
+            style: String(item.style || item.locale || "神经网络人声"),
+          }));
+          T.edgeVoicesLoaded = true;
+        }
+        return T.edgeVoices;
+      })
+      .catch(() => T.edgeVoices)
+      .finally(() => { T.edgeVoicesPromise = null; });
+    return T.edgeVoicesPromise;
+  }
+
+  function formatSpeechError(errName) {
+    const code = String(errName || "").toLowerCase();
+    if (code === "not-allowed" || code === "service-not-allowed") return "浏览器未授予系统语音权限";
+    if (code === "audio-busy") return "系统音频通道被占用";
+    if (code === "synthesis-unavailable") return "手机系统未安装或未启用 TTS 语音引擎";
+    if (code === "language-unavailable") return "当前系统缺少中文语音包";
+    if (code === "voice-unavailable") return "所选系统音色不可用";
+    if (code === "network") return "系统在线语音网络不可用";
+    if (code === "audio-hardware") return "音频输出设备异常";
+    return code ? ("系统朗读错误: " + code) : "系统朗读引擎异常";
+  }
+
   function previewVoice(voiceObj) {
-    if (!window.speechSynthesis || typeof window.SpeechSynthesisUtterance !== "function") return;
-    const wasPlaying = T.playing;
-    if (wasPlaying) pause();
-    try { window.speechSynthesis.cancel(); } catch (_) {}
-    const utt = new window.SpeechSynthesisUtterance("你好呀，这是当前的朗读音色试听效果。");
-    if (voiceObj) utt.voice = voiceObj;
-    utt.lang = (voiceObj && voiceObj.lang) || "zh-CN";
-    utt.rate = T.rate;
-    window.speechSynthesis.speak(utt);
+    if (!window.speechSynthesis || typeof window.SpeechSynthesisUtterance !== "function") {
+      showMsg("当前浏览器不支持系统语音朗读", 3200);
+      return;
+    }
+    if (T.playing) pause();
+    const didCancel = cancelSpeechIfActive();
+    const fire = () => {
+      const utt = new window.SpeechSynthesisUtterance("你好呀，这是当前的朗读音色试听效果。");
+      if (voiceObj) utt.voice = voiceObj;
+      utt.lang = (voiceObj && voiceObj.lang) || "zh-CN";
+      utt.rate = T.rate;
+      currentUtterance = utt;
+      UTTERANCE_POOL.push(utt);
+      const cleanup = () => {
+        const idx = UTTERANCE_POOL.indexOf(utt);
+        if (idx >= 0) UTTERANCE_POOL.splice(idx, 1);
+        if (currentUtterance === utt) currentUtterance = null;
+      };
+      utt.onend = cleanup;
+      utt.onerror = (ev) => {
+        cleanup();
+        const errName = String((ev && ev.error) || "").toLowerCase();
+        if (errName === "canceled" || errName === "interrupted") return;
+        showMsg("⚠️ " + formatSpeechError(errName) + "，可切换「✨ Edge 高清」", 4200);
+      };
+      window.speechSynthesis.speak(utt);
+    };
+    if (didCancel) setTimeout(fire, 50);
+    else fire();
+  }
+
+  async function previewEdgeVoice(voiceName) {
+    unlockAudioElement();
+    if (T.playing) pause();
+    stopAudioOnly();
+    const ctrl = new AbortController();
+    T.previewAbortCtrl = ctrl;
+    try {
+      const blobUrl = await fetchEdgeAudio("你好呀，这是内置 Edge 高清语音的试听效果。", T.token, ctrl.signal, voiceName);
+      if (T.previewAbortCtrl !== ctrl || !blobUrl) {
+        if (blobUrl) { try { URL.revokeObjectURL(blobUrl); } catch (_) {} }
+        return;
+      }
+      T.previewAbortCtrl = null;
+      await playAudioBlob(blobUrl, {
+        playbackRate: 1.0,
+        onEnded: () => releaseActiveBlobUrl(),
+        onError: () => {
+          releaseActiveBlobUrl();
+          showMsg("试听播放失败，请检查网络连接或稍后再试", 3200);
+        },
+      });
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      showMsg("Edge 试听失败：" + ((err && err.message) || "接口不可用"), 3400);
+    } finally {
+      if (T.previewAbortCtrl === ctrl) T.previewAbortCtrl = null;
+    }
+  }
+
+  function engineDisplayName(eng) {
+    if (eng === "edge") return "内置 Edge 朗读（高清）";
+    if (eng === "ext") return "扩展语音";
+    return "系统朗读";
   }
 
   function openVoiceSheet() {
     if (!T.hooks || !T.hooks.openSheet) return;
-    const allVoices = getSortedVoices();
-    const zhVoices = allVoices.filter((v) => voiceRank(v) < 90);
-    const listVoices = zhVoices.length ? zhVoices : allVoices.slice(0, 30);
+    loadEdgeVoices().then(() => {
+      const sheetBody = $("sheetBody");
+      if (sheetBody && sheetBody.dataset.ttsVoiceSheet === "1" && T.engine === "edge") {
+        renderVoiceSheetBody(sheetBody);
+      }
+    });
+    T.hooks.openSheet("🗣️ 语音引擎与音色", (body) => {
+      renderVoiceSheetBody(body);
+    }, "toc-half-sheet");
+  }
 
-    T.hooks.openSheet("🗣️ 选择朗读音色", (body) => {
-      const mk = (tag, cls, text) => {
-        const el = document.createElement(tag);
-        if (cls) el.className = cls;
-        if (text !== undefined && text !== null) el.textContent = String(text);
-        return el;
-      };
-      const list = mk("div", "toc-list");
+  function renderVoiceSheetBody(body) {
+    while (body.firstChild) body.removeChild(body.firstChild);
+    body.dataset.ttsVoiceSheet = "1";
 
-      const addVoiceRow = (label, sub, badge, uri, voiceObj) => {
-        const isCur = T.voiceURI === uri;
+    const mk = (tag, cls, text) => {
+      const el = document.createElement(tag);
+      if (cls) el.className = cls;
+      if (text !== undefined && text !== null) el.textContent = String(text);
+      return el;
+    };
+
+    const tabs = mk("div", "tts-dock-pills");
+    tabs.style.marginBottom = "10px";
+    [
+      ["edge", "✨ Edge 高清"],
+      ["system", "🔊 系统朗读"],
+      ["ext", "🎙 扩展语音"],
+    ].forEach(([eng, label]) => {
+      const btn = mk("button", "tts-pill" + (T.engine === eng ? " active" : ""), label);
+      btn.type = "button";
+      btn.addEventListener("click", () => {
+        if (eng !== "system") unlockAudioElement();
+        if (T.engine === eng) return;
+        T.engine = eng;
+        T.lastError = "";
+        if (eng === "edge") T.edgeFallbackNotified = false;
+        if (eng === "ext") T.extFallbackNotified = false;
+        savePrefs();
+        clearPrefetch();
+        renderVoiceSheetBody(body);
+        if (T.playing) playCurrent();
+        else renderDock();
+      });
+      tabs.append(btn);
+    });
+    body.append(tabs);
+
+    const list = mk("div", "toc-list");
+
+    if (T.engine === "edge") {
+      body.append(
+        mk("div", "entity-sub", "内置微软 Edge 神经网络高清朗读（无需手机本地语音包，接口异常时自动降级系统朗读）。")
+      );
+      T.edgeVoices.forEach((v) => {
+        const vName = v.name || v.short_name;
+        const isCur = T.edgeVoice === vName;
         const row = mk("div", "voice-row" + (isCur ? " active" : ""));
         const pickBtn = mk("button", "voice-pick-btn");
         pickBtn.type = "button";
         const main = mk("div", "toc-item-main");
-        main.append(mk("span", "toc-item-title", label), mk("span", "toc-item-sub", sub));
-        pickBtn.append(main);
-        if (badge) pickBtn.append(mk("span", "toc-item-badge", badge));
+        main.append(
+          mk("span", "toc-item-title", v.label || vName),
+          mk("span", "toc-item-sub", vName + (v.style ? " · " + v.style : ""))
+        );
+        pickBtn.append(main, mk("span", "toc-item-badge", v.locale || "zh-CN"));
         pickBtn.addEventListener("click", () => {
-          T.voiceURI = uri;
-          T.engine = "system";
+          unlockAudioElement();
+          T.edgeVoice = vName;
+          T.engine = "edge";
+          T.edgeFallbackNotified = false;
+          T.lastError = "";
           savePrefs();
+          clearPrefetch();
           if (T.hooks.closeSheet) T.hooks.closeSheet();
-          if (T.hooks.showToast) T.hooks.showToast("已切换音色：" + label, 1800);
+          showMsg("已切换 Edge 音色：" + (v.label || vName), 1800);
           if (T.playing || T.open) playCurrent();
           else renderDock();
         });
@@ -282,52 +601,164 @@
         testBtn.type = "button";
         testBtn.addEventListener("click", (e) => {
           e.stopPropagation();
-          previewVoice(voiceObj || pickChineseVoice());
+          previewEdgeVoice(vName);
         });
-
         row.append(pickBtn, testBtn);
         list.append(row);
-      };
+      });
+      body.append(list);
+      return;
+    }
 
-      const autoBest = (() => {
-        const saved = T.voiceURI;
-        T.voiceURI = "";
-        const best = pickChineseVoice();
-        T.voiceURI = saved;
-        return best;
-      })();
-      addVoiceRow(
-        "✨ 自动优选（与卷轴一致）",
-        autoBest ? ("当前自动命中：" + friendlyVoiceName(autoBest)) : "自动挑选最自然的中文语音",
-        autoBest ? voiceTagText(autoBest) : "推荐",
-        "",
-        autoBest
+    if (T.engine === "ext") {
+      body.append(
+        mk("div", "entity-sub", "使用完整版扩展语音接口（/api/ext/voice/speak，如 GPT-SoVITS / CosyVoice2 / 自定义 HTTP TTS）。若未配置或不可用，将自动降级为系统朗读。")
       );
+      const applyBtn = mk("button", "tts-btn primary", T.playing ? "重新按扩展语音朗读" : "启用并开始朗读");
+      applyBtn.type = "button";
+      applyBtn.style.marginTop = "8px";
+      applyBtn.addEventListener("click", () => {
+        unlockAudioElement();
+        T.engine = "ext";
+        T.extFallbackNotified = false;
+        T.lastError = "";
+        savePrefs();
+        clearPrefetch();
+        if (T.hooks.closeSheet) T.hooks.closeSheet();
+        playCurrent();
+      });
+      list.append(applyBtn);
+      body.append(list);
+      return;
+    }
 
-      listVoices.slice(0, 45).forEach((v) => {
-        addVoiceRow(
-          friendlyVoiceName(v),
-          v.name + " (" + v.lang + ")",
-          voiceTagText(v),
-          v.voiceURI,
-          v
-        );
+    const allVoices = getSortedVoices();
+    const zhVoices = allVoices.filter((v) => voiceRank(v) < 90);
+    const listVoices = zhVoices.length ? zhVoices : allVoices.slice(0, 30);
+
+    const addSystemVoiceRow = (label, sub, badge, uri, voiceObj) => {
+      const isCur = T.voiceURI === uri;
+      const row = mk("div", "voice-row" + (isCur ? " active" : ""));
+      const pickBtn = mk("button", "voice-pick-btn");
+      pickBtn.type = "button";
+      const main = mk("div", "toc-item-main");
+      main.append(mk("span", "toc-item-title", label), mk("span", "toc-item-sub", sub));
+      pickBtn.append(main);
+      if (badge) pickBtn.append(mk("span", "toc-item-badge", badge));
+      pickBtn.addEventListener("click", () => {
+        T.voiceURI = uri;
+        T.engine = "system";
+        T.lastError = "";
+        savePrefs();
+        if (T.hooks.closeSheet) T.hooks.closeSheet();
+        showMsg("已切换音色：" + label, 1800);
+        if (T.playing || T.open) playCurrent();
+        else renderDock();
       });
 
-      if (!listVoices.length) {
-        list.append(mk("div", "entity-sub", "当前浏览器尚未返回系统语音列表，请稍候重试或切换为「扩展语音」。"));
-      }
-      body.append(
-        mk("div", "entity-sub", "已按「✨ 自然在线神经网络 → 本地女声 → 其他」排序（Edge 桌面端内置晓晓/云希等多款自然人声；手机端可按系统语音包切换，或在完整版接入扩展语音）。"),
-        list
+      const testBtn = mk("button", "voice-test-btn", "▶ 试听");
+      testBtn.type = "button";
+      testBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        previewVoice(voiceObj || pickChineseVoice());
+      });
+
+      row.append(pickBtn, testBtn);
+      list.append(row);
+    };
+
+    const autoBest = (() => {
+      const saved = T.voiceURI;
+      T.voiceURI = "";
+      const best = pickChineseVoice();
+      T.voiceURI = saved;
+      return best;
+    })();
+    addSystemVoiceRow(
+      "✨ 自动优选（与卷轴一致）",
+      autoBest ? ("当前自动命中：" + friendlyVoiceName(autoBest)) : "自动挑选最自然的中文语音",
+      autoBest ? voiceTagText(autoBest) : "推荐",
+      "",
+      autoBest
+    );
+
+    listVoices.slice(0, 45).forEach((v) => {
+      addSystemVoiceRow(
+        friendlyVoiceName(v),
+        v.name + " (" + v.lang + ")",
+        voiceTagText(v),
+        v.voiceURI,
+        v
       );
-    }, "toc-half-sheet");
+    });
+
+    if (!listVoices.length) {
+      list.append(mk("div", "entity-sub", "当前浏览器尚未返回系统语音列表，建议切换为「✨ Edge 高清」。"));
+    }
+    body.append(
+      mk("div", "entity-sub", "使用设备本地/系统自带 TTS 引擎（部分手机浏览器需系统预装中文语音包；若无声请切换上方「✨ Edge 高清」）。"),
+      list
+    );
   }
 
-  async function fetchExtAudio(text, token) {
+  async function fetchEdgeAudio(text, token, signal, voiceOverride) {
+    const voice = String(voiceOverride || T.edgeVoice || DEFAULT_EDGE_VOICE);
+    let resp = await fetch("/api/tts/edge/speak", {
+      method: "POST",
+      credentials: "same-origin",
+      signal,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, voice, rate: T.rate }),
+    });
+    if (resp.status === 405) {
+      const qs = new URLSearchParams({ text, voice, rate: String(T.rate) });
+      resp = await fetch("/api/tts/edge/speak?" + qs.toString(), {
+        method: "GET",
+        credentials: "same-origin",
+        signal,
+      });
+    }
+    if (!resp.ok) {
+      let detail = "HTTP " + resp.status;
+      try {
+        const errJson = await resp.json();
+        if (errJson && (errJson.error || errJson.detail)) detail = String(errJson.error || errJson.detail);
+      } catch (_) {}
+      const err = new Error(detail);
+      err.status = resp.status;
+      throw err;
+    }
+
+    const ctype = String(resp.headers.get("Content-Type") || "").toLowerCase();
+    let blob = null;
+    if (ctype.includes("application/json")) {
+      const data = await resp.json().catch(() => ({}));
+      if (!data || data.ok === false || !data.audio_url) {
+        throw new Error((data && (data.error || data.reason)) || "Edge 语音返回无效响应");
+      }
+      const audioResp = await fetch(data.audio_url, { credentials: "same-origin", signal });
+      if (!audioResp.ok) throw new Error("音频拉取失败 (" + audioResp.status + ")");
+      blob = await audioResp.blob();
+    } else {
+      blob = await resp.blob();
+    }
+
+    if (!blob || blob.size <= 0) {
+      throw new Error("未收到有效音频流");
+    }
+    const blobUrl = URL.createObjectURL(blob);
+    if (token !== T.token || (signal && signal.aborted)) {
+      try { URL.revokeObjectURL(blobUrl); } catch (_) {}
+      return null;
+    }
+    return blobUrl;
+  }
+
+  async function fetchExtAudio(text, token, signal) {
     const resp = await fetch("/api/ext/voice/speak", {
       method: "POST",
       credentials: "same-origin",
+      signal,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ text, actor: "", mood: "normal", bypass_quotes_filter: true }),
     });
@@ -335,11 +766,12 @@
     if (!resp.ok || !data.ok || data.disabled || data.skipped || !data.audio_url) {
       throw new Error(data.error || data.reason || ("扩展语音不可用 (" + resp.status + ")"));
     }
-    const audioResp = await fetch(data.audio_url, { credentials: "same-origin" });
+    const audioResp = await fetch(data.audio_url, { credentials: "same-origin", signal });
     if (!audioResp.ok) throw new Error("音频拉取失败 (" + audioResp.status + ")");
     const blob = await audioResp.blob();
+    if (!blob || blob.size <= 0) throw new Error("扩展语音返回空音频");
     const blobUrl = URL.createObjectURL(blob);
-    if (token !== T.token) {
+    if (token !== T.token || (signal && signal.aborted)) {
       try { URL.revokeObjectURL(blobUrl); } catch (_) {}
       return null;
     }
@@ -347,14 +779,49 @@
   }
 
   function ensurePrefetch(segIdx, token) {
-    if (T.engine !== "ext" || segIdx < 0 || segIdx >= T.segments.length) return;
-    if (T.prefetch.has(segIdx)) return;
+    if ((T.engine !== "edge" && T.engine !== "ext") || segIdx < 0 || segIdx >= T.segments.length) return;
+    const engine = T.engine;
+    const voice = engine === "edge" ? T.edgeVoice : "";
+    const rate = engine === "edge" ? T.rate : 1.0;
+    const existing = T.prefetch.get(segIdx);
+    if (existing && existing.engine === engine && existing.voice === voice && existing.rate === rate) return;
+    if (existing) {
+      if (existing.ctrl) { try { existing.ctrl.abort(); } catch (_) {} }
+      if (existing.blobUrl) { try { URL.revokeObjectURL(existing.blobUrl); } catch (_) {} }
+      T.prefetch.delete(segIdx);
+    }
+
     const seg = T.segments[segIdx];
-    const entry = { blobUrl: "", promise: null };
-    entry.promise = fetchExtAudio(seg.text, token)
-      .then((url) => { entry.blobUrl = url || ""; return entry.blobUrl; })
-      .catch((err) => { T.prefetch.delete(segIdx); throw err; });
+    const ctrl = new AbortController();
+    const entry = { engine, voice, rate, blobUrl: "", ctrl, promise: null };
+    const fetcher = engine === "edge"
+      ? fetchEdgeAudio(seg.text, token, ctrl.signal, voice)
+      : fetchExtAudio(seg.text, token, ctrl.signal);
+
+    entry.promise = fetcher
+      .then((url) => {
+        entry.blobUrl = url || "";
+        return entry.blobUrl;
+      })
+      .catch((err) => {
+        if (T.prefetch.get(segIdx) === entry) T.prefetch.delete(segIdx);
+        throw err;
+      });
     T.prefetch.set(segIdx, entry);
+  }
+
+  async function playAudioBlob(blobUrl, opts) {
+    const options = opts || {};
+    const el = getAudioEl();
+    releaseActiveBlobUrl();
+    T.activeBlobUrl = blobUrl;
+    el.dataset.unlocking = "0";
+    el.muted = false;
+    el.onended = options.onEnded || null;
+    el.onerror = options.onError || null;
+    el.src = blobUrl;
+    el.playbackRate = Number(options.playbackRate || 1.0);
+    await el.play();
   }
 
   function updateMediaSession() {
@@ -382,15 +849,17 @@
     safeSet("nexttrack", () => nextSegment());
   }
 
-  function fallbackToSystem(reason) {
+  function fallbackToSystem(fromEngine, reason) {
     T.engine = "system";
     savePrefs();
     clearPrefetch();
-    if (!T.extFallbackNotified) {
-      T.extFallbackNotified = true;
-      if (T.hooks && T.hooks.showToast) {
-        T.hooks.showToast("扩展语音不可用（" + reason + "），已自动切换系统朗读", 3400);
-      }
+    const isEdge = fromEngine === "edge";
+    const notified = isEdge ? T.edgeFallbackNotified : T.extFallbackNotified;
+    if (!notified) {
+      if (isEdge) T.edgeFallbackNotified = true;
+      else T.extFallbackNotified = true;
+      const prefix = isEdge ? "内置 Edge 朗读不可用" : "扩展语音不可用";
+      showMsg(prefix + "（" + reason + "），已自动切换系统朗读", 3800);
     }
     renderDock();
   }
@@ -399,7 +868,7 @@
     if (token !== T.token || !T.playing) return;
     if (T.idx + 1 < T.segments.length) {
       T.idx += 1;
-      playCurrent();
+      playCurrent({ fromAutoNext: true });
     } else if (T.hooks && T.hooks.onChapterEnd) {
       T.hooks.onChapterEnd();
     } else {
@@ -411,85 +880,167 @@
     }
   }
 
-  function speakSystem(seg, token) {
+  function speakSystem(seg, token, delayAfterCancel) {
     if (!window.speechSynthesis || typeof window.SpeechSynthesisUtterance !== "function") {
       T.playing = false;
+      T.paused = false;
+      T.lastError = "浏览器不支持系统朗读";
+      clearHighlight();
+      updateMediaSession();
       renderDock();
-      if (T.hooks && T.hooks.showToast) T.hooks.showToast("当前浏览器不支持系统语音朗读", 3200);
+      showMsg("⚠️ 当前浏览器不支持系统语音朗读，可尝试切换「✨ Edge」", 4200);
       return;
     }
-    try { window.speechSynthesis.cancel(); } catch (_) {}
-    const utt = new window.SpeechSynthesisUtterance(seg.text);
-    const voice = pickChineseVoice();
-    if (voice) utt.voice = voice;
-    utt.lang = (voice && voice.lang) || "zh-CN";
-    utt.rate = T.rate;
-    utt.onend = () => onSegmentFinished(token);
-    utt.onerror = (ev) => {
+
+    const startSpeak = () => {
       if (token !== T.token || !T.playing) return;
-      const errName = (ev && ev.error) || "";
-      if (errName === "canceled" || errName === "interrupted") return;
-      onSegmentFinished(token);
+      const utt = new window.SpeechSynthesisUtterance(seg.text);
+      const voice = pickChineseVoice();
+      if (voice) utt.voice = voice;
+      utt.lang = (voice && voice.lang) || "zh-CN";
+      utt.rate = T.rate;
+
+      currentUtterance = utt;
+      UTTERANCE_POOL.push(utt);
+      if (UTTERANCE_POOL.length > 8) UTTERANCE_POOL.shift();
+
+      const releaseUtt = () => {
+        const idx = UTTERANCE_POOL.indexOf(utt);
+        if (idx >= 0) UTTERANCE_POOL.splice(idx, 1);
+        if (currentUtterance === utt) currentUtterance = null;
+        utt.onend = null;
+        utt.onerror = null;
+      };
+
+      utt.onend = () => {
+        releaseUtt();
+        onSegmentFinished(token);
+      };
+
+      utt.onerror = (ev) => {
+        releaseUtt();
+        const errName = String((ev && ev.error) || "").toLowerCase();
+        // Intentional cancel/interrupt from stop(), pause(), or segment switch
+        if (errName === "canceled" || errName === "interrupted" || T.cancelingSpeech) {
+          return;
+        }
+        if (token !== T.token || !T.playing) return;
+
+        // Fatal engine/permission/voice error: STOP loop immediately instead of skipping chapter!
+        const detail = formatSpeechError(errName);
+        T.token += 1;
+        T.playing = false;
+        T.paused = false;
+        T.lastError = detail;
+        clearSpeechRefs();
+        clearHighlight();
+        updateMediaSession();
+        renderDock();
+        const tip = "⚠️ " + detail + "，已停止朗读。建议点击底部切换「✨ Edge」高清朗读或检查手机系统 TTS 引擎";
+        if (T.hooks && typeof T.hooks.showToast === "function") {
+          T.hooks.showToast(tip, 5500);
+        } else {
+          try { window.alert(tip); } catch (_) {}
+        }
+      };
+
+      try {
+        window.speechSynthesis.speak(utt);
+      } catch (err) {
+        releaseUtt();
+        T.token += 1;
+        T.playing = false;
+        T.paused = false;
+        T.lastError = "系统朗读启动失败";
+        clearHighlight();
+        updateMediaSession();
+        renderDock();
+        showMsg("⚠️ 系统朗读启动失败：" + ((err && err.message) || "未知错误") + "，请切换「✨ Edge」", 4800);
+      }
     };
-    window.speechSynthesis.speak(utt);
+
+    if (delayAfterCancel) {
+      T.speechTimer = setTimeout(() => {
+        T.speechTimer = null;
+        startSpeak();
+      }, 50);
+    } else {
+      startSpeak();
+    }
   }
 
-  async function speakExt(seg, token) {
+  async function speakBlobEngine(engine, seg, token) {
     try {
       let entry = T.prefetch.get(T.idx);
-      if (!entry) {
+      if (!entry || entry.engine !== engine) {
         ensurePrefetch(T.idx, token);
         entry = T.prefetch.get(T.idx);
       }
       ensurePrefetch(T.idx + 1, token);
+      T.activeAbortCtrl = entry ? entry.ctrl : null;
+
       const blobUrl = entry ? await entry.promise : "";
-      if (token !== T.token || !T.playing) return;
+      if (entry && T.prefetch.get(T.idx) === entry) {
+        entry.blobUrl = "";
+        T.prefetch.delete(T.idx);
+      }
+      if (token !== T.token || !T.playing) {
+        if (blobUrl) { try { URL.revokeObjectURL(blobUrl); } catch (_) {} }
+        return;
+      }
       if (!blobUrl) throw new Error("未获取到音频");
 
-      const audio = new Audio(blobUrl);
-      audio.playbackRate = T.rate;
-      T.audio = audio;
-      audio.onended = () => {
-        const used = T.prefetch.get(T.idx);
-        if (used && used.blobUrl) {
-          try { URL.revokeObjectURL(used.blobUrl); } catch (_) {}
-        }
-        T.prefetch.delete(T.idx);
-        onSegmentFinished(token);
-      };
-      audio.onerror = () => {
-        if (token !== T.token || !T.playing) return;
-        fallbackToSystem("音频播放失败");
-        speakSystem(seg, token);
-      };
-      await audio.play();
+      await playAudioBlob(blobUrl, {
+        playbackRate: engine === "edge" ? 1.0 : T.rate,
+        onEnded: () => {
+          releaseActiveBlobUrl();
+          onSegmentFinished(token);
+        },
+        onError: () => {
+          releaseActiveBlobUrl();
+          if (token !== T.token || !T.playing) return;
+          fallbackToSystem(engine, "音频播放失败");
+          speakSystem(seg, token, false);
+        },
+      });
     } catch (err) {
+      if (err && err.name === "AbortError") return;
       if (token !== T.token || !T.playing) return;
-      fallbackToSystem((err && err.message) || "接口未配置");
-      speakSystem(seg, token);
+      fallbackToSystem(engine, (err && err.message) || "服务不可用");
+      speakSystem(seg, token, false);
     }
   }
 
-  function playCurrent() {
+  function playCurrent(opts) {
+    const options = opts || {};
     if (!T.segments.length) {
       T.segments = buildSegments();
       T.idx = 0;
     }
     if (!T.segments.length) {
-      if (T.hooks && T.hooks.showToast) T.hooks.showToast("当前页没有可朗读的正文");
+      showMsg("当前页没有可朗读的正文");
       return;
     }
     T.idx = Math.max(0, Math.min(T.segments.length - 1, T.idx));
+    T.lastError = "";
     const token = ++T.token;
-    stopAudioOnly();
+
+    const didCancelSpeech = stopAudioOnly({
+      skipSpeechCancel: Boolean(options.fromAutoNext && T.engine === "system"),
+    });
+
     T.playing = true;
     T.paused = false;
     const seg = T.segments[T.idx];
     highlightSegment(seg);
     updateMediaSession();
     renderDock();
-    if (T.engine === "ext") speakExt(seg, token);
-    else speakSystem(seg, token);
+
+    if (T.engine === "edge" || T.engine === "ext") {
+      speakBlobEngine(T.engine, seg, token);
+    } else {
+      speakSystem(seg, token, didCancelSpeech);
+    }
   }
 
   function pause() {
@@ -502,11 +1053,13 @@
   }
 
   function resumeOrStart() {
+    if (T.engine !== "system") unlockAudioElement();
     if (!T.segments.length) T.segments = buildSegments();
     playCurrent();
   }
 
   function prevSegment() {
+    if (T.engine !== "system") unlockAudioElement();
     if (!T.segments.length) T.segments = buildSegments();
     if (T.idx > 0) {
       T.idx -= 1;
@@ -517,6 +1070,7 @@
   }
 
   function nextSegment() {
+    if (T.engine !== "system") unlockAudioElement();
     if (!T.segments.length) T.segments = buildSegments();
     if (T.idx + 1 < T.segments.length) {
       T.idx += 1;
@@ -530,8 +1084,19 @@
     const pos = RATES.indexOf(T.rate);
     T.rate = RATES[(pos + 1) % RATES.length];
     savePrefs();
-    if (T.audio) T.audio.playbackRate = T.rate;
-    else if (T.playing) playCurrent();
+    if (T.engine === "edge") {
+      clearPrefetch();
+      if (T.playing) {
+        unlockAudioElement();
+        playCurrent();
+        return;
+      }
+    } else if (T.engine === "ext" && T.audio && T.playing) {
+      T.audio.playbackRate = T.rate;
+    } else if (T.playing) {
+      playCurrent();
+      return;
+    }
     renderDock();
   }
 
@@ -556,7 +1121,7 @@
         if (Date.now() >= T.sleepEndAt) {
           clearSleepTimer();
           pause();
-          if (T.hooks && T.hooks.showToast) T.hooks.showToast("⏰ 定时听书已到点，已自动暂停", 3200);
+          showMsg("⏰ 定时听书已到点，已自动暂停", 3200);
         } else {
           renderDock();
         }
@@ -566,10 +1131,15 @@
   }
 
   function toggleEngine() {
-    T.engine = T.engine === "system" ? "ext" : "system";
-    T.extFallbackNotified = false;
+    const pos = ENGINES.indexOf(T.engine);
+    T.engine = ENGINES[(pos + 1) % ENGINES.length];
+    T.lastError = "";
+    if (T.engine === "edge") T.edgeFallbackNotified = false;
+    if (T.engine === "ext") T.extFallbackNotified = false;
+    if (T.engine !== "system") unlockAudioElement();
     savePrefs();
     clearPrefetch();
+    showMsg("已切换：" + engineDisplayName(T.engine), 1600);
     if (T.playing) playCurrent();
     else renderDock();
   }
@@ -590,6 +1160,7 @@
     T.token += 1;
     T.playing = false;
     T.paused = false;
+    T.lastError = "";
     stopAudioOnly();
     clearPrefetch();
     clearHighlight();
@@ -623,7 +1194,9 @@
     };
 
     const total = Math.max(1, T.segments.length);
-    const statusText = (T.playing ? "正在朗读 " : "已暂停 ") + (T.idx + 1) + "/" + total + " 段";
+    const statusText = T.lastError
+      ? ("⚠️ " + T.lastError)
+      : ((T.playing ? "正在朗读 " : "已暂停 ") + (T.idx + 1) + "/" + total + " 段");
     const topRow = mk("div", "tts-dock-top");
     const ctrl = mk("div", "tts-dock-controls");
     ctrl.append(
@@ -639,20 +1212,28 @@
 
     const remainMin = T.sleepEndAt ? Math.max(1, Math.ceil((T.sleepEndAt - Date.now()) / 60000)) : 0;
     const timerText = remainMin > 0 ? ("⏰ " + remainMin + "分") : "⏰ 定时";
-    const curVoice = T.engine === "system" ? pickChineseVoice() : null;
-    const voiceLabel = T.engine === "system" ? ("🗣️ " + shortVoiceName(curVoice)) : "🗣️ 音色";
+
+    let voiceLabel = "🗣️ 扩展音色";
+    if (T.engine === "edge") {
+      voiceLabel = "🗣️ " + shortEdgeVoiceName(T.edgeVoice);
+    } else if (T.engine === "system") {
+      voiceLabel = "🗣️ " + shortVoiceName(pickChineseVoice());
+    }
+
+    const engineBadge = T.engine === "edge" ? "✨ Edge" : (T.engine === "ext" ? "🎙 扩展" : "🔊 系统");
     const pillsRow = mk("div", "tts-dock-pills");
     pillsRow.append(
-      mk("button", "tts-pill" + (T.engine === "system" ? " active" : ""), voiceLabel, openVoiceSheet, { type: "button", title: "选择朗读音色" }),
+      mk("button", "tts-pill" + (T.engine !== "ext" ? " active" : ""), voiceLabel, openVoiceSheet, { type: "button", title: "选择朗读引擎与音色" }),
       mk("button", "tts-pill", "语速 " + T.rate + "x", cycleRate, { type: "button" }),
       mk("button", "tts-pill" + (remainMin > 0 ? " active" : ""), timerText, cycleSleepTimer, { type: "button" }),
-      mk("button", "tts-pill" + (T.engine === "ext" ? " active" : ""), T.engine === "ext" ? "🎙 扩展" : "🔊 系统", toggleEngine, { type: "button", title: "切换系统朗读 / 扩展语音" })
+      mk("button", "tts-pill" + (T.engine !== "system" ? " active" : ""), engineBadge, toggleEngine, { type: "button", title: "切换 Edge 高清 / 系统朗读 / 扩展语音" })
     );
 
     dock.append(topRow, pillsRow);
   }
 
   function startFromVisible() {
+    if (T.engine !== "system") unlockAudioElement();
     T.segments = buildSegments();
     T.idx = 0;
     if (T.segments.length) {
@@ -683,6 +1264,7 @@
     init(hooks) {
       T.hooks = hooks || {};
       loadPrefs();
+      getAudioEl();
       bindMediaSessionHandlers();
       if (window.speechSynthesis && typeof window.speechSynthesis.getVoices === "function") {
         window.speechSynthesis.getVoices();
@@ -690,7 +1272,7 @@
           window.speechSynthesis.onvoiceschanged = () => { if (T.open) renderDock(); };
         }
       }
-      window.addEventListener("pagehide", () => stop(false));
+      // Note: deliberately NOT binding `pagehide` so backgrounding / screen-lock on mobile keeps reading alive
     },
     toggle() {
       if (T.open) stop(true);

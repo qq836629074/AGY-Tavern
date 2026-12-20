@@ -52,7 +52,7 @@ class TestUpdater(unittest.TestCase):
         url = "https://github.com/qq836629074/AGY-Tavern/releases/download/v0.4.1/AGY-Tavern_v0.4.1_Windows.zip"
         cands = updater.build_download_candidates(url)
         self.assertGreaterEqual(len(cands), 3)
-        self.assertTrue(cands[0].startswith("https://ghfast.top/"))
+        self.assertTrue(cands[0].startswith(updater.DEFAULT_MIRROR_PREFIXES[0]))
         self.assertEqual(cands[-1], url)
 
     def test_check_for_updates_mocked(self) -> None:
@@ -164,7 +164,7 @@ class TestUpdater(unittest.TestCase):
         # Official & mirrored official URLs pass
         ok_url = "https://github.com/qq836629074/AGY-Tavern/releases/download/v0.4.1/AGY-Tavern.zip"
         self.assertEqual(updater.validate_update_download_url(ok_url), ok_url)
-        self.assertTrue(updater.validate_update_download_url("https://ghfast.top/" + ok_url))
+        self.assertTrue(updater.validate_update_download_url(updater.DEFAULT_MIRROR_PREFIXES[0] + ok_url))
 
         # 2) Dotfile protection (.env and .git/) must NOT be defeated by leading-dot stripping
         for protected in (".env", "./.env", ".git/config", "./.git/HEAD", "data/sessions/s1.json"):

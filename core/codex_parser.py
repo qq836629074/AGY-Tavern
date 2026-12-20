@@ -10,10 +10,16 @@ Key guarantees:
 from __future__ import annotations
 
 import copy
+import json
 import re
+from pathlib import Path
 from typing import Any
 
 from .models import slugify
+
+_PAREN_SEGMENT_RE = re.compile(r"[（(]([^（）()]+)[）)]")
+_DEFAULT_CHARS_DIR = Path(__file__).resolve().parent.parent / "data" / "characters"
+_DEFAULT_AVATARS_DIR = Path(__file__).resolve().parent.parent / "data" / "avatars"
 
 PLACEHOLDERS = {"", "未知", "待观察", "待探明", "暂无", "无", "—", "-"}
 
@@ -253,26 +259,246 @@ def parse_entity_spec(spec: str, default_tier: str = "character") -> dict[str, A
     return out
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val)
+    s = str(val).strip()
+    if not s:
+        return default
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        return default
+
+
+def normalize_entity_name(raw_name: Any) -> tuple[str, list[str]]:
+    """Strip fullwidth/halfwidth parenthetical notes from a character name.
+
+    Example: ``"阿米娅（罗德岛领袖）"`` -> ``("阿米娅", ["阿米娅（罗德岛领袖）", "罗德岛领袖"])``.
+    """
+    raw_s = str(raw_name or "").strip()
+    if not raw_s:
+        return "", []
+
+    notes: list[str] = []
+    cur = raw_s
+    # Iteratively extract parenthetical segments from innermost/leftmost outward
+    for _ in range(4):
+        found = _PAREN_SEGMENT_RE.findall(cur)
+        if not found:
+            break
+        for seg in found:
+            seg_c = seg.strip()
+            if seg_c and not is_placeholder(seg_c):
+                notes.append(seg_c)
+        cur = _PAREN_SEGMENT_RE.sub(" ", cur)
+
+    base = re.sub(r"\s+", " ", cur).strip(" \t\r\n·\\-—/／:：")
+    if not base:
+        base = raw_s
+
+    aliases: list[str] = []
+    if raw_s != base and not is_placeholder(raw_s):
+        aliases.append(raw_s)
+    for n in notes:
+        if n != base and n not in aliases:
+            aliases.append(n)
+    return base, aliases
+
+
+def _load_character_cards_index(
+    character_cards: list[dict[str, Any]] | dict[str, dict[str, Any]] | None = None,
+    store: Any = None,
+    chars_dir: Path | str | None = None,
+    avatars_dir: Path | str | None = None,
+) -> tuple[list[dict[str, Any]], Path | None]:
+    """Collect accessible character cards from explicit arg, store, or chars_dir."""
+    av_dir: Path | None = Path(avatars_dir) if avatars_dir is not None else None
+    if character_cards is not None:
+        cards: list[dict[str, Any]] = []
+        if isinstance(character_cards, dict):
+            for k, v in character_cards.items():
+                if not isinstance(v, dict):
+                    continue
+                c = dict(v)
+                if not c.get("id") and not c.get("name"):
+                    c["name"] = str(k)
+                c.setdefault("id", str(k))
+                c.setdefault("name", str(k))
+                cards.append(c)
+        elif isinstance(character_cards, (list, tuple)):
+            cards = [dict(v) for v in character_cards if isinstance(v, dict)]
+        if av_dir is None and store is not None and getattr(store, "avatars_dir", None):
+            av_dir = Path(store.avatars_dir)
+        elif av_dir is None and chars_dir is not None:
+            av_dir = Path(chars_dir).parent / "avatars"
+        return cards, av_dir
+
+    if store is not None:
+        if av_dir is None and getattr(store, "avatars_dir", None):
+            av_dir = Path(store.avatars_dir)
+        if hasattr(store, "list_characters"):
+            try:
+                res = store.list_characters()
+                if isinstance(res, list):
+                    return [dict(c) for c in res if isinstance(c, dict)], av_dir
+            except Exception:
+                pass
+        if getattr(store, "chars_dir", None):
+            chars_dir = store.chars_dir
+
+    target_dir = Path(chars_dir) if chars_dir is not None else (_DEFAULT_CHARS_DIR if _DEFAULT_CHARS_DIR.is_dir() else None)
+    if av_dir is None:
+        if chars_dir is not None:
+            av_dir = Path(chars_dir).parent / "avatars"
+        elif _DEFAULT_AVATARS_DIR.is_dir():
+            av_dir = _DEFAULT_AVATARS_DIR
+
+    loaded: list[dict[str, Any]] = []
+    if target_dir is not None and target_dir.is_dir():
+        for fp in sorted(target_dir.glob("*.json")):
+            try:
+                obj = json.loads(fp.read_text(encoding="utf-8"))
+                if isinstance(obj, dict):
+                    obj.setdefault("id", fp.stem)
+                    loaded.append(obj)
+            except Exception:
+                continue
+    return loaded, av_dir
+
+
+def _resolve_linked_character_card(
+    candidate_names: list[str],
+    *,
+    promoted_card_id: str | None = None,
+    character_cards: list[dict[str, Any]] | dict[str, dict[str, Any]] | None = None,
+    store: Any = None,
+    chars_dir: Path | str | None = None,
+    avatars_dir: Path | str | None = None,
+) -> tuple[str | None, str | None]:
+    """Look up matching character card and return `(promoted_card_id, avatar_url)`."""
+    cards, av_dir = _load_character_cards_index(
+        character_cards=character_cards,
+        store=store,
+        chars_dir=chars_dir,
+        avatars_dir=avatars_dir,
+    )
+    if not cards:
+        return promoted_card_id, None
+
+    pid = str(promoted_card_id or "").strip()
+    norm_cands: set[str] = set()
+    for n in candidate_names:
+        s = str(n or "").strip()
+        if not s:
+            continue
+        norm_cands.add(s)
+        norm_cands.add(s.lower())
+        b, _ = normalize_entity_name(s)
+        if b:
+            norm_cands.add(b)
+            norm_cands.add(b.lower())
+
+    matched: dict[str, Any] | None = None
+    if pid:
+        for c in cards:
+            cid = str(c.get("id") or "").strip()
+            if cid and cid == pid:
+                matched = c
+                break
+
+    if matched is None and norm_cands:
+        for c in cards:
+            cname = str(c.get("name") or "").strip()
+            cbase, cparen = normalize_entity_name(cname)
+            calts = [str(a).strip() for a in (c.get("aliases") or []) if str(a).strip()]
+            card_keys = {x for x in (cname, cbase, *cparen, *calts) if x}
+            card_keys_low = {x.lower() for x in card_keys}
+            if norm_cands & card_keys or norm_cands & card_keys_low:
+                matched = c
+                break
+
+    if matched is None:
+        return promoted_card_id, None
+
+    cid = str(matched.get("id") or pid or "").strip() or None
+    avatar = clean_str(matched.get("avatar")) or None
+    if not avatar and cid and av_dir is not None and av_dir.is_dir():
+        for ext in (".png", ".webp", ".jpg", ".jpeg", ".gif"):
+            cand_p = av_dir / f"{cid}{ext}"
+            if cand_p.is_file():
+                avatar = f"/api/avatars/{cid}{ext}"
+                break
+    return cid, avatar
+
+
 def find_existing_entity_key(
     ents: dict[str, dict[str, Any]],
     name: str,
     explicit_id: str | None = None,
     rename_from: str | None = None,
+    promoted_card_id: str | None = None,
 ) -> str | None:
-    """Resolve existing entity by rename_from, explicit_id, exact name, slug, or aliases."""
+    """Resolve existing entity by rename_from, promoted_card_id, explicit_id, normalized name, slug, or aliases."""
     # 1. Explicit rename_from takes top priority (e.g. 原称=赵汉威的姐姐 -> rename to 赵可唯)
     if rename_from:
-        rf_slug = slugify(rename_from)
+        rf_raw = str(rename_from).strip()
+        rf_base, _ = normalize_entity_name(rf_raw)
+        rf_slugs = {slugify(x) for x in (rf_raw, rf_base) if x}
         for k, e in ents.items():
-            if k == rf_slug or e.get("name") == rename_from or rename_from in (e.get("aliases") or []):
+            if not isinstance(e, dict):
+                continue
+            e_name = str(e.get("name") or "").strip()
+            e_base, _ = normalize_entity_name(e_name)
+            e_aliases = [str(a).strip() for a in (e.get("aliases") or []) if str(a).strip()]
+            e_alias_bases = {normalize_entity_name(a)[0] for a in e_aliases}
+            if (
+                k in rf_slugs
+                or rf_raw in (e_name, e_base, *e_aliases)
+                or (rf_base and rf_base in (e_name, e_base, *e_aliases) | e_alias_bases)
+            ):
                 return k
-    # 2. Exact explicit_id or slug(name)
-    cand_id = slugify(str(explicit_id or name))
-    if cand_id in ents:
-        return cand_id
-    # 3. Exact name or alias match
+
+    # 2. Match by promoted_card_id
+    pid = str(promoted_card_id or "").strip()
+    if pid:
+        for k, e in ents.items():
+            if isinstance(e, dict) and str(e.get("promoted_card_id") or "").strip() == pid:
+                return k
+
+    raw_name = str(name or "").strip()
+    base_name, _ = normalize_entity_name(raw_name)
+
+    # 3. Exact explicit_id or slug(base_name) or slug(raw_name)
+    for cand in (explicit_id, base_name, raw_name):
+        if cand:
+            cand_id = slugify(str(cand))
+            if cand_id in ents:
+                return cand_id
+
+    # 4. Exact match on normalized main name, existing aliases, or promoted_card_id
+    exp_s = str(explicit_id or "").strip()
     for k, e in ents.items():
-        if e.get("name") == name or name in (e.get("aliases") or []):
+        if not isinstance(e, dict):
+            continue
+        if exp_s and str(e.get("promoted_card_id") or "").strip() == exp_s:
+            return k
+        e_name = str(e.get("name") or "").strip()
+        e_base, _ = normalize_entity_name(e_name)
+        e_aliases = [str(a).strip() for a in (e.get("aliases") or []) if str(a).strip()]
+        e_alias_bases = {normalize_entity_name(a)[0] for a in e_aliases}
+        if raw_name and (raw_name == e_name or raw_name == e_base or raw_name in e_aliases):
+            return k
+        if base_name and (
+            base_name == e_name
+            or base_name == e_base
+            or base_name in e_aliases
+            or base_name in e_alias_bases
+        ):
             return k
     return None
 
@@ -324,37 +550,80 @@ def merge_entity_record(
     ents: dict[str, dict[str, Any]],
     item: dict[str, Any],
     target_floor: int,
+    *,
+    character_cards: list[dict[str, Any]] | dict[str, dict[str, Any]] | None = None,
+    store: Any = None,
+    chars_dir: Path | str | None = None,
+    avatars_dir: Path | str | None = None,
 ) -> tuple[dict[str, Any], dict[str, bool]]:
     """Non-destructively merge an entity update into `ents` in-place.
 
     Returns `(merged_record, flags)` where flags has `is_new`, `promoted_companion`, `newly_married`, `newly_born`, `renamed`.
     """
-    name = str(item.get("name") or "").strip()
+    raw_name = str(item.get("name") or "").strip()
+    base_name, paren_aliases = normalize_entity_name(raw_name)
     rename_from = str(item.get("rename_from") or "").strip() or None
     replace_keys: set[str] = set(item.get("_replace_keys") or set())
+    req_promoted_id = clean_str(item.get("promoted_card_id")) or None
 
-    old_key = find_existing_entity_key(ents, name=name, explicit_id=item.get("id"), rename_from=rename_from)
+    raw_in_aliases = item.get("aliases") or []
+    if isinstance(raw_in_aliases, str):
+        raw_in_aliases = split_tokens(raw_in_aliases)
+
+    old_key = find_existing_entity_key(
+        ents,
+        name=raw_name,
+        explicit_id=item.get("id"),
+        rename_from=rename_from,
+        promoted_card_id=req_promoted_id,
+    )
+
+    # Backfill promoted_card_id & avatar from accessible character cards before final dedup check
+    prev_cand = ents.get(old_key, {}) if old_key else {}
+    lookup_names = [
+        x
+        for x in [base_name, raw_name, *(prev_cand.get("aliases") or []), *list(raw_in_aliases)]
+        if str(x or "").strip()
+    ]
+    matched_card_id, matched_avatar = _resolve_linked_character_card(
+        lookup_names,
+        promoted_card_id=req_promoted_id or clean_str(prev_cand.get("promoted_card_id")) or None,
+        character_cards=character_cards,
+        store=store,
+        chars_dir=chars_dir,
+        avatars_dir=avatars_dir,
+    )
+    if old_key is None and matched_card_id:
+        old_key = find_existing_entity_key(
+            ents,
+            name=raw_name,
+            explicit_id=item.get("id"),
+            rename_from=rename_from,
+            promoted_card_id=matched_card_id,
+        )
+
     is_new = old_key is None
     prev_e = copy.deepcopy(ents[old_key]) if old_key else {}
     renamed = False
 
     # Determine canonical ID & name (handle true-name reveal cleanly!)
     if old_key and rename_from:
-        new_id = slugify(name)
+        final_name = base_name or raw_name
+        new_id = slugify(final_name)
         old_name = str(prev_e.get("name") or rename_from).strip()
         if new_id != old_key:
             ents.pop(old_key, None)
             renamed = True
-        extra_alias = [old_name] if old_name and old_name != name else []
-        final_name = name
+        extra_alias = [a for a in ([old_name, raw_name] + paren_aliases) if a and a != final_name and not is_placeholder(a)]
     elif old_key:
         new_id = old_key
-        extra_alias = [name] if name and name != prev_e.get("name") else []
-        final_name = str(prev_e.get("name") or name).strip()
+        prev_name = str(prev_e.get("name") or "").strip()
+        final_name = prev_name or base_name or raw_name
+        extra_alias = [a for a in ([raw_name, base_name] + paren_aliases) if a and a != final_name and not is_placeholder(a)]
     else:
-        new_id = slugify(str(item.get("id") or name))
-        extra_alias = []
-        final_name = name
+        final_name = base_name or raw_name
+        new_id = slugify(str(item.get("id") or final_name))
+        extra_alias = [a for a in ([raw_name] + paren_aliases) if a and a != final_name and not is_placeholder(a)]
 
     prev_tier = prev_e.get("tier") or "character"
     prev_married = bool((prev_e.get("relations") or {}).get("married", False))
@@ -450,15 +719,18 @@ def merge_entity_record(
     merged_items = list(dict.fromkeys(prev_items + [clean_str(x) for x in raw_items if clean_str(x)]))
 
     if item.get("affection") is not None:
-        aff_val = int(item["affection"])
+        aff_val = _safe_int(item["affection"], 0)
     elif not is_new and prev_e.get("affection") is not None:
-        aff_val = int(prev_e["affection"])
+        aff_val = _safe_int(prev_e["affection"], 0)
     else:
         aff_val = infer_initial_affection(
             attitude=merged_attitude,
             bond=merged_rel.get("bond", ""),
             tier=final_tier,
         )
+
+    final_promoted_id = req_promoted_id or clean_str(prev_e.get("promoted_card_id")) or matched_card_id or None
+    final_avatar = clean_str(item.get("avatar")) or clean_str(prev_e.get("avatar")) or matched_avatar or None
 
     record = {
         "id": new_id,
@@ -480,7 +752,8 @@ def merge_entity_record(
         "relations": merged_rel,
         "items": merged_items,
         "auto_discovered": bool(item.get("auto_discovered", prev_e.get("auto_discovered", False))),
-        "promoted_card_id": prev_e.get("promoted_card_id"),
+        "promoted_card_id": final_promoted_id,
+        "avatar": final_avatar,
         "avatar_key": clean_str(item.get("avatar_key")) or prev_e.get("avatar_key"),
         "manual_tier_lock": bool(prev_e.get("manual_tier_lock", False)),
         "first_floor": prev_e.get("first_floor", target_floor),

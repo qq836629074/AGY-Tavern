@@ -2291,6 +2291,7 @@
   }
 
   document.addEventListener("keydown", function (ev) {
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
     if (VN.mode !== "vn" || (typeof ACTIVE_TAB !== "undefined" && ACTIVE_TAB !== "stage")) return;
     if (document.querySelector(".modal.open, .modal-backdrop.open, .mp-modal.open, .av-modal.open")) return;
     var tag = ev.target && ev.target.tagName ? ev.target.tagName.toLowerCase() : "";

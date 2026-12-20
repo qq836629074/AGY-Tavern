@@ -526,6 +526,7 @@ def edit_tree_node(
             else:
                 node.pop("title", None)
 
+        content_modified = False
         if content is not None:
             new_text = str(content)
             swipes[aidx] = new_text
@@ -535,12 +536,17 @@ def edit_tree_node(
             sw_api = node.get("swipe_api_contents")
             if isinstance(sw_api, list) and aidx < len(sw_api):
                 sw_api[aidx] = ""
+            content_modified = True
         elif needs_prose_recovery(node):
             recovered = _recover_node_prose_if_needed(store, session, node, brain_dir=brain_dir)
             if recovered:
                 swipes[aidx] = recovered
                 node["swipes"] = swipes
                 node["summary_only"] = False
+                content_modified = True
+
+        if content_modified:
+            session["summary_stale"] = True
 
         node["edited_at"] = now_iso()
         store.save_session(session)
@@ -552,6 +558,7 @@ def edit_tree_node(
             "content": str((node.get("swipes") or [""])[aidx]),
             "summary_only": bool(node.get("summary_only", False)),
             "active_swipe": aidx,
+            "summary_stale": bool(session.get("summary_stale", False)),
         }
 
 
@@ -605,6 +612,14 @@ def rename_branch(
                 sobj["branch"] = new_b
 
         store.save_session(session)
+        try:
+            from .worldline import rename_branch_worldline
+
+            sid = str(session.get("id") or session_id or "").strip()
+            if sid:
+                rename_branch_worldline(store, sid, old_b, new_b)
+        except Exception:
+            pass
         return {
             "old_branch": old_b,
             "branch": new_b,
@@ -709,6 +724,14 @@ def delete_branch(
                 sobj["branch"] = fallback_branch
 
         store.save_session(session)
+        try:
+            from .worldline import delete_branch_worldline
+
+            sid = str(session.get("id") or session_id or "").strip()
+            if sid:
+                delete_branch_worldline(store, sid, bname)
+        except Exception:
+            pass
         return {
             "deleted_branch": bname,
             "switched_from_active": was_active,

@@ -39,7 +39,7 @@
       var m = String(badge.firstChild.nodeValue || "").trim().match(/^v?(\d+\.\d+\.\d+(?:[-+][\w.]+)?)$/i);
       if (m) return m[1];
     }
-    return "0.7.3";
+    return "0.7.5";
   }
 
   function _syncUpdateBadges() {
@@ -255,7 +255,8 @@
         stEl.innerHTML = '<strong style="color:var(--green);">📱 已拉起新版 APK 下载，下载完成后直接覆盖安装即可（存档完整保留）。</strong>';
       }
       try {
-        window.open(targetUrl, "_blank", "noopener");
+        var win = window.open(targetUrl, "_blank", "noopener");
+        if (!win) window.location.href = targetUrl;
       } catch (e) {
         window.location.href = targetUrl;
       }

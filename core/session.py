@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import json
+import logging
 import os
 import re
 import threading
@@ -13,6 +14,8 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+
+_logger = logging.getLogger(__name__)
 
 from .chapter_grounding import (
     get_chapter_grounding_for_turn,
@@ -31,10 +34,12 @@ from .codex_schema import detect_genre_id, resolve_codex_schema
 from .dice import DEFAULT_DC, extract_stat_bonus, roll_check, roll_raw_d100
 from .lorebook import evaluate_lorebooks
 from .memory import (
+    build_memoirs_from_evicted_facts,
     match_entities,
     merge_summary_safely,
     normalize_fact,
     prune_key_facts,
+    prune_key_facts_with_evicted,
     quarantine_facts_for_timeline,
     recall_older_floors,
     split_facts_by_tier,
@@ -46,6 +51,66 @@ from .models import (
     safe_id_path,
     slugify,
 )
+
+DEFAULT_DISTILL_PREFETCH_CONFIG: dict[str, Any] = {
+    "enabled": True,
+    "lookahead_steps": 1,
+    "workshop_initial_acts": 3,
+    "cooldown_sec_on_rate_limit": 30,
+}
+
+
+def normalize_distill_prefetch_config(raw: Any) -> dict[str, Any]:
+    """Normalize and clamp `distill_prefetch` config values safely."""
+    src = raw if isinstance(raw, dict) else {}
+    raw_enabled = src.get("enabled", DEFAULT_DISTILL_PREFETCH_CONFIG["enabled"])
+    if isinstance(raw_enabled, str):
+        enabled = raw_enabled.strip().lower() not in ("0", "false", "no", "off", "")
+    else:
+        enabled = bool(raw_enabled)
+    try:
+        lookahead = int(src.get("lookahead_steps", DEFAULT_DISTILL_PREFETCH_CONFIG["lookahead_steps"]))
+    except (TypeError, ValueError):
+        lookahead = DEFAULT_DISTILL_PREFETCH_CONFIG["lookahead_steps"]
+    lookahead = max(1, min(3, lookahead))
+    try:
+        initial_acts = int(src.get("workshop_initial_acts", DEFAULT_DISTILL_PREFETCH_CONFIG["workshop_initial_acts"]))
+    except (TypeError, ValueError):
+        initial_acts = DEFAULT_DISTILL_PREFETCH_CONFIG["workshop_initial_acts"]
+    initial_acts = max(1, min(5, initial_acts))
+    try:
+        cooldown_sec = int(
+            src.get("cooldown_sec_on_rate_limit", DEFAULT_DISTILL_PREFETCH_CONFIG["cooldown_sec_on_rate_limit"])
+        )
+    except (TypeError, ValueError):
+        cooldown_sec = DEFAULT_DISTILL_PREFETCH_CONFIG["cooldown_sec_on_rate_limit"]
+    cooldown_sec = max(10, min(300, cooldown_sec))
+    return {
+        "enabled": enabled,
+        "lookahead_steps": lookahead,
+        "workshop_initial_acts": initial_acts,
+        "cooldown_sec_on_rate_limit": cooldown_sec,
+    }
+
+
+def get_distill_prefetch_config(store: Any, session: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Resolve effective `distill_prefetch` settings: global config merged with optional session overrides."""
+    merged = dict(DEFAULT_DISTILL_PREFETCH_CONFIG)
+    if store is not None and hasattr(store, "get_config"):
+        try:
+            gcfg = store.get_config()
+            if isinstance(gcfg, dict) and isinstance(gcfg.get("distill_prefetch"), dict):
+                merged.update(gcfg["distill_prefetch"])
+        except Exception:
+            pass
+    if isinstance(session, dict):
+        sc = session.get("scenario")
+        if isinstance(sc, dict) and isinstance(sc.get("distill_prefetch"), dict):
+            merged.update(sc["distill_prefetch"])
+        if isinstance(session.get("distill_prefetch"), dict):
+            merged.update(session["distill_prefetch"])
+    return normalize_distill_prefetch_config(merged)
+
 
 _STORE_RLOCK = threading.RLock()
 _LOCK_TLS = threading.local()
@@ -353,6 +418,7 @@ class TavernStore:
         cfg = self._read_json(self.config_path)
         if "bindings" not in cfg or not isinstance(cfg["bindings"], dict):
             cfg["bindings"] = {}
+        cfg["distill_prefetch"] = normalize_distill_prefetch_config(cfg.get("distill_prefetch"))
         return cfg
 
     def save_config(self, cfg: dict[str, Any]) -> None:
@@ -476,16 +542,27 @@ class TavernStore:
                 if field in state_patch and state_patch[field] is not None:
                     st[field] = str(state_patch[field]).strip()
             if "affection" in state_patch and state_patch["affection"] is not None:
-                try:
-                    st["affection"] = max(-100, min(100, int(round(float(state_patch["affection"])))))
-                except (TypeError, ValueError):
-                    pass
+                raw_aff = state_patch["affection"]
+                if isinstance(raw_aff, dict):
+                    cur_map = dict(st["affection"]) if isinstance(st.get("affection"), dict) else {}
+                    for ak, av in raw_aff.items():
+                        try:
+                            cur_map[str(ak)] = max(-100, min(100, int(round(float(av)))))
+                        except (TypeError, ValueError):
+                            pass
+                    st["affection"] = cur_map
+                else:
+                    try:
+                        st["affection"] = max(-100, min(100, int(round(float(raw_aff)))))
+                    except (TypeError, ValueError):
+                        pass
             if "affection_delta" in state_patch and state_patch["affection_delta"] is not None:
-                try:
-                    delta = int(round(float(state_patch["affection_delta"])))
-                    st["affection"] = max(-100, min(100, int(st.get("affection", 50)) + delta))
-                except (TypeError, ValueError):
-                    pass
+                if not isinstance(st.get("affection"), dict):
+                    try:
+                        delta = int(round(float(state_patch["affection_delta"])))
+                        st["affection"] = max(-100, min(100, int(st.get("affection", 50)) + delta))
+                    except (TypeError, ValueError):
+                        pass
             if isinstance(state_patch.get("custom"), dict):
                 custom = dict(st.get("custom") or {})
                 for k, v in state_patch["custom"].items():
@@ -1055,6 +1132,155 @@ class TavernStore:
     def session_path(self, session_id: str) -> Path:
         return safe_id_path(self.sessions_dir, session_id, ".json")
 
+    @staticmethod
+    def _normalize_entities_map(raw: Any) -> dict[str, dict[str, Any]]:
+        """Normalize legacy list[dict] or dict entities into a clean dict[id, dict]."""
+        if isinstance(raw, dict):
+            out: dict[str, dict[str, Any]] = {}
+            for k, v in raw.items():
+                if isinstance(v, dict):
+                    eid = str(v.get("id") or k or "").strip()
+                    if not eid:
+                        continue
+                    item = dict(v)
+                    item.setdefault("id", eid)
+                    out[eid] = item
+            return out
+        if isinstance(raw, list):
+            out = {}
+            for idx, v in enumerate(raw):
+                if not isinstance(v, dict):
+                    continue
+                name = str(v.get("name") or "").strip()
+                eid = str(v.get("id") or (slugify(name) if name else f"ent_{idx}")).strip()
+                if not eid:
+                    continue
+                item = dict(v)
+                item.setdefault("id", eid)
+                out[eid] = item
+            return out
+        return {}
+
+    @staticmethod
+    def _split_clean_char_name(raw_name: str) -> tuple[str, list[str]]:
+        """Strip parenthetical suffixes from a character card title into (primary_name, aliases)."""
+        s = str(raw_name or "").strip()
+        if not s:
+            return "", []
+        aliases: list[str] = []
+        parens = re.findall(r"[（(]([^）)]+)[）)]", s)
+        base = re.sub(r"\s*[（(][^）)]*[）)]\s*", " ", s).strip()
+        base = re.sub(r"\s{2,}", " ", base).strip()
+        if not base:
+            base = s
+        if s != base and s not in aliases:
+            aliases.append(s)
+        for p in parens:
+            pt = str(p or "").strip()
+            if pt and pt != base and pt not in aliases:
+                aliases.append(pt)
+        return base, aliases
+
+    def _build_initial_cast_entities(
+        self,
+        cast_ids: list[str],
+        *,
+        recommended_cast: list[str] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Pre-populate session entities from scenario recommended_cast / multi-character cast cards."""
+        from .avatar_gen import avatar_url_if_exists
+
+        seed_ids: list[str] = []
+        for cid in (recommended_cast or []):
+            if cid and cid not in seed_ids:
+                seed_ids.append(cid)
+        if len(cast_ids or []) > 1:
+            for cid in cast_ids:
+                if cid and cid not in seed_ids:
+                    seed_ids.append(cid)
+        if not seed_ids:
+            return {}
+
+        ents: dict[str, dict[str, Any]] = {}
+        for idx, cid in enumerate(seed_ids):
+            try:
+                card = self.get_character(cid)
+            except Exception:
+                continue
+            tags = [str(t or "").strip() for t in (card.get("tags") or [])]
+            if "世界卡" in tags:
+                continue
+            raw_name = str(card.get("name") or cid).strip()
+            base_name, aliases = self._split_clean_char_name(raw_name)
+            if not base_name:
+                continue
+            init_st = card.get("initial_state") if isinstance(card.get("initial_state"), dict) else {}
+            raw_aff = init_st.get("affection", 0)
+            if isinstance(raw_aff, dict):
+                aff_val = 0
+            else:
+                try:
+                    aff_val = max(-100, min(100, int(round(float(raw_aff)))))
+                except (TypeError, ValueError):
+                    aff_val = 0
+            av_url = str(card.get("avatar") or "").strip() or (avatar_url_if_exists(self.avatars_dir, card["id"]) or "")
+            item: dict[str, Any] = {
+                "id": f"npc_{slugify(base_name)}",
+                "name": base_name,
+                "aliases": aliases,
+                "kind": "NPC",
+                "tier": "companion" if idx == 0 else "character",
+                "affection": aff_val,
+                "summary": str(card.get("personality") or card.get("description") or "").strip()[:160],
+                "promoted_card_id": card["id"],
+                "avatar": av_url,
+                "auto_discovered": False,
+                "first_floor": 0,
+                "last_floor": 0,
+            }
+            merge_entity_record(ents, item, target_floor=0)
+        return ents
+
+    def _enrich_entities_from_cards(self, ents: dict[str, dict[str, Any]]) -> None:
+        """Backfill promoted_card_id & avatar for entities matching existing character cards."""
+        if not ents:
+            return
+        from .avatar_gen import avatar_url_if_exists
+        try:
+            cards_meta = self.list_items(self.chars_dir)
+        except Exception:
+            return
+        if not cards_meta:
+            return
+        by_name: dict[str, str] = {}
+        for cm in cards_meta:
+            cid = str(cm.get("id") or "").strip()
+            cname = str(cm.get("name") or "").strip()
+            if not cid:
+                continue
+            base, als = self._split_clean_char_name(cname)
+            for candidate in [cname, base, *als]:
+                key = str(candidate or "").strip().lower()
+                if key and key not in by_name:
+                    by_name[key] = cid
+        for ent in ents.values():
+            if not isinstance(ent, dict):
+                continue
+            pcid = str(ent.get("promoted_card_id") or "").strip()
+            if not pcid:
+                ename = str(ent.get("name") or "").strip()
+                ebase, eals = self._split_clean_char_name(ename)
+                for cand in [ename, ebase, *eals, *(ent.get("aliases") or [])]:
+                    ck = str(cand or "").strip().lower()
+                    if ck in by_name:
+                        pcid = by_name[ck]
+                        ent["promoted_card_id"] = pcid
+                        break
+            if pcid and not ent.get("avatar"):
+                av = avatar_url_if_exists(self.avatars_dir, pcid)
+                if av:
+                    ent["avatar"] = av
+
     def get_session(self, session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
         sid = self.resolve_session_id(session_id=session_id, conv_id=conv_id)
         if not sid:
@@ -1062,7 +1288,10 @@ class TavernStore:
         path = self.session_path(sid)
         if not path.exists():
             raise FileNotFoundError(f"Session not found: {sid}")
-        return self._read_json(path)
+        sess = self._read_json(path)
+        if isinstance(sess, dict) and not isinstance(sess.get("entities"), dict):
+            sess["entities"] = self._normalize_entities_map(sess.get("entities"))
+        return sess
 
     def save_session(self, session: dict[str, Any]) -> None:
         with self._store_lock():
@@ -1092,6 +1321,12 @@ class TavernStore:
             if changed:
                 cfg["bindings"] = bindings
                 self.save_config(cfg)
+            try:
+                from .worldline import delete_session_worldlines
+
+                delete_session_worldlines(self, session_id)
+            except Exception:
+                pass
             return existed
 
     def start_session(
@@ -1128,8 +1363,13 @@ class TavernStore:
                 selected_act_obj = next((a for a in acts if a.get("status") == "active"), acts[0])
 
             char_id = char_id or live_scenario.get("recommended_char")
+            if char_id:
+                try:
+                    self.get_character(char_id)
+                except FileNotFoundError:
+                    char_id = None
             if not char_id:
-                avail_chars = self.list_characters()
+                avail_chars = self.list_items(self.chars_dir)
                 if avail_chars:
                     char_id = avail_chars[0]["id"]
                 else:
@@ -1154,8 +1394,11 @@ class TavernStore:
         full_cast = [char["id"]]
         for extra in cast_ids or []:
             if extra and extra not in full_cast:
-                self.get_character(extra)
-                full_cast.append(extra)
+                try:
+                    self.get_character(extra)
+                    full_cast.append(extra)
+                except FileNotFoundError:
+                    continue
         pid = persona_id or cfg.get("active_persona", "default_user")
         prid = preset_id or cfg.get("default_preset", "galgame_sweet")
         persona = self.get_persona(pid)
@@ -1242,10 +1485,12 @@ class TavernStore:
         session = {
             "id": sid,
             "character_id": char["id"],
+            "character_name": str(char.get("name") or char["id"]),
             "cast_ids": full_cast,
             "persona_id": pid,
             "preset_id": prid,
             "scenario_id": live_scenario["id"] if live_scenario else None,
+            "scenario_name": str(live_scenario.get("name") or "") if live_scenario else "",
             "scenario": live_scenario,
             "codex_genre": detected_genre,
             "dice_enabled": bool(dice_enabled),
@@ -1256,7 +1501,10 @@ class TavernStore:
             "author_note_depth": 2,
             "memory_summary": "",
             "key_facts": [],
-            "entities": {},
+            "entities": self._build_initial_cast_entities(
+                full_cast,
+                recommended_cast=(live_scenario.get("recommended_cast") if isinstance(live_scenario, dict) else None),
+            ),
             "chapters": [],
             "created_at": now_iso(),
             "updated_at": now_iso(),
@@ -1320,8 +1568,15 @@ class TavernStore:
 
         chain = self.get_branch_chain(session)
         head = chain[-1]
-        current_state = copy.deepcopy(head.get("state") or {})
-        next_floor = head["floor"] + 1
+        # On Swipe, rewind lore/state/effect baseline to parent node so old reply never pollutes scan/state.
+        if as_swipe and len(chain) >= 2 and head.get("role") == "assistant":
+            scan_chain = chain[:-1]
+            base_node = scan_chain[-1]
+        else:
+            scan_chain = chain
+            base_node = head
+        current_state = copy.deepcopy(base_node.get("state") or {})
+        next_floor = base_node["floor"] + 1
 
         # Collect lorebooks: ALL active cast members' character_books + session-linked lorebooks
         books: list[dict[str, Any]] = []
@@ -1340,7 +1595,7 @@ class TavernStore:
             except FileNotFoundError:
                 continue
 
-        history_texts = [self.node_text(n) for n in chain] + [user_input]
+        history_texts = [self.node_text(n) for n in scan_chain] + ([] if (as_swipe and scan_chain is not chain) else [user_input])
         cfg_lore_budget = None
         try:
             raw_lb = self.get_config().get("lore_budget_chars")
@@ -1348,16 +1603,27 @@ class TavernStore:
                 cfg_lore_budget = int(raw_lb)
         except Exception:
             cfg_lore_budget = None
+        sid = str(session.get("id") or "")
+        target_branch = str(session.get("active_branch") or "main")
+        worldline_overlay: dict[str, Any] | None = None
+        try:
+            from .worldline import load_worldline_overlay
+
+            if sid:
+                worldline_overlay = load_worldline_overlay(self, sid, target_branch)
+        except Exception:
+            worldline_overlay = None
         lore_diag: dict[str, Any] = {}
         triggered, updated_effects = evaluate_lorebooks(
             lorebooks=books,
             recent_messages=history_texts,
             current_floor=next_floor,
-            timed_effects=head.get("timed_effects") or {},
+            timed_effects=base_node.get("timed_effects") or {},
             budget_chars=cfg_lore_budget,
             freeze_probability=freeze_probability,
             state={**current_state, "entities": session.get("entities") or {}},
             diagnostics=lore_diag,
+            worldline_overlay=worldline_overlay,
         )
 
         # Expand macros across lorebook hits (constant entries stay static for Prefix Caching)
@@ -1377,7 +1643,10 @@ class TavernStore:
             cfg_preload = bool(self.get_config().get("preload_all_lore", False))
         except Exception:
             cfg_preload = False
-        preload_all_lore = bool(session.get("preload_all_lore", cfg_preload))
+        is_direct_read = bool(
+            isinstance(session.get("scenario"), dict) and session["scenario"].get("direct_read_mode")
+        )
+        preload_all_lore = False if is_direct_read else bool(session.get("preload_all_lore", cfg_preload))
 
         raw_static_candidates: list[tuple[tuple[int, int, str, str], str, dict[str, Any]]] = []
         seen_static_keys: set[str] = set()
@@ -1385,11 +1654,17 @@ class TavernStore:
             if not isinstance(book, dict):
                 continue
             bid = str(book.get("id") or "book")
+            if bid in ("__worldline_overlay__", "__character_memoirs__"):
+                continue
+            if is_direct_read and bid.startswith("chronicle_"):
+                continue
             raw_entries = book.get("entries") or []
             if isinstance(raw_entries, dict):
                 raw_entries = list(raw_entries.values())
             for entry in raw_entries:
                 if not isinstance(entry, dict):
+                    continue
+                if entry.get("_worldline_mode"):
                     continue
                 if not entry.get("enabled", True):
                     continue
@@ -1398,6 +1673,8 @@ class TavernStore:
                 if int(entry.get("delay") or 0) > 0:
                     continue
                 if str(entry.get("state_condition") or "").strip():
+                    continue
+                if is_direct_read and (entry.get("source_act") or entry.get("_act_id") or entry.get("_dossier_id")):
                     continue
                 is_const = bool(entry.get("constant", False))
                 if not is_const and not preload_all_lore:
@@ -1438,19 +1715,63 @@ class TavernStore:
                     "constant": bool(entry.get("constant", False)),
                 }
             )
-        overflow_dyn_lore = [e for e in triggered if e.get("entry_key") not in static_lore_keys]
+        static_override_directives: list[dict[str, Any]] = []
+        if isinstance(worldline_overlay, dict):
+            ov_entries = [
+                oe
+                for oe in (worldline_overlay.get("entries") or [])
+                if isinstance(oe, dict)
+                and oe.get("enabled", True)
+                and str(oe.get("mode") or "").lower() in ("suppress", "override", "append")
+                and str(oe.get("target_base_uid") or "").strip()
+            ]
+            if ov_entries:
+                ov_by_target: dict[str, list[dict[str, Any]]] = {}
+                for oe in ov_entries:
+                    tgt = str(oe.get("target_base_uid") or "").strip()
+                    ov_by_target.setdefault(tgt, []).append(oe)
+                for se in static_lore:
+                    se_key = str(se.get("entry_key") or "")
+                    se_uid = se_key.split(":", 1)[-1] if ":" in se_key else se_key
+                    matched_ovs = list(ov_by_target.get(se_key) or [])
+                    if se_uid != se_key:
+                        matched_ovs.extend(ov_by_target.get(se_uid) or [])
+                    for oe in matched_ovs:
+                        ov_mode = str(oe.get("mode") or "").lower()
+                        ov_uid = str(oe.get("uid") or se_uid)
+                        ov_title = str(oe.get("title") or se.get("comment") or ov_uid)
+                        ov_content = str(oe.get("content") or "").strip()
+                        if ov_mode == "suppress":
+                            dir_txt = f"[世界线演化覆写 · 以此为准，废止原设定「{se.get('comment') or se_uid}」] {ov_content or '该原著设定在当前世界线中已失效，请勿再遵循。'}"
+                        elif ov_mode == "override":
+                            dir_txt = f"[世界线演化覆写 · 以此为准，覆盖原设定「{se.get('comment') or se_uid}」] {ov_content}"
+                        else:
+                            dir_txt = f"[世界线演化覆写 · 补充原设定「{se.get('comment') or se_uid}」] {ov_content}"
+                        static_override_directives.append(
+                            {
+                                "entry_key": f"__worldline_override__:{ov_uid}",
+                                "book_id": "__worldline_overlay__",
+                                "comment": ov_title,
+                                "content": dir_txt,
+                                "constant": False,
+                                "_worldline_mode": ov_mode,
+                            }
+                        )
+        overflow_dyn_lore = static_override_directives + [
+            e for e in triggered if e.get("entry_key") not in static_lore_keys
+        ]
 
         # Chunked eviction: align window start to stride=8 (4 turns) and land on a `user` node for clean Prefix Caching
         window_nodes = max(8, int(recent_turns) * 2)
         stride = 8
-        if len(chain) <= window_nodes + stride:
-            sliced_chain = chain
+        if len(scan_chain) <= window_nodes + stride:
+            sliced_chain = scan_chain
         else:
-            raw_start = len(chain) - window_nodes
+            raw_start = len(scan_chain) - window_nodes
             aligned_start = (raw_start // stride) * stride
-            if aligned_start > 0 and aligned_start < len(chain) - 1 and chain[aligned_start].get("role") == "assistant":
+            if aligned_start > 0 and aligned_start < len(scan_chain) - 1 and scan_chain[aligned_start].get("role") == "assistant":
                 aligned_start += 1
-            sliced_chain = chain[aligned_start:]
+            sliced_chain = scan_chain[aligned_start:]
 
         recovered_recent: dict[int, str] = {}
         if (conv_id or session.get("bound_conv_id")) and any(
@@ -1482,17 +1803,17 @@ class TavernStore:
             for n in sliced_chain
         ]
 
-        entities = session.get("entities") or {}
+        entities = self._normalize_entities_map(session.get("entities"))
         raw_facts = session.get("key_facts") or []
 
         # Tier-2/3: Split importance/pinned facts & match dynamic Entity Memory Cards
         pinned_facts, recalled_cold_facts = split_facts_by_tier(raw_facts, query_text=user_input, max_pinned=20)
-        entity_scan = user_input + "\n" + (_effective_text(head) if head else "")
+        entity_scan = user_input + "\n" + (_effective_text(base_node) if base_node else "")
         triggered_entities = match_entities(entities, entity_scan)
 
         # Tier-3 Memory Recall (alias-aware BM25 over older floors outside recent window)
         recalled_memories = recall_older_floors(
-            chain=chain,
+            chain=scan_chain,
             query_text=user_input,
             exclude_recent=len(sliced_chain),
             top_k=5,
@@ -1562,7 +1883,7 @@ class TavernStore:
         cur_chapter = str((current_state.get("custom") or {}).get("当前章节") or "").strip()
         stall_turns = 0
         if cur_loc or cur_time:
-            for n in reversed(chain):
+            for n in reversed(scan_chain):
                 if n.get("role") != "assistant":
                     continue
                 if int(n.get("floor", 0)) <= 0:
@@ -1825,17 +2146,39 @@ class TavernStore:
                 raw_roll=raw_pre,
             )
 
-        # Apply character regex post-processing scripts if defined (guarded against oversized patterns/inputs)
+        # Apply SillyTavern regex_scripts (respect disabled, AI-output placement=2, and /pattern/flags).
+        preset = self.get_preset(session.get("preset_id") or "galgame_sweet")
         reply_clean = assistant_reply
         if len(reply_clean) <= _MAX_REGEX_TEXT_LEN:
-            for rule in char.get("regex_scripts", []):
-                pattern = rule.get("findRegex") or rule.get("pattern")
+            all_regex_rules = list(char.get("regex_scripts") or []) + list((preset.get("regex_scripts") or []) if isinstance(preset, dict) else [])
+            for rule in all_regex_rules:
+                if not isinstance(rule, dict) or rule.get("disabled"):
+                    continue
+                placement = rule.get("placement")
+                if isinstance(placement, list) and placement and 2 not in placement and "2" not in placement:
+                    continue
+                raw_pat = rule.get("findRegex") or rule.get("pattern")
                 repl = rule.get("replaceString", rule.get("replace", ""))
-                if pattern and len(str(pattern)) <= _MAX_REGEX_PATTERN_LEN:
-                    try:
-                        reply_clean = re.sub(str(pattern), str(repl), reply_clean)
-                    except (re.error, TypeError):
-                        pass
+                if not raw_pat or len(str(raw_pat)) > _MAX_REGEX_PATTERN_LEN:
+                    continue
+                pat_str = str(raw_pat)
+                re_flags = 0
+                global_replace = True
+                m_slash = re.match(r"^/(.*)/([gimsuy]*)$", pat_str, flags=re.DOTALL)
+                if m_slash:
+                    pat_str = m_slash.group(1)
+                    fl = m_slash.group(2)
+                    if "i" in fl:
+                        re_flags |= re.IGNORECASE
+                    if "m" in fl:
+                        re_flags |= re.MULTILINE
+                    if "s" in fl:
+                        re_flags |= re.DOTALL
+                    global_replace = "g" in fl
+                try:
+                    reply_clean = re.sub(pat_str, str(repl), reply_clean, count=0 if global_replace else 1, flags=re_flags)
+                except (re.error, TypeError):
+                    pass
 
         # Reuse precomputed prep when supplied (avoids redundant disk/lore/BM25 work in API stream path)
         if prep is None:
@@ -1858,12 +2201,32 @@ class TavernStore:
         if state_patch:
             for k, v in state_patch.items():
                 if k == "affection_delta":
-                    affection_delta = int(v)
-                    cur_aff = int(new_state.get("affection", 50))
-                    new_state["affection"] = max(-100, min(100, cur_aff + affection_delta))
+                    raw_cur = new_state.get("affection", 50)
+                    if isinstance(raw_cur, dict):
+                        continue
+                    try:
+                        affection_delta = int(v)
+                        cur_aff = int(raw_cur)
+                        new_state["affection"] = max(-100, min(100, cur_aff + affection_delta))
+                    except (TypeError, ValueError):
+                        pass
                 elif k == "affection":
-                    affection_delta = int(v) - int(new_state.get("affection", 50))
-                    new_state["affection"] = max(-100, min(100, int(v)))
+                    if isinstance(v, dict):
+                        cur_map = dict(new_state["affection"]) if isinstance(new_state.get("affection"), dict) else {}
+                        for ak, av in v.items():
+                            try:
+                                cur_map[str(ak)] = max(-100, min(100, int(av)))
+                            except (TypeError, ValueError):
+                                pass
+                        new_state["affection"] = cur_map
+                    else:
+                        raw_cur = new_state.get("affection", 50)
+                        try:
+                            new_val = max(-100, min(100, int(v)))
+                            affection_delta = (new_val - int(raw_cur)) if not isinstance(raw_cur, dict) else 0
+                            new_state["affection"] = new_val
+                        except (TypeError, ValueError):
+                            pass
                 elif k == "inventory_add":
                     inv = list(new_state.get("inventory", []))
                     items = v if isinstance(v, list) else [v]
@@ -1885,6 +2248,30 @@ class TavernStore:
         target_fact_node_id = head["id"] if (as_swipe and head["role"] == "assistant") else f"n_{uuid.uuid4().hex[:8]}"
         target_fact_floor = head["floor"] if (as_swipe and head["role"] == "assistant") else (head["floor"] + 2)
 
+        # On Swipe, snapshot the outgoing active swipe's memory first, then rewind entities/facts to parent baseline
+        # so an earlier rejected swipe never leaks newly discovered NPCs/affection/facts into the new swipe.
+        prev_swipe_memory_snap: dict[str, Any] | None = None
+        if as_swipe and head["role"] == "assistant":
+            prev_swipe_memory_snap = {
+                "entities": copy.deepcopy(self._normalize_entities_map(session.get("entities"))),
+                "memory_summary": str(session.get("memory_summary") or ""),
+                "key_facts": copy.deepcopy(session.get("key_facts") or []),
+                "player_profile": copy.deepcopy(self.ensure_player_profile(session)),
+                "timed_effects": copy.deepcopy(head.get("timed_effects") or {}),
+            }
+            if isinstance(swipe_parent_node, dict):
+                self._restore_codex_from_node(session, swipe_parent_node)
+                # Strip facts that originated solely from the replaced floor
+                head_id_str = str(head.get("id") or "")
+                head_fl = int(head.get("floor", 0))
+                kept_base_facts = []
+                for f in (session.get("key_facts") or []):
+                    nf = normalize_fact(f)
+                    if nf.get("node_id") == head_id_str or int(nf.get("floor", 0)) >= head_fl:
+                        continue
+                    kept_base_facts.append(nf)
+                session["key_facts"] = kept_base_facts
+
         if summary_update is not None and str(summary_update).strip():
             session["memory_summary"] = merge_summary_safely(
                 session.get("memory_summary", ""),
@@ -1898,7 +2285,22 @@ class TavernStore:
                 normalize_fact(raw_f, default_floor=target_fact_floor, default_node_id=target_fact_node_id)
                 for raw_f in facts_add
             ]
-            session["key_facts"] = prune_key_facts(cur_facts + new_norm, max_total=120)
+            kept_facts, evicted_facts = prune_key_facts_with_evicted(cur_facts + new_norm, max_total=120)
+            session["key_facts"] = kept_facts
+            if evicted_facts:
+                try:
+                    from .worldline import add_character_memoirs
+
+                    memoirs = build_memoirs_from_evicted_facts(evicted_facts, entities=session.get("entities"))
+                    if memoirs:
+                        add_character_memoirs(
+                            self,
+                            session["id"],
+                            str(session.get("active_branch") or "main"),
+                            memoirs,
+                        )
+                except Exception:
+                    pass
 
         all_entities_to_upsert = list(entities_upsert or [])
         for spec in npcs_spec or []:
@@ -1941,8 +2343,8 @@ class TavernStore:
         born_children: list[str] = []
         updated_entity_ids: set[str] = set()
         if all_entities_to_upsert:
-            ents = dict(session.get("entities") or {})
-            target_floor = head["floor"] + 2
+            ents = self._normalize_entities_map(session.get("entities"))
+            target_floor = target_fact_floor
             for item in all_entities_to_upsert:
                 if not isinstance(item, dict) or not item.get("name"):
                     continue
@@ -1958,12 +2360,13 @@ class TavernStore:
                         promoted_companions.append(rec["name"])
                     elif flags["is_new"]:
                         newly_discovered_npcs.append(rec["name"])
+            self._enrich_entities_from_cards(ents)
             session["entities"] = ents
 
         # Auto-remove dead / permanently departed NPCs from Codex (supports exact ID, name, or alias)
         removed_npcs: list[str] = []
         if remove_npcs:
-            ents = dict(session.get("entities") or {})
+            ents = self._normalize_entities_map(session.get("entities"))
             for raw_rm in remove_npcs:
                 target_name = str(raw_rm or "").strip()
                 if not target_name:
@@ -1983,8 +2386,8 @@ class TavernStore:
         affection_changes: list[dict[str, Any]] = []
         aff_only_names: list[str] = []
         if char_aff_spec:
-            ents = dict(session.get("entities") or {})
-            target_floor = head["floor"] + 2
+            ents = self._normalize_entities_map(session.get("entities"))
+            target_floor = target_fact_floor
             for raw_ca in char_aff_spec:
                 s = raw_ca.strip()
                 if not s:
@@ -2070,6 +2473,45 @@ class TavernStore:
                     custom_map[clk["label"]] = f"{clk['current']}{clk.get('unit', '')}"
                     new_state["custom"] = custom_map
             cur_act = next((a for a in acts if a.get("status") == "active"), None)
+            # Lazy-extend direct-read / workshop-prefetch novel acts when advancing to the 2nd-to-last or last act
+            if (
+                (bool(sc.get("direct_read_mode")) or bool(sc.get("workshop_prefetch_enabled")))
+                and (sc.get("source_novel_id") or sc.get("source_novel"))
+                and acts
+                and sc.get("has_more_acts", True)
+            ):
+                active_idx = next((i for i, a in enumerate(acts) if a.get("status") == "active"), len(acts) - 1)
+                if active_idx >= max(0, len(acts) - 2):
+                    try:
+                        from .direct_read import extend_direct_read_acts
+
+                        ext_res = extend_direct_read_acts(
+                            self,
+                            sc,
+                            str(sc.get("source_novel_id") or sc.get("source_novel") or ""),
+                            batch_size=40,
+                        )
+                        if isinstance(ext_res, list) and ext_res:
+                            acts = sc.get("acts") or acts
+                            if cur_act is None:
+                                cur_act = next((a for a in acts if a.get("status") == "active"), None)
+                                if cur_act is None:
+                                    for a in acts:
+                                        if a.get("status") == "pending":
+                                            a["status"] = "active"
+                                            cur_act = a
+                                            break
+                    except Exception:
+                        pass
+            if cleared_act is not None and cur_act is not None:
+                next_idx = next((i for i, a in enumerate(acts) if a is cur_act), -1)
+                if next_idx >= 0:
+                    try:
+                        from .direct_read import commit_pending_act_if_ready
+
+                        commit_pending_act_if_ready(self, session, next_idx)
+                    except Exception:
+                        pass
             if cur_act:
                 custom_map = dict(new_state.get("custom") or {})
                 custom_map["当前章节"] = cur_act.get("title", "")
@@ -2090,6 +2532,15 @@ class TavernStore:
                     )
                 except Exception:
                     consolidated_info = None
+                try:
+                    self.maybe_trigger_worldline_diff_check(
+                        session["id"],
+                        branch_id=str(session.get("active_branch") or "main"),
+                        current_floor=int(head["floor"] if as_swipe else (head["floor"] + 2)),
+                        act_cleared=True,
+                    )
+                except Exception:
+                    pass
                 act_clear_snapshot = {
                     "cleared_id": str(cleared_act.get("id") or ""),
                     "cleared_title": str(cleared_act.get("title") or "阶段章节"),
@@ -2153,35 +2604,67 @@ class TavernStore:
                 ot_u = int(usage.get("completion_tokens") or 0)
                 if ot_u > 0:
                     clean_usage["completion_tokens"] = ot_u
+                rt_u = int(usage.get("reasoning_tokens") or 0)
+                if rt_u > 0:
+                    clean_usage["reasoning_tokens"] = rt_u
                 if usage.get("model"):
                     clean_usage["model"] = str(usage["model"])
 
         if as_swipe and head["role"] == "assistant":
-            # Add an alternate swipe on the current assistant floor (preserving per-swipe choices, states, api_content & usage)
+            # Add an alternate swipe on the current assistant floor (preserving per-swipe choices, states, memory, api_content & usage)
+            gen_token = uuid.uuid4().hex[:12]
             prev_len = len(head.get("swipes") or [])
+            prev_active = int(head.get("active_swipe", 0))
             sw_choices = list(head.get("swipe_choices") or [])
             sw_states = list(head.get("swipe_states") or [])
             sw_api = list(head.get("swipe_api_contents") or [])
             sw_usages = list(head.get("swipe_usages") or [])
+            sw_mems = list(head.get("swipe_memory_snapshots") or [])
+            sw_tokens = list(head.get("swipe_generation_tokens") or [])
+            sw_ext_statuses = list(head.get("swipe_extract_statuses") or [])
             while len(sw_choices) < prev_len:
                 sw_choices.append(list(head.get("choices") or []))
             while len(sw_states) < prev_len:
                 sw_states.append(copy.deepcopy(head.get("state") or {}))
             while len(sw_api) < prev_len:
-                sw_api.append(str(head.get("api_content") or "") if len(sw_api) == int(head.get("active_swipe", 0)) else "")
+                sw_api.append(str(head.get("api_content") or "") if len(sw_api) == prev_active else "")
             while len(sw_usages) < prev_len:
-                sw_usages.append(copy.deepcopy(head.get("usage")) if len(sw_usages) == int(head.get("active_swipe", 0)) else None)
+                sw_usages.append(copy.deepcopy(head.get("usage")) if len(sw_usages) == prev_active else None)
+            while len(sw_mems) < prev_len:
+                sw_mems.append(copy.deepcopy(prev_swipe_memory_snap) if (len(sw_mems) == prev_active and prev_swipe_memory_snap) else None)
+            while len(sw_tokens) < prev_len:
+                sw_tokens.append(str(head.get("generation_token") or "") if len(sw_tokens) == prev_active else "")
+            while len(sw_ext_statuses) < prev_len:
+                sw_ext_statuses.append(str(head.get("extract_status") or "") if len(sw_ext_statuses) == prev_active else "")
+            if prev_swipe_memory_snap is not None and 0 <= prev_active < len(sw_mems) and sw_mems[prev_active] is None:
+                sw_mems[prev_active] = copy.deepcopy(prev_swipe_memory_snap)
 
             new_choices = [str(c).strip() for c in (choices or []) if str(c).strip()]
+            new_mem_snap = {
+                "entities": copy.deepcopy(self._normalize_entities_map(session.get("entities"))),
+                "memory_summary": str(session.get("memory_summary") or ""),
+                "key_facts": copy.deepcopy(session.get("key_facts") or []),
+                "player_profile": copy.deepcopy(self.ensure_player_profile(session)),
+                "timed_effects": copy.deepcopy(prep["pending_timed_effects"]),
+            }
             head["swipes"].append(reply_clean)
             sw_choices.append(new_choices)
             sw_states.append(copy.deepcopy(new_state))
             sw_api.append(str(assistant_api_content) if assistant_api_content else "")
             sw_usages.append(copy.deepcopy(clean_usage))
+            sw_mems.append(new_mem_snap)
+            sw_tokens.append(gen_token)
+            sw_ext_statuses.append("")
             head["swipe_choices"] = sw_choices
             head["swipe_states"] = sw_states
             head["swipe_api_contents"] = sw_api
             head["swipe_usages"] = sw_usages
+            head["swipe_memory_snapshots"] = sw_mems
+            head["swipe_generation_tokens"] = sw_tokens
+            head["swipe_extract_statuses"] = sw_ext_statuses
+            head["generation_token"] = gen_token
+            head.pop("extract_status", None)
+            head.pop("extract_error", None)
             head["active_swipe"] = len(head["swipes"]) - 1
             if assistant_api_content:
                 head["api_content"] = str(assistant_api_content)
@@ -2192,6 +2675,7 @@ class TavernStore:
             else:
                 head.pop("usage", None)
             head["state"] = new_state
+            head["timed_effects"] = prep["pending_timed_effects"]
             head["choices"] = new_choices
             if node_title:
                 head["title"] = node_title
@@ -2215,6 +2699,7 @@ class TavernStore:
             c_hint = self._should_hint_compact(turns_in_conv, head["floor"])
             out_sw: dict[str, Any] = {
                 "session_id": session["id"],
+                "node_id": head["id"],
                 "branch": branch,
                 "floor": head["floor"],
                 "turns_in_conv": turns_in_conv,
@@ -2222,8 +2707,10 @@ class TavernStore:
                 "dice_enabled": bool(session.get("dice_enabled", False)),
                 "next_raw_d100": session.get("next_raw_d100"),
                 "check_result": check_result,
+                "swipe_idx": head["active_swipe"],
                 "swipe_index": head["active_swipe"],
                 "swipe_count": len(head["swipes"]),
+                "generation_token": gen_token,
                 "state": new_state,
                 "affection_delta": affection_delta,
                 "triggered_lore": triggered_names,
@@ -2262,6 +2749,7 @@ class TavernStore:
             if check_result
             else f"{new_state.get('location', '剧情')[:8]} · {new_state.get('mood', '')}".strip(" ·")
         )
+        gen_token = uuid.uuid4().hex[:12]
         a_node = {
             "id": a_id,
             "parent": u_id,
@@ -2270,6 +2758,8 @@ class TavernStore:
             "title": auto_title,
             "swipes": [reply_clean],
             "active_swipe": 0,
+            "generation_token": gen_token,
+            "swipe_generation_tokens": [gen_token],
             "summary_only": bool(summary_only),
             "choices": [str(c).strip() for c in (choices or []) if str(c).strip()],
             "check_result": check_result,
@@ -2295,6 +2785,15 @@ class TavernStore:
         session["nodes"][a_id] = a_node
         session["branches"][branch] = a_id
         self.save_session(session)
+        if act_clear_snapshot is not None and isinstance(session.get("scenario"), dict):
+            _sc_pf = session["scenario"]
+            if _sc_pf.get("source_novel_id") or _sc_pf.get("source_novel"):
+                try:
+                    from .direct_read import trigger_act_prefetch
+
+                    trigger_act_prefetch(self, session["id"])
+                except Exception:
+                    pass
         turns_in_conv = self.bump_conv_turns(
             conv_id,
             injected_lore_keys=fresh_keys,
@@ -2304,6 +2803,7 @@ class TavernStore:
         c_hint = self._should_hint_compact(turns_in_conv, a_floor)
         out_res: dict[str, Any] = {
             "session_id": session["id"],
+            "node_id": a_id,
             "branch": branch,
             "floor": a_floor,
             "turns_in_conv": turns_in_conv,
@@ -2311,8 +2811,10 @@ class TavernStore:
             "dice_enabled": bool(session.get("dice_enabled", False)),
             "next_raw_d100": session.get("next_raw_d100"),
             "check_result": check_result,
+            "swipe_idx": 0,
             "swipe_index": 0,
             "swipe_count": 1,
+            "generation_token": gen_token,
             "state": new_state,
             "affection_delta": affection_delta,
             "triggered_lore": triggered_names,
@@ -2651,6 +3153,7 @@ class TavernStore:
 
             head = self.current_head(session)
             self._restore_codex_from_node(session, head)
+            self._sync_timeline_memory(session, head)
             self.save_session(session)
             return {
                 "deleted_count": len(to_delete),
@@ -2877,11 +3380,24 @@ class TavernStore:
                 if from_floor is not None
                 else self.current_head(session)
             )
+            old_branch = str(session.get("active_branch") or "main")
             session["branches"][bname] = target["id"]
             session["active_branch"] = bname
             self._restore_codex_from_node(session, target)
             self._sync_timeline_memory(session, target)
             self.save_session(session)
+            try:
+                from .worldline import copy_branch_worldline
+
+                copy_branch_worldline(
+                    self,
+                    session["id"],
+                    old_branch,
+                    bname,
+                    max_floor=target.get("floor"),
+                )
+            except Exception:
+                pass
             return {"branch": bname, "floor": target["floor"], "state": target["state"]}
 
     def checkout_branch(self, branch_name: str, session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
@@ -2907,9 +3423,11 @@ class TavernStore:
                 "node_id": head["id"],
                 "floor": head["floor"],
                 "memory_summary": session.get("memory_summary", ""),
+                "key_facts": copy.deepcopy(session.get("key_facts") or []),
+                "quarantined_facts": copy.deepcopy(session.get("quarantined_facts") or []),
                 "author_note": session.get("author_note", ""),
                 "state": copy.deepcopy(head.get("state") or {}),
-                "entities": copy.deepcopy(session.get("entities") or {}),
+                "entities": copy.deepcopy(self._normalize_entities_map(session.get("entities"))),
                 "player_profile": copy.deepcopy(self.ensure_player_profile(session)),
                 "scenario": copy.deepcopy(session.get("scenario")),
                 "saved_at": now_iso(),
@@ -2931,12 +3449,18 @@ class TavernStore:
             session["branches"][slot["branch"]] = target_nid
             session["memory_summary"] = slot.get("memory_summary", "")
             session["author_note"] = slot.get("author_note", "")
-            if "entities" in slot and isinstance(slot["entities"], dict):
-                session["entities"] = copy.deepcopy(slot["entities"])
+            if "key_facts" in slot and isinstance(slot["key_facts"], list):
+                session["key_facts"] = copy.deepcopy(slot["key_facts"])
+            if "quarantined_facts" in slot and isinstance(slot["quarantined_facts"], list):
+                session["quarantined_facts"] = copy.deepcopy(slot["quarantined_facts"])
+            if "entities" in slot and isinstance(slot["entities"], (dict, list)):
+                session["entities"] = copy.deepcopy(self._normalize_entities_map(slot["entities"]))
             if "player_profile" in slot and isinstance(slot["player_profile"], dict):
                 session["player_profile"] = copy.deepcopy(slot["player_profile"])
             if "scenario" in slot and slot["scenario"] is not None:
                 session["scenario"] = copy.deepcopy(slot["scenario"])
+            target_node = session["nodes"][target_nid]
+            self._sync_timeline_memory(session, target_node)
             self.save_session(session)
             return slot
 
@@ -2964,8 +3488,658 @@ class TavernStore:
                 head["usage"] = copy.deepcopy(sw_usages[index])
             elif isinstance(sw_usages, list):
                 head.pop("usage", None)
+            sw_mems = head.get("swipe_memory_snapshots")
+            if isinstance(sw_mems, list) and index < len(sw_mems) and isinstance(sw_mems[index], dict):
+                ms = sw_mems[index]
+                if isinstance(ms.get("entities"), (dict, list)):
+                    session["entities"] = copy.deepcopy(self._normalize_entities_map(ms["entities"]))
+                if "memory_summary" in ms:
+                    session["memory_summary"] = str(ms.get("memory_summary") or "")
+                if isinstance(ms.get("key_facts"), list):
+                    session["key_facts"] = copy.deepcopy(ms["key_facts"])
+                if isinstance(ms.get("player_profile"), dict):
+                    session["player_profile"] = copy.deepcopy(ms["player_profile"])
+                if isinstance(ms.get("timed_effects"), dict):
+                    head["timed_effects"] = copy.deepcopy(ms["timed_effects"])
+            sw_tokens = head.get("swipe_generation_tokens")
+            if isinstance(sw_tokens, list) and index < len(sw_tokens) and sw_tokens[index]:
+                head["generation_token"] = str(sw_tokens[index])
+            sw_ext = head.get("swipe_extract_statuses")
+            if isinstance(sw_ext, list) and index < len(sw_ext):
+                if sw_ext[index]:
+                    head["extract_status"] = str(sw_ext[index])
+                else:
+                    head.pop("extract_status", None)
             self.save_session(session)
             return {"floor": head["floor"], "active_swipe": index, "content": swipes[index]}
+
+    def _record_role_usage_unlocked(
+        self,
+        session: dict[str, Any],
+        role: str,
+        usage: dict[str, Any] | None,
+        *,
+        profile_id: str = "",
+        model: str = "",
+        node_id: str | None = None,
+        swipe_idx: int | None = None,
+    ) -> dict[str, Any]:
+        role_key = str(role or "writer").strip().lower()
+        if role_key not in ("director", "writer", "extractor", "copilot"):
+            role_key = "writer"
+        u = usage if isinstance(usage, dict) else {}
+        pt = max(0, int(u.get("prompt_tokens") or 0))
+        ct = max(0, int(u.get("cached_tokens") or 0))
+        ot = max(0, int(u.get("completion_tokens") or 0))
+        rt = max(0, int(u.get("reasoning_tokens") or 0))
+        calls = max(1, int(u.get("calls") or 1)) if (u or profile_id or model) else 0
+        eff_model = str(model or u.get("model") or "").strip()
+        eff_pid = str(profile_id or "").strip()
+
+        totals = session.setdefault("role_usage_totals", {})
+        if not isinstance(totals, dict):
+            totals = {}
+            session["role_usage_totals"] = totals
+        bucket = totals.get(role_key)
+        if not isinstance(bucket, dict):
+            bucket = {
+                "prompt_tokens": 0,
+                "cached_tokens": 0,
+                "completion_tokens": 0,
+                "reasoning_tokens": 0,
+                "calls": 0,
+                "model": "",
+                "profile_id": "",
+            }
+            totals[role_key] = bucket
+        bucket["prompt_tokens"] = int(bucket.get("prompt_tokens") or 0) + pt
+        bucket["cached_tokens"] = int(bucket.get("cached_tokens") or 0) + ct
+        bucket["completion_tokens"] = int(bucket.get("completion_tokens") or 0) + ot
+        bucket["reasoning_tokens"] = int(bucket.get("reasoning_tokens") or 0) + rt
+        bucket["calls"] = int(bucket.get("calls") or 0) + calls
+        if eff_model:
+            bucket["model"] = eff_model
+        if eff_pid:
+            bucket["profile_id"] = eff_pid
+
+        if node_id:
+            node = (session.get("nodes") or {}).get(node_id)
+            if isinstance(node, dict):
+                node_ru = node.setdefault("role_usages", {})
+                if not isinstance(node_ru, dict):
+                    node_ru = {}
+                    node["role_usages"] = node_ru
+                nb = node_ru.get(role_key)
+                if not isinstance(nb, dict):
+                    nb = {
+                        "prompt_tokens": 0,
+                        "cached_tokens": 0,
+                        "completion_tokens": 0,
+                        "reasoning_tokens": 0,
+                        "calls": 0,
+                        "model": "",
+                        "profile_id": "",
+                    }
+                    node_ru[role_key] = nb
+                nb["prompt_tokens"] = int(nb.get("prompt_tokens") or 0) + pt
+                nb["cached_tokens"] = int(nb.get("cached_tokens") or 0) + ct
+                nb["completion_tokens"] = int(nb.get("completion_tokens") or 0) + ot
+                nb["reasoning_tokens"] = int(nb.get("reasoning_tokens") or 0) + rt
+                nb["calls"] = int(nb.get("calls") or 0) + calls
+                if eff_model:
+                    nb["model"] = eff_model
+                if eff_pid:
+                    nb["profile_id"] = eff_pid
+                if swipe_idx is not None:
+                    nb["swipe_idx"] = int(swipe_idx)
+        return copy.deepcopy(bucket)
+
+    def record_role_usage(
+        self,
+        session_id: str,
+        role: str,
+        usage: dict[str, Any],
+        *,
+        profile_id: str = "",
+        model: str = "",
+        node_id: str | None = None,
+        swipe_idx: int | None = None,
+    ) -> dict[str, Any]:
+        """Accumulate per-role token & call usage onto session['role_usage_totals'] and optional node['role_usages']."""
+        with self._store_lock():
+            session = self.get_session(session_id=session_id)
+            bucket = self._record_role_usage_unlocked(
+                session,
+                role,
+                usage,
+                profile_id=profile_id,
+                model=model,
+                node_id=node_id,
+                swipe_idx=swipe_idx,
+            )
+            self.save_session(session)
+            return bucket
+
+    def mark_node_extract_status(
+        self,
+        session_id: str,
+        *,
+        expected_node_id: str,
+        expected_swipe_idx: int,
+        expected_generation_token: str,
+        status: str,
+        error: str = "",
+    ) -> bool:
+        """Update extraction status on a specific node swipe only if generation_token matches."""
+        with self._store_lock():
+            session = self.get_session(session_id=session_id)
+            node = (session.get("nodes") or {}).get(expected_node_id)
+            if not isinstance(node, dict):
+                return False
+            swipes = node.get("swipes") or []
+            idx = int(expected_swipe_idx)
+            if idx < 0 or idx >= len(swipes):
+                return False
+            sw_tokens = node.get("swipe_generation_tokens") or []
+            slot_token = (
+                str(sw_tokens[idx])
+                if idx < len(sw_tokens)
+                else (str(node.get("generation_token") or "") if idx == int(node.get("active_swipe", 0)) else "")
+            )
+            if not expected_generation_token or slot_token != str(expected_generation_token):
+                return False
+            sw_ext = list(node.get("swipe_extract_statuses") or [])
+            while len(sw_ext) < len(swipes):
+                sw_ext.append("")
+            sw_ext[idx] = str(status or "").strip()
+            node["swipe_extract_statuses"] = sw_ext
+            if int(node.get("active_swipe", 0)) == idx:
+                node["extract_status"] = str(status or "").strip()
+                if error:
+                    node["extract_error"] = str(error)[:400]
+                else:
+                    node.pop("extract_error", None)
+            self.save_session(session)
+            return True
+
+    def apply_extracted_turn_meta(
+        self,
+        session_id: str,
+        *,
+        expected_branch: str,
+        expected_node_id: str,
+        expected_swipe_idx: int,
+        expected_generation_token: str,
+        meta: dict[str, Any],
+        usage: dict[str, Any] | None = None,
+        extractor_profile_id: str = "",
+        extractor_model: str = "",
+    ) -> dict[str, Any]:
+        """Atomically apply asynchronously extracted turn meta only if branch/node/swipe/token all match."""
+        with self._store_lock():
+            session = self.get_session(session_id=session_id)
+            cur_branch = session.get("active_branch")
+            if cur_branch != expected_branch:
+                _logger.info(
+                    "Discard stale extractor meta: branch changed (%s != %s) session=%s",
+                    cur_branch,
+                    expected_branch,
+                    session_id,
+                )
+                return {"applied": False, "stale": True, "reason": "branch_changed"}
+            cur_head_id = (session.get("branches") or {}).get(expected_branch)
+            if cur_head_id != expected_node_id:
+                _logger.info(
+                    "Discard stale extractor meta: head node changed (%s != %s) session=%s",
+                    cur_head_id,
+                    expected_node_id,
+                    session_id,
+                )
+                return {"applied": False, "stale": True, "reason": "head_node_changed"}
+            node = (session.get("nodes") or {}).get(expected_node_id)
+            if not isinstance(node, dict):
+                return {"applied": False, "stale": True, "reason": "node_missing"}
+            idx = int(expected_swipe_idx)
+            if int(node.get("active_swipe", 0)) != idx:
+                _logger.info(
+                    "Discard stale extractor meta: active_swipe changed (%s != %s) node=%s",
+                    node.get("active_swipe"),
+                    idx,
+                    expected_node_id,
+                )
+                return {"applied": False, "stale": True, "reason": "active_swipe_changed"}
+            sw_tokens = node.get("swipe_generation_tokens") or []
+            slot_token = (
+                str(sw_tokens[idx])
+                if 0 <= idx < len(sw_tokens)
+                else str(node.get("generation_token") or "")
+            )
+            if not expected_generation_token or slot_token != str(expected_generation_token):
+                _logger.info(
+                    "Discard stale extractor meta: generation_token mismatch node=%s swipe=%s",
+                    expected_node_id,
+                    idx,
+                )
+                return {"applied": False, "stale": True, "reason": "generation_token_mismatch"}
+
+            m = meta if isinstance(meta, dict) else {}
+
+            def _as_str_list(val: Any) -> list[str]:
+                if isinstance(val, list):
+                    return [str(x).strip() for x in val if str(x).strip()]
+                return []
+
+            new_state = copy.deepcopy(node.get("state") or {})
+            for sk in ("mood", "location", "time", "weather", "outfit", "inner_thought"):
+                if m.get(sk) not in (None, ""):
+                    new_state[sk] = str(m[sk]).strip()
+            if m.get("affection_delta") not in (None, "", 0):
+                raw_cur = new_state.get("affection", 50)
+                if not isinstance(raw_cur, dict):
+                    try:
+                        new_state["affection"] = max(-100, min(100, int(raw_cur) + int(m["affection_delta"])))
+                    except (TypeError, ValueError):
+                        pass
+            if isinstance(m.get("custom"), dict) and m["custom"]:
+                custom = dict(new_state.get("custom") or {})
+                for ck, cv in m["custom"].items():
+                    if str(ck).strip():
+                        custom[str(ck).strip()] = str(cv).strip()
+                new_state["custom"] = custom
+            if m.get("inventory_add"):
+                inv = list(new_state.get("inventory") or [])
+                items = m["inventory_add"] if isinstance(m["inventory_add"], list) else [m["inventory_add"]]
+                for it in items:
+                    it_s = str(it).strip()
+                    if it_s and it_s not in inv:
+                        inv.append(it_s)
+                new_state["inventory"] = inv
+            if m.get("inventory_remove"):
+                inv = list(new_state.get("inventory") or [])
+                items = m["inventory_remove"] if isinstance(m["inventory_remove"], list) else [m["inventory_remove"]]
+                rm_set = {str(it).strip() for it in items if str(it).strip()}
+                new_state["inventory"] = [x for x in inv if str(x).strip() not in rm_set]
+
+            title_val = str(m.get("title") or "").strip()
+            if title_val:
+                node["title"] = title_val
+
+            choices_list = _as_str_list(m.get("choices"))
+            if choices_list:
+                node["choices"] = choices_list
+
+            summary_val = str(m.get("summary") or "").strip()
+            if summary_val:
+                session["memory_summary"] = merge_summary_safely(session.get("memory_summary", ""), summary_val)
+                session["summary_stale"] = False
+
+            target_floor = int(node.get("floor", 0))
+            facts_list = _as_str_list(m.get("facts"))
+            if facts_list:
+                cur_facts = [normalize_fact(f) for f in (session.get("key_facts") or [])]
+                new_norm = [
+                    normalize_fact(raw_f, default_floor=target_floor, default_node_id=expected_node_id)
+                    for raw_f in facts_list
+                ]
+                kept_facts, evicted_facts = prune_key_facts_with_evicted(cur_facts + new_norm, max_total=120)
+                session["key_facts"] = kept_facts
+                if evicted_facts:
+                    try:
+                        from .worldline import add_character_memoirs
+
+                        memoirs = build_memoirs_from_evicted_facts(evicted_facts, entities=session.get("entities"))
+                        if memoirs:
+                            add_character_memoirs(
+                                self,
+                                session["id"],
+                                str(session.get("active_branch") or "main"),
+                                memoirs,
+                            )
+                    except Exception:
+                        pass
+
+            all_entities_to_upsert: list[dict[str, Any]] = []
+            for spec in _as_str_list(m.get("npcs")):
+                parsed_npc = self.parse_npc_spec(spec)
+                if parsed_npc.get("name"):
+                    all_entities_to_upsert.append(parsed_npc)
+            for cspec in _as_str_list(m.get("companions")):
+                parsed_comp = self.parse_companion_spec(cspec)
+                if parsed_comp.get("name"):
+                    all_entities_to_upsert.append(parsed_comp)
+            for mspec in _as_str_list(m.get("marry")):
+                mparts = [p.strip() for p in mspec.split("|")]
+                mname = mparts[0]
+                mnote = mparts[1] if len(mparts) > 1 and mparts[1] else "与主角正式缔结誓约，结为伴侣"
+                if mname:
+                    all_entities_to_upsert.append(
+                        {
+                            "name": mname,
+                            "kind": "NPC",
+                            "tier": "companion",
+                            "attitude": "挚爱伴侣",
+                            "affection": 95,
+                            "relations": {"bond": "配偶 / 伴侣", "married": True, "to_player": mnote, "others": []},
+                            "events": [f"💍 {mnote}"],
+                            "auto_discovered": True,
+                        }
+                    )
+            for chspec in _as_str_list(m.get("children")):
+                parsed_child = self.parse_child_spec(chspec)
+                if parsed_child.get("name"):
+                    all_entities_to_upsert.append(parsed_child)
+
+            newly_discovered_npcs: list[str] = list(node.get("discovered_npcs") or [])
+            promoted_companions: list[str] = list(node.get("promoted_companions") or [])
+            married_partners: list[str] = list(node.get("married_partners") or [])
+            born_children: list[str] = list(node.get("born_children") or [])
+            if all_entities_to_upsert:
+                ents = self._normalize_entities_map(session.get("entities"))
+                for item in all_entities_to_upsert:
+                    rec, flags = merge_entity_record(ents, item, target_floor=target_floor)
+                    if rec.get("kind") == "NPC":
+                        if flags["newly_born"] and rec["name"] not in born_children:
+                            born_children.append(rec["name"])
+                        elif flags["newly_married"] and rec["name"] not in married_partners:
+                            married_partners.append(rec["name"])
+                        elif flags["promoted_companion"] and rec["name"] not in promoted_companions:
+                            promoted_companions.append(rec["name"])
+                        elif flags["is_new"] and rec["name"] not in newly_discovered_npcs:
+                            newly_discovered_npcs.append(rec["name"])
+                self._enrich_entities_from_cards(ents)
+                session["entities"] = ents
+
+            removed_npcs: list[str] = list(node.get("removed_npcs") or [])
+            rm_list = _as_str_list(m.get("remove_npcs"))
+            if rm_list:
+                ents = self._normalize_entities_map(session.get("entities"))
+                for target_name in rm_list:
+                    if target_name in ents:
+                        nm = ents[target_name].get("name") or target_name
+                        if nm not in removed_npcs:
+                            removed_npcs.append(nm)
+                        ents.pop(target_name, None)
+                        continue
+                    matched_id = find_existing_entity_key(ents, name=target_name)
+                    if matched_id and matched_id in ents:
+                        nm = ents[matched_id].get("name") or matched_id
+                        if nm not in removed_npcs:
+                            removed_npcs.append(nm)
+                        ents.pop(matched_id, None)
+                session["entities"] = ents
+
+            affection_changes: list[dict[str, Any]] = list(node.get("affection_changes") or [])
+            char_aff_list = _as_str_list(m.get("char_aff"))
+            if char_aff_list:
+                ents = self._normalize_entities_map(session.get("entities"))
+                for raw_ca in char_aff_list:
+                    mm = re.match(r"^(.+?)\s*([:：]?=|[:：])\s*([+-]?\d+)$", raw_ca)
+                    if not mm:
+                        continue
+                    cname, sep, val_str = mm.group(1).strip(), mm.group(2), mm.group(3).strip()
+                    is_abs = ("=" in sep) or (not val_str.startswith(("+", "-")))
+                    matched_id = find_existing_entity_key(ents, name=cname)
+                    if matched_id is None:
+                        init_a = max(-100, min(100, int(val_str))) if is_abs else 0
+                        rec, _ = merge_entity_record(ents, {"name": cname, "tier": "character", "affection": init_a}, target_floor=target_floor)
+                        matched_id = rec["id"]
+                        if rec["name"] not in newly_discovered_npcs:
+                            newly_discovered_npcs.append(rec["name"])
+                    ent_t = ents[matched_id]
+                    cur_a = int(ent_t.get("affection", 0))
+                    new_a = max(-100, min(100, int(val_str))) if is_abs else max(-100, min(100, cur_a + int(val_str)))
+                    ent_t["affection"] = new_a
+                    ent_t["last_floor"] = target_floor
+                    affection_changes.append({"name": ent_t["name"], "affection": new_a, "delta": new_a - cur_a})
+                session["entities"] = ents
+
+            p_prof = self.ensure_player_profile(session)
+            merge_player_updates(
+                p_prof,
+                player_info=_as_str_list(m.get("player_info")) or None,
+                player_abilities=_as_str_list(m.get("player_abilities")) or None,
+            )
+            custom_now = new_state.get("custom") or {}
+            if isinstance(custom_now, dict) and p_prof.get("abilities"):
+                ab_by_name = {a.get("name"): a for a in p_prof["abilities"] if isinstance(a, dict) and a.get("name")}
+                for cv in custom_now.values():
+                    for tok in re.split(r"[/／,，、]", str(cv or "")):
+                        m_sk = re.match(r"^\s*([\u4e00-\u9fffA-Za-z]+?)\s*(?:Lv\.?)?(\d+)\s*$", tok.strip())
+                        if m_sk and m_sk.group(1) in ab_by_name:
+                            ab_by_name[m_sk.group(1)]["level"] = f"Lv.{m_sk.group(2)}"
+
+            sc = session.get("scenario")
+            act_next = bool(m.get("act_next", False))
+            clock_delta_val: int | None = None
+            if m.get("clock_delta") not in (None, ""):
+                try:
+                    clock_delta_val = int(m["clock_delta"])
+                except (TypeError, ValueError):
+                    clock_delta_val = None
+            if isinstance(sc, dict) and (act_next or clock_delta_val is not None):
+                acts = sc.get("acts") or []
+                cleared_act: dict[str, Any] | None = None
+                if act_next:
+                    advanced = False
+                    for a_idx, a in enumerate(acts):
+                        if a.get("status") == "active":
+                            a["status"] = "done"
+                            cleared_act = a
+                            if a_idx + 1 < len(acts):
+                                acts[a_idx + 1]["status"] = "active"
+                            advanced = True
+                            break
+                    if not advanced:
+                        for a in acts:
+                            if a.get("status") == "pending":
+                                a["status"] = "active"
+                                break
+                if clock_delta_val is not None and isinstance(sc.get("clock"), dict):
+                    clk = sc["clock"]
+                    mx = int(clk.get("max", 100))
+                    cur = int(clk.get("current", 0))
+                    clk["current"] = max(0, min(mx, cur + clock_delta_val))
+                    if clk.get("label"):
+                        custom_map = dict(new_state.get("custom") or {})
+                        custom_map[clk["label"]] = f"{clk['current']}{clk.get('unit', '')}"
+                        new_state["custom"] = custom_map
+                cur_act = next((a for a in acts if a.get("status") == "active"), None)
+                if cur_act:
+                    custom_map = dict(new_state.get("custom") or {})
+                    custom_map["当前章节"] = cur_act.get("title", "")
+                    new_state["custom"] = custom_map
+                if cleared_act is not None:
+                    consolidated_info = None
+                    try:
+                        from .direct_read import consolidate_cleared_act_to_lore
+
+                        consolidated_info = consolidate_cleared_act_to_lore(
+                            self,
+                            session,
+                            cleared_act,
+                            summary_update=summary_val,
+                            facts_added=facts_list,
+                            discovered_npcs=newly_discovered_npcs,
+                            floor=target_floor,
+                        )
+                    except Exception:
+                        consolidated_info = None
+                    node["act_clear"] = {
+                        "cleared_id": str(cleared_act.get("id") or ""),
+                        "cleared_title": str(cleared_act.get("title") or "阶段章节"),
+                        "cleared_goal": str(cleared_act.get("goal") or ""),
+                        "next_id": str(cur_act.get("id") or "") if cur_act else "",
+                        "next_title": str(cur_act.get("title") or "") if cur_act else "全章完结",
+                        "done_count": sum(1 for a in acts if a.get("status") == "done"),
+                        "total_acts": len(acts),
+                        "scenario_name": str(sc.get("name") or ""),
+                        "all_done": cur_act is None,
+                        "next_micro_distilled": bool(cur_act.get("micro_distilled")) if cur_act else True,
+                        "direct_read_mode": bool(sc.get("direct_read_mode")),
+                        "floor": target_floor,
+                        "consolidated": consolidated_info,
+                    }
+
+            node["state"] = new_state
+            node["discovered_npcs"] = newly_discovered_npcs
+            node["removed_npcs"] = removed_npcs
+            node["promoted_companions"] = promoted_companions
+            node["married_partners"] = married_partners
+            node["born_children"] = born_children
+            node["affection_changes"] = affection_changes
+
+            n_swipes = len(node.get("swipes") or [])
+            sw_states = list(node.get("swipe_states") or [])
+            while len(sw_states) < n_swipes:
+                sw_states.append(copy.deepcopy(node.get("state") or {}))
+            if 0 <= idx < len(sw_states):
+                sw_states[idx] = copy.deepcopy(new_state)
+            node["swipe_states"] = sw_states
+
+            sw_choices = list(node.get("swipe_choices") or [])
+            while len(sw_choices) < n_swipes:
+                sw_choices.append(list(node.get("choices") or []))
+            if 0 <= idx < len(sw_choices):
+                sw_choices[idx] = list(node.get("choices") or [])
+            node["swipe_choices"] = sw_choices
+
+            sw_mems = list(node.get("swipe_memory_snapshots") or [])
+            while len(sw_mems) < n_swipes:
+                sw_mems.append(None)
+            if 0 <= idx < len(sw_mems):
+                sw_mems[idx] = {
+                    "entities": copy.deepcopy(self._normalize_entities_map(session.get("entities"))),
+                    "memory_summary": str(session.get("memory_summary") or ""),
+                    "key_facts": copy.deepcopy(session.get("key_facts") or []),
+                    "player_profile": copy.deepcopy(self.ensure_player_profile(session)),
+                    "timed_effects": copy.deepcopy(node.get("timed_effects") or {}),
+                }
+            node["swipe_memory_snapshots"] = sw_mems
+
+            sw_ext = list(node.get("swipe_extract_statuses") or [])
+            while len(sw_ext) < n_swipes:
+                sw_ext.append("")
+            if 0 <= idx < len(sw_ext):
+                sw_ext[idx] = "done"
+            node["swipe_extract_statuses"] = sw_ext
+            node["extract_status"] = "done"
+            node.pop("extract_error", None)
+
+            parent_node = session["nodes"].get(node.get("parent")) if node.get("parent") else None
+            self._attach_codex_snapshot(session, node, parent_node)
+
+            if usage is not None or extractor_profile_id or extractor_model:
+                self._record_role_usage_unlocked(
+                    session,
+                    "extractor",
+                    usage or {},
+                    profile_id=extractor_profile_id,
+                    model=extractor_model,
+                    node_id=expected_node_id,
+                    swipe_idx=idx,
+                )
+
+            self.save_session(session)
+            return {
+                "applied": True,
+                "stale": False,
+                "node_id": expected_node_id,
+                "swipe_idx": idx,
+                "state": new_state,
+                "choices": list(node.get("choices") or []),
+            }
+
+    def update_session_memory(
+        self,
+        *,
+        action: str = "set_summary",
+        memory_summary: str | None = None,
+        fact_text: str = "",
+        fact_index: int | None = None,
+        fact_id: str = "",
+        pinned: bool | None = None,
+        importance: int | None = None,
+        session_id: str | None = None,
+        conv_id: str | None = None,
+    ) -> dict[str, Any]:
+        """In-place edit of long-term memory summary and key facts from the right inspector panel."""
+        act = str(action or "set_summary").strip().lower()
+        with self._store_lock():
+            session = self.get_session(session_id=session_id, conv_id=conv_id)
+            head = self.current_head(session)
+            facts = [normalize_fact(f) for f in (session.get("key_facts") or [])]
+
+            if memory_summary is not None and act in ("set_summary", "save_all"):
+                session["memory_summary"] = str(memory_summary).strip()
+                session["summary_stale"] = False
+
+            if act == "add_fact":
+                txt = str(fact_text or "").strip()
+                if not txt:
+                    raise ValueError("关键事实内容不能为空")
+                new_f = normalize_fact(
+                    {
+                        "text": txt,
+                        "pinned": bool(pinned) if pinned is not None else True,
+                        "importance": int(importance) if importance is not None else 3,
+                    },
+                    default_floor=int(head.get("floor", 0)),
+                    default_node_id=str(head.get("id") or ""),
+                )
+                facts.append(new_f)
+                kept_facts, evicted_facts = prune_key_facts_with_evicted(facts, max_total=120)
+                session["key_facts"] = kept_facts
+                if evicted_facts:
+                    try:
+                        from .worldline import add_character_memoirs
+
+                        memoirs = build_memoirs_from_evicted_facts(evicted_facts, entities=session.get("entities"))
+                        if memoirs:
+                            add_character_memoirs(
+                                self,
+                                session["id"],
+                                str(session.get("active_branch") or "main"),
+                                memoirs,
+                            )
+                    except Exception:
+                        pass
+            elif act in ("edit_fact", "delete_fact", "toggle_pin"):
+                target_idx: int | None = None
+                if fact_id:
+                    for i, f in enumerate(facts):
+                        if str(f.get("id") or "") == str(fact_id):
+                            target_idx = i
+                            break
+                if target_idx is None and fact_index is not None:
+                    try:
+                        idx_i = int(fact_index)
+                        if 0 <= idx_i < len(facts):
+                            target_idx = idx_i
+                    except (TypeError, ValueError):
+                        target_idx = None
+                if target_idx is None:
+                    raise ValueError("未找到指定的关键事实条目")
+                if act == "delete_fact":
+                    facts.pop(target_idx)
+                elif act == "toggle_pin":
+                    facts[target_idx]["pinned"] = not bool(facts[target_idx].get("pinned")) if pinned is None else bool(pinned)
+                elif act == "edit_fact":
+                    txt = str(fact_text or "").strip()
+                    if not txt:
+                        raise ValueError("关键事实内容不能为空")
+                    facts[target_idx]["text"] = txt
+                    if pinned is not None:
+                        facts[target_idx]["pinned"] = bool(pinned)
+                    if importance is not None:
+                        facts[target_idx]["importance"] = max(1, min(5, int(importance)))
+                session["key_facts"] = facts
+
+            self.save_session(session)
+            return {
+                "session_id": session["id"],
+                "memory_summary": session.get("memory_summary", ""),
+                "key_facts": session.get("key_facts") or [],
+            }
 
     def set_chapter_grounding(
         self,
@@ -3073,6 +4247,7 @@ class TavernStore:
             if isinstance(sw_api, list) and idx < len(sw_api):
                 sw_api[idx] = ""
             node["edited_at"] = now_iso()
+            session["summary_stale"] = True
             self.save_session(session)
             return {"floor": floor, "role": node["role"], "content": new_content}
 
@@ -3110,10 +4285,12 @@ class TavernStore:
                 if head_id == node_id:
                     session["active_branch"] = bname
                     self._restore_codex_from_node(session, node)
+                    self._sync_timeline_memory(session, node)
                     self.save_session(session)
                     return {"branch": bname, "node_id": node_id, "floor": node["floor"], "state": node["state"]}
             session["branches"][session["active_branch"]] = node_id
             self._restore_codex_from_node(session, node)
+            self._sync_timeline_memory(session, node)
             self.save_session(session)
             return {"branch": session["active_branch"], "node_id": node_id, "floor": node["floor"], "state": node["state"]}
 
@@ -3126,12 +4303,111 @@ class TavernStore:
             bname = slugify(branch_name)
             if bname in session["branches"]:
                 raise ValueError(f"Branch already exists: {bname}")
+            old_branch = str(session.get("active_branch") or "main")
             node = session["nodes"][node_id]
             session["branches"][bname] = node_id
             session["active_branch"] = bname
             self._restore_codex_from_node(session, node)
+            self._sync_timeline_memory(session, node)
             self.save_session(session)
+            try:
+                from .worldline import copy_branch_worldline
+
+                copy_branch_worldline(
+                    self,
+                    session["id"],
+                    old_branch,
+                    bname,
+                    max_floor=node.get("floor"),
+                )
+            except Exception:
+                pass
             return {"branch": bname, "node_id": node_id, "floor": node["floor"], "state": node["state"]}
+
+    def maybe_trigger_worldline_diff_check(
+        self,
+        session_id: str,
+        *,
+        branch_id: str = "",
+        current_floor: int = 0,
+        force: bool = False,
+        act_cleared: bool = False,
+        interval_k: int = 10,
+    ) -> dict[str, Any]:
+        """Asynchronously trigger a lightweight canon-divergence check when appropriate."""
+        should_run = bool(
+            force
+            or act_cleared
+            or (current_floor > 0 and interval_k > 0 and current_floor % interval_k == 0)
+        )
+        if not should_run:
+            return {"ok": True, "skipped": True, "reason": "interval_not_reached"}
+        try:
+            session = self.get_session(session_id=session_id)
+        except Exception:
+            return {"ok": False, "skipped": True, "reason": "session_not_found"}
+        branch = str(branch_id or session.get("active_branch") or "main")
+        try:
+            from .llm_api import LLMApiManager
+
+            profile = LLMApiManager(self).resolve_role_client("extractor")
+        except Exception:
+            profile = None
+        if not isinstance(profile, dict) or not str(profile.get("api_key") or "").strip():
+            return {"ok": True, "skipped": True, "reason": "no_api_key"}
+
+        def _worker() -> dict[str, Any]:
+            from .worldline import propose_worldline_diffs_llm
+
+            sess = self.get_session(session_id=session_id)
+            recent_facts = list(sess.get("key_facts") or [])[-24:]
+            base_entries: list[dict[str, Any]] = []
+            seen_bids: set[str] = set()
+            for cid_item in list(sess.get("cast_ids") or [sess.get("character_id")]):
+                if not cid_item:
+                    continue
+                try:
+                    cb = self.get_character(cid_item).get("character_book")
+                    if isinstance(cb, dict) and cb.get("id") not in seen_bids:
+                        seen_bids.add(str(cb.get("id") or ""))
+                        for ent in (cb.get("entries") or []):
+                            if isinstance(ent, dict) and ent.get("enabled", True):
+                                base_entries.append({**ent, "book_id": cb.get("id", "")})
+                except Exception:
+                    continue
+            for bid in list(sess.get("lorebook_ids") or []):
+                if bid in seen_bids:
+                    continue
+                try:
+                    bk = self.get_lorebook(bid)
+                    seen_bids.add(bid)
+                    for ent in (bk.get("entries") or []):
+                        if isinstance(ent, dict) and ent.get("enabled", True):
+                            base_entries.append({**ent, "book_id": bid})
+                except Exception:
+                    continue
+            added, usage = propose_worldline_diffs_llm(
+                self,
+                profile,
+                sess,
+                recent_facts=recent_facts,
+                base_canon_entries=base_entries,
+                current_floor=current_floor,
+                branch_id=branch,
+            )
+            return {"added_count": len(added), "usage": usage}
+
+        try:
+            from .task_manager import TASK_MANAGER
+
+            task = TASK_MANAGER.start_or_attach_task(
+                "worldline_diff",
+                _worker,
+                task_key=f"wldiff:{session_id}:{branch}:{current_floor}",
+            )
+            return {"ok": True, "skipped": False, "task": task}
+        except Exception:
+            return {"ok": True, "skipped": True, "reason": "task_start_failed"}
 
     def perform_check(
         self,

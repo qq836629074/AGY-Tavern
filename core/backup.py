@@ -9,8 +9,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-MAX_BACKUP_RESTORE_BYTES = 200 * 1024 * 1024
-MAX_BACKUP_FILES = 4000
+MAX_BACKUP_SINGLE_FILE_BYTES = 32 * 1024 * 1024
+MAX_BACKUP_RESTORE_BYTES = 256 * 1024 * 1024
+MAX_BACKUP_FILES = 2000
+BACKUP_READ_CHUNK_BYTES = 64 * 1024
 
 BACKUP_DIRS: tuple[str, ...] = (
     "sessions",
@@ -28,13 +30,13 @@ BACKUP_CONFIG_FILES: tuple[str, ...] = (
     "directives.json",
     "image_sources.json",
     "voice_pack.json",
-    "ext_engines.json",
 )
 
 SECRET_CONFIG_FILES: frozenset[str] = frozenset(
     {
         "api_config.json",
         "image_api_config.json",
+        "ext_engines.json",
     }
 )
 
@@ -110,6 +112,20 @@ def _is_safe_restore_relpath(raw_name: str, *, include_secrets: bool = True) -> 
     return None
 
 
+def _is_zip_symlink(info: zipfile.ZipInfo) -> bool:
+    return ((info.external_attr >> 16) & 0o170000) == 0o120000
+
+
+def _has_path_traversal(raw_name: str) -> bool:
+    raw = str(raw_name or "").replace("\\", "/")
+    if not raw:
+        return True
+    if raw.startswith("/") or "\x00" in raw:
+        return True
+    parts = [p for p in raw.split("/") if p]
+    return any(p == ".." or ":" in p for p in parts)
+
+
 def restore_full_backup_zip(
     store: Any,
     zip_bytes: bytes,
@@ -120,13 +136,13 @@ def restore_full_backup_zip(
     if not zip_bytes:
         raise ValueError("备份文件为空")
     if len(zip_bytes) > MAX_BACKUP_RESTORE_BYTES:
-        raise ValueError("备份包超过 200 MB 安全上限，无法恢复")
+        raise ValueError("备份包超过 256 MB 安全上限，无法恢复")
 
     data_dir = Path(store.data_dir).resolve()
     restored_counts: dict[str, int] = {d: 0 for d in BACKUP_DIRS}
     restored_counts["configs"] = 0
     total_restored = 0
-    total_bytes = 0
+    declared_bytes = 0
 
     try:
         zf = zipfile.ZipFile(io.BytesIO(zip_bytes), "r")
@@ -136,34 +152,62 @@ def restore_full_backup_zip(
     with zf:
         infos = zf.infolist()
         if len(infos) > MAX_BACKUP_FILES:
-            raise ValueError("备份包内文件数量过多，已中止恢复")
+            raise ValueError("备份包内文件数量超过 2000 个安全上限，已中止恢复")
 
         plan: list[tuple[zipfile.ZipInfo, Path, str]] = []
         for info in infos:
+            if _is_zip_symlink(info):
+                raise ValueError(f"检测到非法符号链接条目：{info.filename}")
+            if _has_path_traversal(info.filename):
+                raise ValueError(f"检测到非法路径穿越条目：{info.filename}")
+            if info.is_dir():
+                continue
             rel = _is_safe_restore_relpath(info.filename, include_secrets=restore_secrets)
             if not rel:
                 continue
             target = (data_dir / rel).resolve()
             if data_dir != target and data_dir not in target.parents:
                 raise ValueError(f"检测到非法路径穿越条目：{info.filename}")
-            if info.file_size > MAX_BACKUP_RESTORE_BYTES:
-                raise ValueError("备份包内单文件体积异常，已中止恢复")
-            total_bytes += info.file_size
-            if total_bytes > MAX_BACKUP_RESTORE_BYTES:
-                raise ValueError("备份包解压后体积超过 200 MB 安全上限")
+            if info.file_size > MAX_BACKUP_SINGLE_FILE_BYTES:
+                raise ValueError("备份包内单文件体积超过 32 MB 安全上限，已中止恢复")
+            declared_bytes += info.file_size
+            if declared_bytes > MAX_BACKUP_RESTORE_BYTES:
+                raise ValueError("备份包解压后体积超过 256 MB 安全上限")
             bucket = rel.split("/")[0] if "/" in rel else "configs"
             plan.append((info, target, bucket))
 
+        if len(plan) > MAX_BACKUP_FILES:
+            raise ValueError("备份包内文件数量超过 2000 个安全上限，已中止恢复")
         if not plan:
             raise ValueError("未在压缩包内发现有效的 AGY-Tavern `data/` 备份内容")
 
+        total_extracted = 0
         with store._store_lock():
             for info, target, bucket in plan:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                raw = zf.read(info)
                 tmp = target.with_name(f".{target.name}.bak_tmp")
-                tmp.write_bytes(raw)
-                os.replace(tmp, target)
+                entry_bytes = 0
+                try:
+                    with zf.open(info, "r") as src, tmp.open("wb") as dst:
+                        while True:
+                            chunk = src.read(BACKUP_READ_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            entry_bytes += len(chunk)
+                            total_extracted += len(chunk)
+                            if entry_bytes > MAX_BACKUP_SINGLE_FILE_BYTES:
+                                raise ValueError(f"备份包内单文件体积超过 32 MB 安全上限：{info.filename}")
+                            if total_extracted > MAX_BACKUP_RESTORE_BYTES:
+                                raise ValueError("备份包解压后总体积超过 256 MB 安全上限")
+                            dst.write(chunk)
+                    os.replace(tmp, target)
+                except Exception:
+                    try:
+                        if tmp.exists():
+                            tmp.unlink()
+                    except OSError:
+                        pass
+                    raise
                 restored_counts[bucket] = restored_counts.get(bucket, 0) + 1
                 total_restored += 1
 

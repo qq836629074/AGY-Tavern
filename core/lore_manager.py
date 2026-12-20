@@ -175,19 +175,30 @@ def get_lore_manager_overview(
         entries = [e for e in (cb.get("entries") or []) if isinstance(e, dict)]
         if not entries:
             continue
+        cid = str(card.get("id") or "")
+        cname = str(card.get("name") or cid)
         counts = _summarize_book_counts(cb)
-        embedded_cards.append(
-            {
-                "char_id": card.get("id"),
-                "char_name": card.get("name") or card.get("id"),
-                "book_name": cb.get("name") or f"{card.get('name') or card.get('id')}_book",
-                "count_label": f"{counts['enabled_entries']}/{counts['total_entries']} 已启用",
-                "has_active_entries": counts["enabled_entries"] > 0,
-                "extracted_lorebook_id": card.get("extracted_lorebook_id") or cb.get("extracted_to") or "",
-                "linked_lorebooks": list(card.get("linked_lorebooks") or []),
-                **counts,
-            }
-        )
+        emb_item: dict[str, Any] = {
+            "book_id": f"embedded:{cid}",
+            "embedded": True,
+            "char_id": cid,
+            "char_name": cname,
+            "book_name": cb.get("name") or f"{cname}_book",
+            "count_label": f"{counts['enabled_entries']}/{counts['total_entries']} 已启用",
+            "has_active_entries": counts["enabled_entries"] > 0,
+            "extracted_lorebook_id": card.get("extracted_lorebook_id") or cb.get("extracted_to") or "",
+            "linked_lorebooks": list(card.get("linked_lorebooks") or []),
+            **counts,
+        }
+        if include_entries:
+            emb_entries: list[dict[str, Any]] = []
+            for e in entries:
+                ec = copy.deepcopy(e)
+                ec.setdefault("char_id", cid)
+                ec.setdefault("embedded", True)
+                emb_entries.append(ec)
+            emb_item["entries"] = emb_entries
+        embedded_cards.append(emb_item)
 
     conflicts = analyze_lorebook_conflicts(
         store,
@@ -256,7 +267,16 @@ def search_lore_entries(
     cap = max(1, min(300, int(limit or 100)))
 
     if book_id:
-        books = [store.get_lorebook(str(book_id).strip())]
+        bid_str = str(book_id).strip()
+        if bid_str.startswith("embedded:"):
+            cid = bid_str[len("embedded:"):].strip()
+            card = store.get_character(cid)
+            cb = copy.deepcopy(card.get("character_book") or {})
+            cb["id"] = bid_str
+            cb["name"] = cb.get("name") or f"{card.get('name') or cid}（内嵌世界书）"
+            books = [cb]
+        else:
+            books = [store.get_lorebook(bid_str)]
     else:
         books = _load_all_json(store, store.lore_dir)
 
@@ -496,6 +516,146 @@ def rename_lorebook(
     return {"ok": True, "book_id": bid, "name": clean_name, "book": book}
 
 
+_VALID_SELECTIVE_LOGICS = {"AND_ANY", "NOT_ALL", "NOT_ANY", "AND_ALL"}
+
+
+def _apply_entry_patch(found: dict[str, Any], patch: dict[str, Any]) -> None:
+    """Apply partial updates onto a lorebook or embedded character_book entry in-place."""
+    if "comment" in patch:
+        found["comment"] = str(patch.get("comment") or "").strip() or "未命名词条"
+    if "content" in patch:
+        found["content"] = str(patch.get("content") or "")
+    if "state_condition" in patch:
+        found["state_condition"] = str(patch.get("state_condition") or "").strip()
+    if "keys" in patch:
+        found["keys"] = _parse_key_list(patch.get("keys"))
+    if "secondary_keys" in patch:
+        sec = _parse_key_list(patch.get("secondary_keys"))
+        found["secondary_keys"] = sec
+        if "selective" not in patch:
+            found["selective"] = bool(sec)
+    if "selective" in patch:
+        found["selective"] = bool(patch.get("selective"))
+    if "selective_logic" in patch or "selectiveLogic" in patch:
+        raw_logic = patch.get("selective_logic", patch.get("selectiveLogic", "AND_ANY"))
+        logic = str(raw_logic or "AND_ANY").strip().upper()
+        found["selective_logic"] = logic if logic in _VALID_SELECTIVE_LOGICS else "AND_ANY"
+    if "constant" in patch:
+        found["constant"] = bool(patch.get("constant"))
+    if "enabled" in patch:
+        found["enabled"] = bool(patch.get("enabled"))
+    if "case_sensitive" in patch or "caseSensitive" in patch:
+        found["case_sensitive"] = bool(patch.get("case_sensitive", patch.get("caseSensitive")))
+    if "match_whole_words" in patch or "matchWholeWords" in patch:
+        found["match_whole_words"] = bool(patch.get("match_whole_words", patch.get("matchWholeWords")))
+    if "prevent_recursion" in patch or "preventRecursion" in patch:
+        found["prevent_recursion"] = bool(patch.get("prevent_recursion", patch.get("preventRecursion")))
+    if "exclude_recursion" in patch or "excludeRecursion" in patch:
+        found["exclude_recursion"] = bool(patch.get("exclude_recursion", patch.get("excludeRecursion")))
+    if "position" in patch and patch.get("position") is not None:
+        pos = str(patch.get("position") or "").strip()
+        if pos:
+            found["position"] = pos
+
+    for int_field, lo, hi, default_val in (
+        ("order", 0, 10000, 100),
+        ("depth", 0, 999, 4),
+        ("sticky", 0, 99, 0),
+        ("cooldown", 0, 99, 0),
+        ("delay", 0, 99, 0),
+        ("probability", 0, 100, 100),
+    ):
+        if int_field in patch and patch.get(int_field) not in (None, ""):
+            try:
+                val = int(patch[int_field])
+            except (TypeError, ValueError):
+                val = default_val
+            found[int_field] = max(lo, min(hi, val))
+
+
+def get_embedded_character_book(
+    store: TavernStore,
+    char_id: str,
+) -> dict[str, Any]:
+    """Read a character card's embedded character_book with full entry content and metadata."""
+    cid = str(char_id or "").strip()
+    if not cid:
+        raise ValueError("缺少 char_id 参数")
+    card = store.get_character(cid)
+    cb = card.get("character_book")
+    if not isinstance(cb, dict):
+        return {
+            "ok": True,
+            "char_id": cid,
+            "char_name": card.get("name") or cid,
+            "book_id": f"embedded:{cid}",
+            "book_name": f"{card.get('name') or cid}_book",
+            "embedded": True,
+            "entries": [],
+        }
+    entries = [copy.deepcopy(e) for e in (cb.get("entries") or []) if isinstance(e, dict)]
+    for e in entries:
+        e.setdefault("char_id", cid)
+        e.setdefault("embedded", True)
+    counts = _summarize_book_counts(cb)
+    return {
+        "ok": True,
+        "char_id": cid,
+        "char_name": card.get("name") or cid,
+        "book_id": f"embedded:{cid}",
+        "book_name": cb.get("name") or f"{card.get('name') or cid}_book",
+        "embedded": True,
+        "count_label": f"{counts['enabled_entries']}/{counts['total_entries']} 已启用",
+        **counts,
+        "entries": entries,
+    }
+
+
+def update_embedded_lore_entry(
+    store: TavernStore,
+    char_id: str,
+    uid: str,
+    patch: dict[str, Any],
+) -> dict[str, Any]:
+    """Atomically update an entry inside a character card's embedded `character_book`.
+
+    Preserves all other fields on the character card intact.
+    """
+    cid = str(char_id or "").strip()
+    target_uid = str(uid or "").strip()
+    if not cid or not target_uid:
+        raise ValueError("缺少 char_id 或 uid")
+    if not isinstance(patch, dict):
+        raise ValueError("无效的词条更新数据")
+
+    with store._store_lock():
+        card = store.get_character(cid)
+        cb = card.get("character_book")
+        if not isinstance(cb, dict) or not isinstance(cb.get("entries"), list):
+            raise FileNotFoundError(f"角色卡 {cid} 不包含可编辑的内嵌世界书")
+        entries = cb["entries"]
+        found: dict[str, Any] | None = None
+        for entry in entries:
+            if isinstance(entry, dict) and str(entry.get("uid")) == target_uid:
+                found = entry
+                break
+        if found is None:
+            raise FileNotFoundError(f"未在角色卡 {cid} 的内嵌世界书中找到词条 {target_uid}")
+
+        _apply_entry_patch(found, patch)
+        card["character_book"] = cb
+        store._write_json(safe_id_path(store.chars_dir, cid, ".json"), card)
+
+    return {
+        "ok": True,
+        "embedded": True,
+        "char_id": cid,
+        "book_id": f"embedded:{cid}",
+        "uid": target_uid,
+        "entry": found,
+    }
+
+
 def update_lore_entry(
     store: TavernStore,
     book_id: str,
@@ -510,7 +670,8 @@ def update_lore_entry(
     if not isinstance(patch, dict):
         raise ValueError("无效的词条更新数据")
 
-    valid_logics = {"AND_ANY", "NOT_ALL", "NOT_ANY", "AND_ALL"}
+    if bid.startswith("embedded:"):
+        return update_embedded_lore_entry(store, bid[len("embedded:"):], target_uid, patch)
 
     with store._store_lock():
         book = store.get_lorebook(bid)
@@ -523,49 +684,7 @@ def update_lore_entry(
         if found is None:
             raise FileNotFoundError(f"未在世界书 {bid} 中找到词条 {target_uid}")
 
-        if "comment" in patch:
-            found["comment"] = str(patch.get("comment") or "").strip() or "未命名词条"
-        if "content" in patch:
-            found["content"] = str(patch.get("content") or "")
-        if "state_condition" in patch:
-            found["state_condition"] = str(patch.get("state_condition") or "").strip()
-        if "keys" in patch:
-            found["keys"] = _parse_key_list(patch.get("keys"))
-        if "secondary_keys" in patch:
-            sec = _parse_key_list(patch.get("secondary_keys"))
-            found["secondary_keys"] = sec
-            if "selective" not in patch:
-                found["selective"] = bool(sec)
-        if "selective" in patch:
-            found["selective"] = bool(patch.get("selective"))
-        if "selective_logic" in patch:
-            logic = str(patch.get("selective_logic") or "AND_ANY").strip().upper()
-            found["selective_logic"] = logic if logic in valid_logics else "AND_ANY"
-        if "constant" in patch:
-            found["constant"] = bool(patch.get("constant"))
-        if "enabled" in patch:
-            found["enabled"] = bool(patch.get("enabled"))
-        if "case_sensitive" in patch:
-            found["case_sensitive"] = bool(patch.get("case_sensitive"))
-        if "prevent_recursion" in patch:
-            found["prevent_recursion"] = bool(patch.get("prevent_recursion"))
-        if "exclude_recursion" in patch:
-            found["exclude_recursion"] = bool(patch.get("exclude_recursion"))
-
-        for int_field, lo, hi, default_val in (
-            ("order", 0, 10000, 100),
-            ("sticky", 0, 99, 0),
-            ("cooldown", 0, 99, 0),
-            ("delay", 0, 99, 0),
-            ("probability", 0, 100, 100),
-        ):
-            if int_field in patch and patch.get(int_field) not in (None, ""):
-                try:
-                    val = int(patch[int_field])
-                except (TypeError, ValueError):
-                    val = default_val
-                found[int_field] = max(lo, min(hi, val))
-
+        _apply_entry_patch(found, patch)
         book["entries"] = entries
         store._write_json(safe_id_path(store.lore_dir, bid, ".json"), book)
 

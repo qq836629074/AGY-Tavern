@@ -228,6 +228,428 @@ async function archiveEarlyFloorsDossier() {
 
 let MICRO_DISTILLING = false;
 const _AUTO_MICRO_TRIED = new Set();
+const _PREFETCH_TRIGGERED = new Set();
+
+const _PREFETCH_UI = {
+  sessionId: "",
+  pollTimer: null,
+  inFlight: false,
+  status: null,
+  config: null,
+};
+
+function _getDefaultPrefetchConfig() {
+  return {
+    enabled: true,
+    lookahead_steps: 1,
+    workshop_initial_acts: 3,
+    cooldown_sec_on_rate_limit: 30,
+  };
+}
+
+function _getEffectivePrefetchConfig() {
+  const _d = (typeof DATA !== "undefined" && DATA) ? DATA : window.DATA;
+  const fromData = _d && _d.config && _d.config.distill_prefetch;
+  const fromStatus = _PREFETCH_UI.status && _PREFETCH_UI.status.config;
+  return Object.assign(
+    _getDefaultPrefetchConfig(),
+    fromData && typeof fromData === "object" ? fromData : {},
+    fromStatus && typeof fromStatus === "object" ? fromStatus : {},
+    _PREFETCH_UI.config && typeof _PREFETCH_UI.config === "object" ? _PREFETCH_UI.config : {}
+  );
+}
+
+function isNovelDirectReadSession(sess) {
+  if (!sess || typeof sess !== "object") return false;
+  const sc = sess.scenario;
+  if (!sc || !Array.isArray(sc.acts) || !sc.acts.length) return false;
+  return Boolean(sc.direct_read_mode || sess.chapter_grounding_novel);
+}
+
+function stopPrefetchStatusPoll() {
+  if (_PREFETCH_UI.pollTimer) {
+    clearTimeout(_PREFETCH_UI.pollTimer);
+    _PREFETCH_UI.pollTimer = null;
+  }
+}
+
+function getPrefetchPillSummary(statusObj, cfgObj) {
+  const cfg = Object.assign(_getDefaultPrefetchConfig(), cfgObj || {});
+  const enabled = statusObj && typeof statusObj.enabled === "boolean"
+    ? statusObj.enabled
+    : Boolean(cfg.enabled);
+  const items = statusObj && Array.isArray(statusObj.items) ? statusObj.items : [];
+  const cachedCount = statusObj && Number.isFinite(Number(statusObj.cached_count))
+    ? Number(statusObj.cached_count)
+    : items.filter(it => it && it.status === "ready").length;
+  const totalActs = statusObj && Number.isFinite(Number(statusObj.total_acts))
+    ? Number(statusObj.total_acts)
+    : 0;
+  const cfgSummary = `提前 ${cfg.lookahead_steps} 幕 · 首蒸 ${cfg.workshop_initial_acts} 幕 · 冷却 ${cfg.cooldown_sec_on_rate_limit}s`;
+  const cacheSummary = totalActs > 0
+    ? `已缓存 ${cachedCount}/${totalActs} 幕`
+    : `已缓存 ${cachedCount} 幕`;
+
+  let text = "⚡ 预蒸待机";
+  let stateCls = "pf-idle";
+  let running = false;
+  let extraNote = "";
+
+  if (!enabled) {
+    text = "💤 预蒸已关";
+    stateCls = "pf-off";
+    extraNote = "总开关已关闭，纯直读不消耗后台 Token";
+  } else {
+    const runItem = items.find(it => it && it.status === "running");
+    const failItem = items.find(it => it && it.status === "failed");
+    const cdItem = items.find(it => it && it.status === "cooldown");
+    const readyItem = items.find(it => it && it.status === "ready");
+    if (runItem) {
+      const actNum = Number(runItem.act_idx) + 1;
+      text = `⏳ 预蒸中（第 ${actNum} 幕）`;
+      stateCls = "pf-running";
+      running = true;
+      extraNote = `正在后台预蒸：${runItem.title || ("第 " + actNum + " 幕")}`;
+    } else if (failItem) {
+      text = "⚠️ 预蒸失败";
+      stateCls = "pf-failed";
+      extraNote = failItem.error ? `失败原因：${failItem.error}` : "可点击打开设置重试";
+    } else if (cdItem) {
+      text = "⚠️ 预蒸失败";
+      stateCls = "pf-failed";
+      extraNote = `触发限流冷却中（约 ${Math.ceil(Number(cdItem.retry_after || 0))} 秒后恢复）`;
+    } else if (readyItem) {
+      text = "⚡ 下幕已就绪";
+      stateCls = "pf-ready";
+      extraNote = `下一幕已就绪：${readyItem.title || ("第 " + (Number(readyItem.act_idx) + 1) + " 幕")}`;
+    } else {
+      text = items.length ? "⚡ 下幕待预蒸" : "⚡ 下幕已就绪";
+      stateCls = items.length ? "pf-idle" : "pf-ready";
+      extraNote = items.length ? "点击可调整设置或立即预蒸下一幕" : "当前已在末幕或全部后续幕已就绪";
+    }
+  }
+
+  const title = [
+    `后台预蒸馏：${text}`,
+    `${cacheSummary}｜配置：${cfgSummary}`,
+    extraNote,
+    "点击展开预蒸馏开关与详细设置",
+  ].filter(Boolean).join("\n");
+
+  return { text, stateCls, title, running, enabled, cachedCount, totalActs, cfg };
+}
+
+function _applyPrefetchPillDom() {
+  const pills = document.querySelectorAll('[data-prefetch-pill="1"]');
+  if (!pills.length) return;
+  const info = getPrefetchPillSummary(_PREFETCH_UI.status, _getEffectivePrefetchConfig());
+  pills.forEach(el => {
+    el.textContent = info.text;
+    el.title = info.title;
+    el.classList.remove("pf-off", "pf-running", "pf-ready", "pf-failed", "pf-idle");
+    el.classList.add(info.stateCls);
+  });
+}
+
+function renderPrefetchPillHtml(sess) {
+  if (!isNovelDirectReadSession(sess)) return "";
+  const st = (_PREFETCH_UI.sessionId === sess.id) ? _PREFETCH_UI.status : null;
+  const info = getPrefetchPillSummary(st, _getEffectivePrefetchConfig());
+  return `<button type="button" class="btn sm prefetch-pill ${info.stateCls}" data-prefetch-pill="1" title="${esc(info.title)}" onclick="openPrefetchConfigModal()">${esc(info.text)}</button>`;
+}
+
+async function syncPrefetchStatusForSession(sessionId, forceFetch = false) {
+  const sid = String(sessionId || "").trim();
+  if (!sid) {
+    _PREFETCH_UI.sessionId = "";
+    _PREFETCH_UI.status = null;
+    stopPrefetchStatusPoll();
+    return null;
+  }
+  const switched = _PREFETCH_UI.sessionId !== sid;
+  if (switched) {
+    _PREFETCH_UI.sessionId = sid;
+    _PREFETCH_UI.status = null;
+    stopPrefetchStatusPoll();
+  }
+  if (_PREFETCH_UI.inFlight && !forceFetch) return _PREFETCH_UI.status;
+  _PREFETCH_UI.inFlight = true;
+  try {
+    const res = await fetch(`/api/novel/prefetch_status?session_id=${encodeURIComponent(sid)}`, { cache: "no-store" });
+    if (!res.ok) return _PREFETCH_UI.status;
+    const data = await res.json();
+    if (_PREFETCH_UI.sessionId !== sid) return null;
+    _PREFETCH_UI.status = data;
+    if (data && data.config && typeof data.config === "object") {
+      _PREFETCH_UI.config = Object.assign(_getDefaultPrefetchConfig(), data.config);
+      const _d = (typeof DATA !== "undefined" && DATA) ? DATA : window.DATA;
+      if (_d && _d.config) _d.config.distill_prefetch = Object.assign({}, _PREFETCH_UI.config);
+    }
+    _applyPrefetchPillDom();
+    const info = getPrefetchPillSummary(data, _getEffectivePrefetchConfig());
+    stopPrefetchStatusPoll();
+    if (info.running && _PREFETCH_UI.sessionId === sid) {
+      _PREFETCH_UI.pollTimer = setTimeout(() => {
+        syncPrefetchStatusForSession(sid, true).catch(() => {});
+      }, 3500);
+    }
+    return data;
+  } catch (_) {
+    return _PREFETCH_UI.status;
+  } finally {
+    _PREFETCH_UI.inFlight = false;
+  }
+}
+
+function triggerActPrefetchSilent(sessionId, actIdx = null) {
+  if (!sessionId) return Promise.resolve(null);
+  const payload = { session_id: sessionId };
+  if (actIdx !== null && actIdx !== undefined) payload.act_idx = Number(actIdx);
+  return fetch("/api/novel/prefetch_trigger", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  })
+    .then(r => r.json().catch(() => null))
+    .then(data => {
+      if (_PREFETCH_UI.sessionId === sessionId || !data || data.ok) {
+        syncPrefetchStatusForSession(sessionId, true).catch(() => {});
+      }
+      return data;
+    })
+    .catch(() => null);
+}
+
+function _ensurePrefetchConfigModal() {
+  let el = document.getElementById("prefetchConfigModal");
+  if (el) return el;
+  el = document.createElement("div");
+  el.id = "prefetchConfigModal";
+  el.className = "modal-backdrop prefetch-modal-backdrop";
+  el.innerHTML = `
+    <div class="modal prefetch-modal-card" role="dialog" aria-modal="true" aria-labelledby="pfModalTitle">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">
+        <h2 id="pfModalTitle" style="font-size:15.5px;margin:0;">⚡ 后台预蒸馏设置</h2>
+        <button type="button" class="btn sm" onclick="closePrefetchConfigModal()">✕</button>
+      </div>
+      <div id="pfModalSummary" style="font-size:12px;color:var(--text-muted);line-height:1.5;">正在读取配置…</div>
+      <label class="pf-toggle-row">
+        <input id="pfCfgEnabled" type="checkbox" />
+        <div>
+          <div style="font-size:13px;font-weight:600;color:var(--text);">启用后台自动预蒸馏</div>
+          <div style="font-size:11.5px;color:var(--text-muted);">关闭后切回纯直读，不再后台消耗 Token</div>
+        </div>
+      </label>
+      <div class="pf-fields-grid">
+        <div class="form-row">
+          <label for="pfCfgLookahead">提前预蒸幕数（1～3）</label>
+          <input id="pfCfgLookahead" type="number" min="1" max="3" step="1" value="1" />
+          <div class="pf-field-hint">当前幕游玩时，自动提前蒸馏后续几幕</div>
+        </div>
+        <div class="form-row">
+          <label for="pfCfgInitialActs">首蒸幕数（1～5）</label>
+          <input id="pfCfgInitialActs" type="number" min="1" max="5" step="1" value="3" />
+          <div class="pf-field-hint">新开书 / 创意工坊首次批量预蒸幕数</div>
+        </div>
+        <div class="form-row" style="grid-column:1 / -1;">
+          <label for="pfCfgCooldown">限流退避冷却秒数（10～300）</label>
+          <input id="pfCfgCooldown" type="number" min="10" max="300" step="5" value="30" />
+          <div class="pf-field-hint">触发 API 429 限流后静默退避等待秒数</div>
+        </div>
+      </div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-top:4px;">
+        <button type="button" class="btn sm" id="pfModalTriggerBtn" onclick="triggerNextActPrefetchFromModal()">⚡ 立即预蒸下一幕</button>
+        <div style="display:flex;gap:8px;">
+          <button type="button" class="btn sm" onclick="closePrefetchConfigModal()">取消</button>
+          <button type="button" class="btn sm primary" id="pfModalSaveBtn" onclick="savePrefetchConfigFromModal()">💾 保存设置</button>
+        </div>
+      </div>
+    </div>
+  `;
+  el.addEventListener("click", ev => {
+    if (ev.target === el) closePrefetchConfigModal();
+  });
+  document.body.appendChild(el);
+  return el;
+}
+
+function closePrefetchConfigModal() {
+  const el = document.getElementById("prefetchConfigModal");
+  if (el) el.classList.remove("open");
+}
+
+function _fillPrefetchConfigModal(cfg) {
+  const c = Object.assign(_getDefaultPrefetchConfig(), cfg || {});
+  const en = document.getElementById("pfCfgEnabled");
+  const la = document.getElementById("pfCfgLookahead");
+  const ia = document.getElementById("pfCfgInitialActs");
+  const cd = document.getElementById("pfCfgCooldown");
+  if (en) en.checked = Boolean(c.enabled);
+  if (la) la.value = String(c.lookahead_steps);
+  if (ia) ia.value = String(c.workshop_initial_acts);
+  if (cd) cd.value = String(c.cooldown_sec_on_rate_limit);
+  const sum = document.getElementById("pfModalSummary");
+  if (sum) {
+    const info = getPrefetchPillSummary(_PREFETCH_UI.status, c);
+    const cacheText = info.totalActs > 0 ? `已缓存 ${info.cachedCount}/${info.totalActs} 幕` : `已缓存 ${info.cachedCount} 幕`;
+    sum.textContent = `当前状态：${info.text} · ${cacheText}`;
+  }
+}
+
+async function openPrefetchConfigModal() {
+  const modal = _ensurePrefetchConfigModal();
+  _fillPrefetchConfigModal(_getEffectivePrefetchConfig());
+  modal.classList.add("open");
+  try {
+    const res = await fetch("/api/novel/prefetch_config", { cache: "no-store" });
+    if (res.ok) {
+      const data = await res.json();
+      const cfg = (data && data.distill_prefetch) ? data.distill_prefetch : data;
+      _PREFETCH_UI.config = Object.assign(_getDefaultPrefetchConfig(), cfg || {});
+      const _d = (typeof DATA !== "undefined" && DATA) ? DATA : window.DATA;
+      if (_d && _d.config) _d.config.distill_prefetch = Object.assign({}, _PREFETCH_UI.config);
+      _fillPrefetchConfigModal(_PREFETCH_UI.config);
+      _applyPrefetchPillDom();
+    }
+  } catch (_) {}
+}
+
+async function savePrefetchConfigFromModal() {
+  const btn = document.getElementById("pfModalSaveBtn");
+  const enabled = Boolean(document.getElementById("pfCfgEnabled")?.checked);
+  const lookahead = parseInt(document.getElementById("pfCfgLookahead")?.value || "1", 10);
+  const initialActs = parseInt(document.getElementById("pfCfgInitialActs")?.value || "3", 10);
+  const cooldown = parseInt(document.getElementById("pfCfgCooldown")?.value || "30", 10);
+  if (!Number.isFinite(lookahead) || lookahead < 1 || lookahead > 3) {
+    return toast("提前预蒸幕数需在 1～3 之间");
+  }
+  if (!Number.isFinite(initialActs) || initialActs < 1 || initialActs > 5) {
+    return toast("首蒸幕数需在 1～5 之间");
+  }
+  if (!Number.isFinite(cooldown) || cooldown < 10 || cooldown > 300) {
+    return toast("限流退避冷却秒数需在 10～300 之间");
+  }
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/api/novel/prefetch_config", {
+      enabled,
+      lookahead_steps: lookahead,
+      workshop_initial_acts: initialActs,
+      cooldown_sec_on_rate_limit: cooldown,
+    });
+    const cfg = (res && res.distill_prefetch) ? res.distill_prefetch : {
+      enabled,
+      lookahead_steps: lookahead,
+      workshop_initial_acts: initialActs,
+      cooldown_sec_on_rate_limit: cooldown,
+    };
+    _PREFETCH_UI.config = Object.assign(_getDefaultPrefetchConfig(), cfg);
+    const _d = (typeof DATA !== "undefined" && DATA) ? DATA : window.DATA;
+    if (_d && _d.config) _d.config.distill_prefetch = Object.assign({}, _PREFETCH_UI.config);
+    if (!enabled) {
+      stopPrefetchStatusPoll();
+      if (_PREFETCH_UI.status) _PREFETCH_UI.status.enabled = false;
+    }
+    const sid = _d && _d.active_session && _d.active_session.id;
+    if (sid) await syncPrefetchStatusForSession(sid, true);
+    else _applyPrefetchPillDom();
+    closePrefetchConfigModal();
+    toast(enabled ? "✅ 预蒸馏设置已保存" : "💤 已关闭后台自动预蒸馏");
+  } catch (err) {
+    toast(`保存失败：${err.message || err}`);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function triggerNextActPrefetchFromModal() {
+  const _d = (typeof DATA !== "undefined" && DATA) ? DATA : window.DATA;
+  const sess = _d && _d.active_session;
+  if (!sess || !sess.id) return toast("当前没有激活的小说直读会话");
+  const curCfg = _getEffectivePrefetchConfig();
+  if (!curCfg.enabled) {
+    toast("后台预蒸馏总开关已关闭，请先勾选开启并点击「保存设置」");
+    return;
+  }
+  const btn = document.getElementById("pfModalTriggerBtn");
+  if (btn) btn.disabled = true;
+  try {
+    const res = await triggerActPrefetchSilent(sess.id);
+    await syncPrefetchStatusForSession(sess.id, true);
+    _fillPrefetchConfigModal(_getEffectivePrefetchConfig());
+    if (res && res.enabled === false) {
+      toast("后台预蒸馏总开关已关闭，请先开启并保存");
+    } else if (res && Array.isArray(res.items) && res.items.some(it => it && it.status === "running")) {
+      toast("⏳ 已触发后台预蒸馏下一幕");
+    } else if (res && Array.isArray(res.items) && res.items.length && res.items.every(it => it && it.status === "ready")) {
+      toast("⚡ 下一幕已就绪，无需重复预蒸");
+    } else {
+      toast("已刷新预蒸馏状态");
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function _waitForPrefetchTask(taskId, timeoutMs = 120000) {
+  return new Promise(resolve => {
+    let settled = false;
+    let es = null;
+    let pollTimer = null;
+    const started = Date.now();
+    const finish = status => {
+      if (settled) return;
+      settled = true;
+      if (es) {
+        try { es.close(); } catch (_) {}
+        es = null;
+      }
+      if (pollTimer) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      resolve(status);
+    };
+    const pollStatus = () => {
+      if (settled) return;
+      if (Date.now() - started > timeoutMs) return finish("timeout");
+      fetch(`/api/task/status?events=0&task_id=${encodeURIComponent(taskId)}`, { cache: "no-store" })
+        .then(r => r.json())
+        .then(st => {
+          if (settled) return;
+          if (!st || !st.found) return finish("missing");
+          if (st.status && st.status !== "running") return finish(st.status);
+          pollTimer = setTimeout(pollStatus, 900);
+        })
+        .catch(() => {
+          if (!settled) pollTimer = setTimeout(pollStatus, 1400);
+        });
+    };
+
+    if (typeof EventSource === "function") {
+      try {
+        es = new EventSource(`/api/task/stream?task_id=${encodeURIComponent(taskId)}`);
+        es.onmessage = ev => {
+          if (settled) return;
+          try {
+            const data = JSON.parse(ev.data || "{}");
+            if (data.type === "done") return finish("done");
+            if (data.type === "error") return finish("error");
+          } catch (_) {}
+        };
+        es.onerror = () => {
+          if (es) {
+            try { es.close(); } catch (_) {}
+            es = null;
+          }
+          pollStatus();
+        };
+        return;
+      } catch (_) {}
+    }
+    pollStatus();
+  });
+}
 
 async function microDistillCurrentAct(force = false, opts = {}) {
   const silent = Boolean(opts && opts.silent);
@@ -261,12 +683,29 @@ async function microDistillCurrentAct(force = false, opts = {}) {
     toast(force ? `🔄 正在重新微蒸馏「${activeAct.title}」…` : `✨ 正在微蒸馏「${activeAct.title}」（自适应蝴蝶效应 + 增量沉淀世界书）…`, 4000);
   }
   try {
-    const res = await api("/api/novel/micro_distill_act", {
+    let res = await api("/api/novel/micro_distill_act", {
       session_id: sess.id,
       act_id: actId,
       force: Boolean(force),
     });
     MICRO_DISTILLING = false;
+    if (res && res.attached && res.task_id) {
+      MICRO_DISTILLING = true;
+      if (!silent) toast("⏳ 正在接管后台预蒸馏进度…", 3500);
+      const taskStatus = await _waitForPrefetchTask(res.task_id);
+      if (taskStatus === "done") {
+        res = await api("/api/novel/micro_distill_act", {
+          session_id: sess.id,
+          act_id: actId,
+          force: false,
+        });
+      } else {
+        MICRO_DISTILLING = false;
+        if (!silent) toast("后台预蒸馏暂未完成，已静默降级为纯直读，可随时重试", 4000);
+        return res;
+      }
+      MICRO_DISTILLING = false;
+    }
     if (res && res.ok && !res.skipped) {
       const ops = res.lore_ops_applied || {};
       const addN = Number(ops.added || 0);
@@ -274,6 +713,7 @@ async function microDistillCurrentAct(force = false, opts = {}) {
       const loreMsg = (addN || updN) ? `，世界书 +${addN} 新增 / ${updN} 更新` : "";
       toast(`✨ 本幕「${res.act_title || activeAct.title}」微蒸馏完成${loreMsg}（已写入剧本持久化）`, 4200);
       if (typeof refresh === "function") await refresh(true).catch(() => {});
+      if (sc.source_novel_id || sc.source_novel) triggerActPrefetchSilent(sess.id);
     } else if (res && res.fallback && !silent) {
       toast(res.error || "微蒸馏暂未完成，已静默降级为纯直读，可随时重试", 4500);
     }
@@ -288,6 +728,15 @@ async function microDistillCurrentAct(force = false, opts = {}) {
 function maybeAutoMicroDistill(sess) {
   if (!sess || !sess.scenario || MICRO_DISTILLING) return;
   const sc = sess.scenario;
+  const pfCfg = _getEffectivePrefetchConfig();
+  const _pfAct = (sc.acts || []).find(a => a && a.status === "active");
+  if (pfCfg.enabled && _pfAct && (sc.source_novel_id || sc.source_novel) && (_pfAct.micro_distilled || !sc.direct_read_mode)) {
+    const _pfKey = `${sess.id}:${_pfAct.id || _pfAct.title}`;
+    if (!_PREFETCH_TRIGGERED.has(_pfKey)) {
+      _PREFETCH_TRIGGERED.add(_pfKey);
+      triggerActPrefetchSilent(sess.id);
+    }
+  }
   if (!sc.direct_read_mode) return;
   const activeAct = (sc.acts || []).find(a => a && a.status === "active");
   if (!activeAct || activeAct.micro_distilled || activeAct.micro_distill_status === "fallback") return;

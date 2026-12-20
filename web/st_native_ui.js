@@ -259,7 +259,6 @@
     if (m) {
       body = m[1];
       flags = m[2] || "g";
-      if (flags.indexOf("g") === -1) flags += "g";
     }
     try {
       return new RegExp(body, flags);
@@ -390,6 +389,16 @@
         ? '<div class="panel-box" style="padding:8px 10px;font-size:12px;"><strong>🎯 上一轮临时导演指令（尾部动态注入）：</strong> ' + _esc(info.guided_instruction) + "</div>"
         : "";
 
+      var reasoningTok = Number(
+        info.reasoning_tokens ||
+        (info.usage && info.usage.reasoning_tokens) ||
+        (info.meta && info.meta.reasoning_tokens) ||
+        0
+      );
+      var reasoningHtml = reasoningTok > 0
+        ? ' <span style="font-size:11px;color:var(--accent);">思考 ' + Math.round(reasoningTok) + "</span>"
+        : "";
+
       modal.querySelector(".modal").innerHTML =
         '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">' +
         '<h3 style="margin:0;">🔍 上下文与缓存透视镜 <span class="tag" style="font-size:11px;margin-left:4px;">' + _esc(info.model || "API") + "</span></h3>" +
@@ -399,7 +408,7 @@
         '  <div class="pi-kpi"><div class="pi-kpi-lbl">前缀缓存命中率</div><div class="pi-kpi-val" style="color:' + hitColor + ';">' + (info.prompt_tokens > 0 ? (hitPct + "%") : "冷启动") + "</div></div>" +
         '  <div class="pi-kpi"><div class="pi-kpi-lbl">实测输入 / 省流</div><div class="pi-kpi-val">' + (info.prompt_tokens || info.total_est_tokens) + 't <span style="font-size:11px;color:var(--green);">省 ' + (info.cached_tokens || 0) + "t</span></div></div>" +
         '  <div class="pi-kpi"><div class="pi-kpi-lbl">未命中新增量</div><div class="pi-kpi-val">' + (info.miss_tokens || info.tail_est_tokens) + "t</div></div>" +
-        '  <div class="pi-kpi"><div class="pi-kpi-lbl">总字数 / 历史轮数</div><div class="pi-kpi-val">' + (info.total_chars || 0) + "字 · " + (info.history_turns || 0) + "条</div></div>" +
+        '  <div class="pi-kpi"><div class="pi-kpi-lbl">总字数 / 历史轮数</div><div class="pi-kpi-val">' + (info.total_chars || 0) + "字 · " + (info.history_turns || 0) + "条" + reasoningHtml + "</div></div>" +
         "</div>" +
         '<div style="font-size:12px;">' +
         '  <div style="display:flex;justify-content:space-between;margin-bottom:4px;color:var(--text-muted);">' +

@@ -68,7 +68,13 @@ def _collect_export_context(
     char_avatar_data_url = _load_character_avatar_data_url(store, str(session.get("character_id") or ""))
     chain = store.get_branch_chain(session)
     scenario = session.get("scenario") if isinstance(session.get("scenario"), dict) else None
-    entities = list((session.get("entities") or {}).values())
+    raw_ents = session.get("entities")
+    if isinstance(raw_ents, dict):
+        entities = [e for e in raw_ents.values() if isinstance(e, dict)]
+    elif isinstance(raw_ents, list):
+        entities = [e for e in raw_ents if isinstance(e, dict)]
+    else:
+        entities = []
 
     recovery = (
         recover_antigravity_prose(store, session, chain, brain_dir=brain_dir)

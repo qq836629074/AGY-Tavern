@@ -35,7 +35,7 @@
       } catch (_) {}
     })();
   </script>
-  <link rel="stylesheet" href="/reader.css?v=9" />
+  <link rel="stylesheet" href="/reader.css?v=10" />
 </head>
 <body>
   <!-- Software Brightness & Eye-Care Overlay (never blocks clicks) -->
@@ -70,6 +70,12 @@
     <div id="novelStatusStrip" class="status-strip hidden">
       <span id="stripBookTitle" class="strip-title"></span>
       <span id="stripChapterMeta" class="strip-meta"></span>
+    </div>
+
+    <!-- Ultra-thin Direct-Read Act & Prefetch Pill Bar (Theater Mode Only) -->
+    <div id="theaterPrefetchBar" class="theater-prefetch-bar hidden">
+      <span id="theaterPrefetchAct" class="theater-prefetch-act"></span>
+      <button id="theaterPrefetchPill" class="prefetch-pill pf-idle" type="button" data-action="open-prefetch-config">⚡ 预蒸待机</button>
     </div>
 
     <!-- Floating Top Menu Bar (toggled by tapping center 40%) -->
@@ -136,7 +142,8 @@
 
   <script src="/reader_pager.js?v=1"></script>
   <script src="/reader_tts.js?v=2"></script>
-  <script src="/reader_api.js?v=3"></script>
-  <script src="/reader.js?v=11"></script>
+  <script src="/reader_api.js?v=4"></script>
+  <script src="/task_resume.js?v=1"></script>
+  <script src="/reader.js?v=12"></script>
 </body>
 </html>

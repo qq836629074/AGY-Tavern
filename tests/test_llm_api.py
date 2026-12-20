@@ -781,7 +781,7 @@ class LLMApiModeTests(unittest.TestCase):
         self.assertIn("星野", sp1)
         self.assertIn("{{location}}", sp1)
 
-        # Task 4: Anthropic explicit cache_control on system block array & messages[-2]
+        # Task 4: Anthropic explicit cache_control on system block array & last non-empty message
         req_ant = _build_stream_request(
             {
                 "provider": "anthropic",
@@ -801,11 +801,11 @@ class LLMApiModeTests(unittest.TestCase):
             ant_body["system"],
             [{"type": "text", "text": "STATIC_SYS", "cache_control": {"type": "ephemeral"}}],
         )
+        self.assertEqual(ant_body["messages"][-2]["content"], "a1")
         self.assertEqual(
-            ant_body["messages"][-2]["content"],
-            [{"type": "text", "text": "a1", "cache_control": {"type": "ephemeral"}}],
+            ant_body["messages"][-1]["content"],
+            [{"type": "text", "text": "u2", "cache_control": {"type": "ephemeral"}}],
         )
-        self.assertEqual(ant_body["messages"][-1]["content"], "u2")
 
         # Task 5: Copilot system_prompt is strictly static (no live overview snapshot inside)
         cp_sys_1 = _build_agent_system_prompt(self.store)

@@ -167,7 +167,9 @@ from core.llm_api import (
     META_OPEN_TAG,
     build_chat_messages,
     extract_streaming_choices,
+    extract_turn_meta_structured,
     fetch_available_models,
+    generate_director_beat,
     generate_fallback_choices,
     generate_fallback_meta,
     parse_tavern_meta,
@@ -231,6 +233,7 @@ from core.pack import (
     inspect_world_pack,
 )
 from core.session import INSPECTOR_PANEL_CATALOG, TavernStore
+from core.task_manager import TASK_MANAGER, TaskContext
 from core.tavern_agent import run_tavern_agent_stream
 from core.time_sense import (
     fetch_real_weather,
@@ -239,6 +242,7 @@ from core.time_sense import (
     normalize_time_sense_config,
 )
 from core.updater import APP_VERSION, apply_hot_update, check_for_updates
+from routes import GET_DISPATCHERS, POST_DISPATCHERS, PRE_AUTH_RAW_POST_DISPATCHERS, RAW_POST_DISPATCHERS
 
 MAX_BODY_BYTES = 36 * 1024 * 1024  # 36 MB JSON/base64 upload limit
 MAX_NOVEL_UPLOAD_BYTES = 200 * 1024 * 1024  # 200 MB raw binary TXT novel upload limit
@@ -471,6 +475,110 @@ def _rescue_turn_error(
     return out
 
 
+def _launch_async_extractor_task(
+    store: TavernStore,
+    mgr: LLMApiManager,
+    *,
+    session_id: str,
+    branch: str,
+    node_id: str,
+    swipe_idx: int,
+    generation_token: str,
+    prep: dict[str, Any],
+    user_input: str,
+    assistant_reply: str,
+    writer_profile: dict[str, Any],
+    extractor_profile: dict[str, Any] | None = None,
+) -> Any:
+    """Launch background Extractor task to extract structured turn meta with retry and writer fallback."""
+    ext_prof = (
+        dict(extractor_profile)
+        if isinstance(extractor_profile, dict)
+        else dict(mgr.resolve_role_client("extractor", fallback_profile=writer_profile))
+    )
+    w_prof = dict(writer_profile)
+
+    def worker(ctx: TaskContext) -> None:
+        used_prof = ext_prof
+        meta: dict[str, Any] = {}
+        ext_usage: dict[str, Any] = {}
+        last_exc: Exception | None = None
+
+        def _try_extract(prof: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+            m, u = extract_turn_meta_structured(prof, prep, user_input, assistant_reply)
+            if not isinstance(m, dict) or not m:
+                raise RuntimeError("extractor_empty_result")
+            return m, (u if isinstance(u, dict) else {})
+
+        for attempt in range(2):
+            if ctx.is_cancelled():
+                return
+            try:
+                meta, ext_usage = _try_extract(ext_prof)
+                used_prof = ext_prof
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt == 0:
+                    time.sleep(1.5)
+
+        if last_exc is not None and str(ext_prof.get("id") or "") != str(w_prof.get("id") or ""):
+            if ctx.is_cancelled():
+                return
+            try:
+                meta, ext_usage = _try_extract(w_prof)
+                used_prof = w_prof
+                last_exc = None
+            except Exception as exc:
+                last_exc = exc
+
+        if last_exc is not None:
+            err_msg = str(last_exc)[:240]
+            store.mark_node_extract_status(
+                session_id,
+                expected_node_id=node_id,
+                expected_swipe_idx=swipe_idx,
+                expected_generation_token=generation_token,
+                status="failed",
+                error=err_msg,
+            )
+            ctx.emit({
+                "type": "error",
+                "error": err_msg,
+                "node_id": node_id,
+                "swipe_idx": swipe_idx,
+            })
+            return
+
+        apply_res = store.apply_extracted_turn_meta(
+            session_id,
+            expected_branch=branch,
+            expected_node_id=node_id,
+            expected_swipe_idx=swipe_idx,
+            expected_generation_token=generation_token,
+            meta=meta,
+            usage=ext_usage,
+            extractor_profile_id=str(used_prof.get("id") or ""),
+            extractor_model=str(used_prof.get("model") or ""),
+        )
+        ctx.emit({
+            "type": "done",
+            "node_id": node_id,
+            "swipe_idx": swipe_idx,
+            "applied": bool(apply_res.get("applied")),
+            "result": apply_res,
+        })
+
+    return TASK_MANAGER.start_task(
+        "extractor",
+        worker,
+        session_id=session_id,
+        task_key=f"extract:{session_id}:{node_id}:{swipe_idx}:{generation_token}",
+        meta={"node_id": node_id, "swipe_idx": swipe_idx, "generation_token": generation_token},
+    )
+
+
 def _extract_host_without_port(host_header: str) -> str:
     h = (host_header or "").strip().lower()
     if not h:
@@ -554,6 +662,20 @@ def compute_data_etag(store: TavernStore) -> str:
     ):
         if folder.exists():
             watched_files.extend(sorted(folder.iterdir(), key=lambda p: p.name))
+    if store.sessions_dir.exists():
+        for sdir in sorted(store.sessions_dir.iterdir(), key=lambda p: p.name):
+            if not sdir.is_dir():
+                continue
+            broot = sdir / "branches"
+            if not broot.exists():
+                continue
+            for bdir in sorted(broot.iterdir(), key=lambda p: p.name):
+                if not bdir.is_dir():
+                    continue
+                for wl_name in ("worldline_overlay.json", "pending_worldline_diffs.json"):
+                    wl_file = bdir / wl_name
+                    if wl_file.exists():
+                        watched_files.append(wl_file)
     novels_dir = store.data_dir / "novels"
     if novels_dir.exists():
         for p in sorted(novels_dir.iterdir(), key=lambda x: x.name):
@@ -977,8 +1099,18 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                 needs_rec = needs_prose_recovery(n)
                 fl_num = int(n.get("floor", 0))
                 recovered_text = recovered_prose_map.get(fl_num) if needs_rec else None
-                messages.append(
-                    {
+                sw_ext_list = n.get("swipe_extract_statuses")
+                cur_ext_status = ""
+                if isinstance(sw_ext_list, list) and aidx < len(sw_ext_list):
+                    cur_ext_status = str(sw_ext_list[aidx] or "")
+                if not cur_ext_status:
+                    cur_ext_status = str(n.get("extract_status") or "")
+                cur_ext_error = (
+                    str(n.get("extract_error") or "")
+                    if cur_ext_status not in ("done", "pending") and n.get("extract_error")
+                    else ""
+                )
+                msg_entry = {
                         "id": n["id"],
                         "floor": n["floor"],
                         "role": n["role"],
@@ -1005,7 +1137,11 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                         "archived_dossier_label": n.get("archived_dossier_label") or "",
                         "timestamp": n.get("timestamp", ""),
                     }
-                )
+                if n.get("role") == "assistant":
+                    msg_entry["extract_status"] = cur_ext_status
+                    msg_entry["extract_error"] = cur_ext_error
+                    msg_entry["role_usages"] = n.get("role_usages") if isinstance(n.get("role_usages"), dict) else {}
+                messages.append(msg_entry)
 
             # Build full World Tree graph nodes across ALL branches
             branch_heads_map: dict[str, list[str]] = {}
@@ -1058,11 +1194,33 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                 except Exception:
                     continue
 
+            char_name_to_id: dict[str, str] = {}
+            for c_item in characters:
+                cid_c = str(c_item.get("id") or "").strip()
+                cname_c = str(c_item.get("name") or "").strip()
+                if not cid_c:
+                    continue
+                base_c, als_c = store._split_clean_char_name(cname_c)
+                for cand_c in (cname_c, base_c, *als_c):
+                    k_c = str(cand_c or "").strip().lower()
+                    if k_c and k_c not in char_name_to_id:
+                        char_name_to_id[k_c] = cid_c
+
+            raw_ents_map = store._normalize_entities_map(s.get("entities"))
             enriched_entities = []
-            for raw_ent in (s.get("entities") or {}).values():
+            for raw_ent in raw_ents_map.values():
                 if not isinstance(raw_ent, dict):
                     continue
                 ent_copy = dict(raw_ent)
+                pcid = str(ent_copy.get("promoted_card_id") or "").strip()
+                if not pcid:
+                    ebase, eals = store._split_clean_char_name(str(ent_copy.get("name") or ""))
+                    for cand_e in [str(ent_copy.get("name") or ""), ebase, *eals, *(ent_copy.get("aliases") or [])]:
+                        ke = str(cand_e or "").strip().lower()
+                        if ke in char_name_to_id:
+                            pcid = char_name_to_id[ke]
+                            ent_copy["promoted_card_id"] = pcid
+                            break
                 av_key = str(ent_copy.get("avatar_key") or "").strip()
                 if not av_key and ent_copy.get("id"):
                     fallback_key = entity_avatar_key(s["id"], str(ent_copy["id"]))
@@ -1070,13 +1228,26 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                         av_key = fallback_key
                         ent_copy["avatar_key"] = av_key
                 av_url = avatar_url_if_exists(store.avatars_dir, av_key) if av_key else None
-                if not av_url and ent_copy.get("promoted_card_id"):
-                    av_url = avatar_url_if_exists(store.avatars_dir, str(ent_copy["promoted_card_id"]))
+                if not av_url and pcid and not ent_copy.get("avatar_cleared"):
+                    av_url = avatar_url_if_exists(store.avatars_dir, pcid)
                 ent_copy["avatar"] = av_url
-                eff_key = av_key or (str(ent_copy.get("promoted_card_id") or "") or (entity_avatar_key(s["id"], str(ent_copy["id"])) if ent_copy.get("id") else ""))
+                eff_key = av_key or (pcid or (entity_avatar_key(s["id"], str(ent_copy["id"])) if ent_copy.get("id") else ""))
                 ent_copy["effective_avatar_key"] = eff_key
                 ent_copy["sprites"] = list_character_sprites(store.avatars_dir, eff_key) if eff_key else {"slots": {}}
                 enriched_entities.append(ent_copy)
+
+            wl_pending_diffs: list[dict[str, Any]] = []
+            wl_overlay_count = 0
+            wl_memoirs_count = 0
+            try:
+                from core.worldline import load_pending_diffs, load_worldline_overlay
+
+                _wl_ov = load_worldline_overlay(store, s["id"], s["active_branch"])
+                wl_overlay_count = len(_wl_ov.get("entries") or [])
+                wl_memoirs_count = len(_wl_ov.get("memoirs") or [])
+                wl_pending_diffs = load_pending_diffs(store, s["id"], s["active_branch"])
+            except Exception:
+                pass
 
             active_session_data = {
                 "id": s["id"],
@@ -1135,7 +1306,12 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                     "cached_tokens": sum(int((m.get("usage") or {}).get("cached_tokens") or 0) for m in messages if isinstance(m.get("usage"), dict)),
                     "miss_tokens": sum(int((m.get("usage") or {}).get("miss_tokens") or 0) for m in messages if isinstance(m.get("usage"), dict)),
                     "completion_tokens": sum(int((m.get("usage") or {}).get("completion_tokens") or 0) for m in messages if isinstance(m.get("usage"), dict)),
+                    "reasoning_tokens": sum(int((m.get("usage") or {}).get("reasoning_tokens") or 0) for m in messages if isinstance(m.get("usage"), dict)),
                 },
+                "role_usage_totals": s.get("role_usage_totals") or {},
+                "pending_worldline_diffs": wl_pending_diffs,
+                "worldline_overlay_count": wl_overlay_count,
+                "worldline_memoirs_count": wl_memoirs_count,
                 "latest_choices": head.get("choices") or [],
                 "tree_nodes": tree_nodes,
                 "updated_at": s.get("updated_at", ""),
@@ -1390,9 +1566,9 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            if path == "/api/ping":
-                self._send_json({"ok": True, "app": "agy-tavern", "version": APP_VERSION, "instance_id": INSTANCE_ID})
-                return
+            for _gd in GET_DISPATCHERS:
+                if _gd(self, path, parsed):
+                    return
 
             if path == "/api/agy_cli/status":
                 qs = parse_qs(parsed.query)
@@ -1436,17 +1612,6 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(agy_mgr.get_usage())
                 return
 
-            if path == "/api/companion/status":
-                is_local = self._is_loopback_client()
-                st = COMPANION.get_status(include_secrets=is_local)
-                st["is_local_client"] = is_local
-                self._send_json({"ok": True, "companion": st})
-                return
-
-            if path == "/api/update/check":
-                self._send_json(check_for_updates(timeout=8.0))
-                return
-
             if path == "/api/llm/inspect":
                 qs = parse_qs(parsed.query)
                 req_sid = str((qs.get("session_id") or [""])[0]).strip()
@@ -1462,126 +1627,6 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     if snap is None:
                         snap = _LAST_PROMPT_INSPECT.get("_latest")
                 self._send_json({"ok": True, "inspection": snap})
-                return
-
-            if path == "/api/time_sense/weather":
-                cfg = self.store.get_config()
-                ts_cfg = normalize_time_sense_config(cfg.get("time_sense"))
-                weather = None
-                if ts_cfg["mode"] == "realtime" and ts_cfg["weather_enabled"] and ts_cfg["city"]:
-                    weather = fetch_real_weather(ts_cfg["city"], timeout=5.0)
-                self._send_json(
-                    {
-                        "ok": True,
-                        "mode": ts_cfg["mode"],
-                        "city": ts_cfg["city"],
-                        "weather_enabled": ts_cfg["weather_enabled"],
-                        "weather": weather,
-                        "suggested_ambiance": (weather or {}).get("ambiance") if weather else None,
-                    }
-                )
-                return
-
-            if path == "/api/live":
-                is_local = self._is_loopback_client()
-                agy_mgr = AgyCliManager(self.store)
-                cli_allowed = self._is_agy_cli_allowed_for_client(agy_mgr)
-                scope_tag = "local" if is_local else ("lan_cli" if cli_allowed else "lan_nocli")
-                etag = f"{compute_data_etag(self.store)}-{scope_tag}"
-                if self.headers.get("If-None-Match") == etag:
-                    self._send_not_modified(etag)
-                    return
-                live_data = dict(build_state_payload(self.store))
-                if not cli_allowed:
-                    live_data["agy_cli"] = self._restricted_agy_cli_payload()
-                else:
-                    cli_copy = dict(live_data.get("agy_cli") or {})
-                    cli_copy["is_local_client"] = is_local
-                    cli_copy["lan_restricted"] = False
-                    live_data["agy_cli"] = cli_copy
-                self._send_json(live_data, etag=etag)
-                return
-
-            if path == "/api/pack/export":
-                qs = parse_qs(parsed.query)
-                sc_id = str((qs.get("scenario_id") or [""])[0]).strip()
-                if not sc_id:
-                    self._send_json({"error": "缺少 scenario_id 参数"}, 400)
-                    return
-                fname, zbytes = export_world_pack(self.store, sc_id)
-                disp = f"attachment; filename=\"worldpack.agypack.zip\"; filename*=UTF-8''{quote(fname)}"
-                self._send_bytes(zbytes, "application/zip", extra_headers={"Content-Disposition": disp})
-                return
-
-            if path == "/api/backup/export":
-                from core.backup import export_full_backup_zip
-
-                qs = parse_qs(parsed.query)
-                inc_sec = str((qs.get("include_secrets") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
-                fname, zbytes, _ = export_full_backup_zip(self.store, include_secrets=inc_sec)
-                disp = f"attachment; filename=\"agy_tavern_backup.zip\"; filename*=UTF-8''{quote(fname)}"
-                self._send_bytes(zbytes, "application/zip", extra_headers={"Content-Disposition": disp})
-                return
-
-            if path == "/api/character/export_png":
-                qs = parse_qs(parsed.query)
-                cid = str((qs.get("id") or [""])[0]).strip()
-                if not cid:
-                    self._send_json({"error": "缺少角色卡 id 参数"}, 400)
-                    return
-                fname, png_bytes = export_character_png(self.store, cid)
-                disp = f"attachment; filename=\"character_card.png\"; filename*=UTF-8''{quote(fname)}"
-                self._send_bytes(png_bytes, "image/png", extra_headers={"Content-Disposition": disp})
-                return
-
-            if path == "/api/session/export_info":
-                qs = parse_qs(parsed.query)
-                sid = str((qs.get("session_id") or [""])[0]).strip() or None
-                engine_mode = str(LLMApiManager(self.store).get_public_config().get("engine_mode") or "antigravity")
-                recover_raw = str((qs.get("recover_agy") or ["1"])[0]).strip().lower()
-                # Strictly isolate Antigravity transcript recovery to Antigravity mode only
-                recover_agy = (engine_mode != "api") and (recover_raw not in ("0", "false", "no"))
-                info = inspect_session_export(self.store, session_id=sid, recover_antigravity=recover_agy)
-                info["engine_mode"] = engine_mode
-                self._send_json(info)
-                return
-
-            if path == "/api/session/export":
-                qs = parse_qs(parsed.query)
-                fmt = str((qs.get("format") or ["html"])[0]).strip().lower()
-                sid = str((qs.get("session_id") or [""])[0]).strip() or None
-                engine_mode = str(LLMApiManager(self.store).get_public_config().get("engine_mode") or "antigravity")
-                recover_raw = str((qs.get("recover_agy") or ["1"])[0]).strip().lower()
-                include_player_raw = str((qs.get("include_player") or ["1"])[0]).strip().lower()
-                # Strictly isolate Antigravity transcript recovery to Antigravity mode only
-                recover_agy = (engine_mode != "api") and (recover_raw not in ("0", "false", "no"))
-                include_player = include_player_raw not in ("0", "false", "no")
-                if fmt in ("md", "markdown"):
-                    fname, content = export_session_markdown(
-                        self.store,
-                        session_id=sid,
-                        recover_antigravity=recover_agy,
-                        include_player_turns=include_player,
-                    )
-                    disp = f"attachment; filename=\"story.md\"; filename*=UTF-8''{quote(fname)}"
-                    self._send_bytes(
-                        content.encode("utf-8"),
-                        "text/markdown; charset=utf-8",
-                        extra_headers={"Content-Disposition": disp},
-                    )
-                else:
-                    fname, content = export_session_html(
-                        self.store,
-                        session_id=sid,
-                        recover_antigravity=recover_agy,
-                        include_player_turns=include_player,
-                    )
-                    disp = f"attachment; filename=\"story.html\"; filename*=UTF-8''{quote(fname)}"
-                    self._send_bytes(
-                        content.encode("utf-8"),
-                        "text/html; charset=utf-8",
-                        extra_headers={"Content-Disposition": disp},
-                    )
                 return
 
             if path == "/api/bg/info":
@@ -1629,141 +1674,6 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/voice_pack/online/download_status":
                 self._send_json(get_offline_download_status(self.store))
-                return
-
-            if path == "/api/character/get":
-                qs = parse_qs(parsed.query)
-                cid = str((qs.get("id") or [""])[0]).strip()
-                if not cid:
-                    raise ValueError("缺少角色卡 id")
-                card = self.store.get_character(cid)
-                self._send_json({"ok": True, "character": card})
-                return
-
-            # ---- v0.5.0 Lorebook Manager, Scenario/Tree & External Engine GET Routes ----
-            if path == "/api/lorebook/manager/overview":
-                qs = parse_qs(parsed.query)
-                sid = str((qs.get("session_id") or [""])[0]).strip() or None
-                self._send_json(get_lore_manager_overview(self.store, session_id=sid))
-                return
-
-            if path == "/api/lorebook/search":
-                qs = parse_qs(parsed.query)
-                q = str((qs.get("q") or qs.get("query") or [""])[0])
-                bid = str((qs.get("book_id") or [""])[0]).strip() or None
-                en_only = str((qs.get("enabled_only") or [""])[0]).strip().lower() in ("1", "true", "yes")
-                self._send_json(search_lore_entries(self.store, query=q, book_id=bid, enabled_only=en_only))
-                return
-
-            if path == "/api/lorebook/conflicts":
-                qs = parse_qs(parsed.query)
-                sid = str((qs.get("session_id") or [""])[0]).strip() or None
-                inc_emb = str((qs.get("include_embedded") or ["1"])[0]).strip().lower() not in ("0", "false", "no")
-                bids = [str(x).strip() for x in (qs.get("book_id") or []) if str(x).strip()] or None
-                self._send_json(
-                    analyze_lorebook_conflicts(
-                        self.store,
-                        book_ids=bids,
-                        include_embedded=inc_emb,
-                        session_id=sid,
-                    )
-                )
-                return
-
-            if path == "/api/novel/chapter":
-                from core.direct_read import load_single_novel_chapter
-
-                qs = parse_qs(parsed.query)
-                nid = str((qs.get("novel_id") or [""])[0]).strip()
-                raw_idx = str((qs.get("index") or ["1"])[0]).strip()
-                try:
-                    ch_idx = int(raw_idx) if raw_idx else 1
-                except ValueError:
-                    self._send_json({"error": "index 必须为正整数"}, 400)
-                    return
-                inc_toc = str((qs.get("include_toc") or ["0"])[0]).strip().lower() in ("1", "true", "yes")
-                try:
-                    data = load_single_novel_chapter(
-                        self.store.root,
-                        nid,
-                        ch_idx,
-                        include_toc=inc_toc,
-                    )
-                except ValueError as exc:
-                    self._send_json({"error": _sanitize_error_msg(exc)}, 400)
-                    return
-                except FileNotFoundError as exc:
-                    self._send_json({"error": _sanitize_error_msg(exc)}, 404)
-                    return
-                self._send_json({"ok": True, **data})
-                return
-
-            if path == "/api/novel/search":
-                from core.direct_read import search_novel_text
-
-                qs = parse_qs(parsed.query)
-                nid = str((qs.get("novel_id") or [""])[0]).strip()
-                q = str((qs.get("q") or [""])[0]).strip()
-                raw_lim = str((qs.get("limit") or ["40"])[0]).strip()
-                try:
-                    lim = int(raw_lim) if raw_lim else 40
-                except ValueError:
-                    lim = 40
-                try:
-                    data = search_novel_text(self.store.root, nid, q, limit=lim)
-                except ValueError as exc:
-                    self._send_json({"error": _sanitize_error_msg(exc)}, 400)
-                    return
-                except FileNotFoundError as exc:
-                    self._send_json({"error": _sanitize_error_msg(exc)}, 404)
-                    return
-                self._send_json({"ok": True, **data})
-                return
-
-            if path == "/api/novel/progress":
-                self._send_json({"ok": True, "progress": _load_reader_progress(self.store)})
-                return
-
-            if path == "/api/novel/reader_meta":
-                self._send_json({"ok": True, "meta": _load_reader_meta(self.store)})
-                return
-
-            if path.startswith("/api/novel/reader_cover/"):
-                nid = unquote(path[len("/api/novel/reader_cover/") :]).strip()
-                if not nid:
-                    self._send_json({"error": "Not found"}, 404)
-                    return
-                cdir = _reader_covers_dir(self.store)
-                found: tuple[Path, str] | None = None
-                for ext, mime in (
-                    (".png", "image/png"),
-                    (".jpg", "image/jpeg"),
-                    (".jpeg", "image/jpeg"),
-                    (".webp", "image/webp"),
-                    (".gif", "image/gif"),
-                    (".avif", "image/avif"),
-                ):
-                    try:
-                        cand = safe_id_path(cdir, nid, ext)
-                    except ValueError:
-                        self._send_json({"error": "Invalid novel_id"}, 400)
-                        return
-                    if cand.is_file():
-                        found = (cand, mime)
-                        break
-                if not found:
-                    self._send_json({"error": "Cover not found"}, 404)
-                    return
-                try:
-                    raw_cover = found[0].read_bytes()
-                except OSError:
-                    self._send_json({"error": "Cover not found"}, 404)
-                    return
-                self._send_bytes(
-                    raw_cover,
-                    found[1],
-                    extra_headers={"Cache-Control": "no-cache"},
-                )
                 return
 
             if path == "/api/scenario/detail":
@@ -2107,10 +2017,11 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
     def _handle_llm_chat_stream(self, body: dict[str, Any]) -> None:
         store = self.store
         mgr = LLMApiManager(store)
-        profile = mgr.get_active_profile(body.get("profile_id") or None)
-        if not profile.get("model"):
+        writer_profile = mgr.resolve_role_client("writer", override_profile_id=body.get("profile_id") or None)
+        if not writer_profile.get("model"):
             self._send_json({"error": "请先在「🔌 API 接入」中填写模型名称"}, 400)
             return
+        extractor_profile = mgr.resolve_role_client("extractor", fallback_profile=writer_profile)
 
         sess = store.get_session()
         as_swipe = bool(body.get("as_swipe", False))
@@ -2136,11 +2047,25 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 save_pending=True,
             )
 
-        ctx_turns = int(profile.get("context_turns", 16))
-        enable_meta = bool(profile.get("enable_meta_sync", True))
+        ctx_turns = int(writer_profile.get("context_turns", 16))
+        enable_meta = bool(writer_profile.get("enable_meta_sync", True))
+        _ext_role_cfg = (mgr.get_config().get("ai_roles") or {}).get("extractor") or {}
+        _ext_mode = str(_ext_role_cfg.get("mode") or "follow_writer").strip().lower()
+        _ext_explicit_split = _ext_role_cfg.get("async_split")
+        use_async_extractor = bool(
+            enable_meta
+            and mgr.is_role_enabled("extractor")
+            and (
+                (_ext_explicit_split is True)
+                or (
+                    _ext_explicit_split is not False
+                    and _ext_mode == "custom"
+                    and bool(str(_ext_role_cfg.get("profile_id") or "").strip())
+                )
+            )
+        )
         length_mode = str(body.get("length_mode") or "").strip().lower()
         guided_instruction = str(body.get("guided_instruction") or "").strip()[:800]
-        aux_profile = mgr.get_aux_profile(fallback_profile=profile)
         chain_now = store.get_branch_chain(sess)
 
         # Mirror prepare_turn's chunked eviction alignment (window_nodes = max(8, ctx_turns * 2), stride = 8)
@@ -2179,37 +2104,12 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                         "existing_summary": str(sess.get("memory_summary") or ""),
                         "persona_id": sess["persona_id"],
                         "character_id": sess["character_id"],
-                        "profile": dict(aux_profile),
+                        "profile": dict(extractor_profile),
                     }
 
         prep = store.prepare_turn(user_input, session_id=sess["id"], recent_turns=ctx_turns, as_swipe=as_swipe)
-        system_prompt, messages = build_chat_messages(
-            prep=prep,
-            user_input=user_input,
-            enable_meta_sync=enable_meta,
-            dice_check=dice_check,
-            as_swipe=as_swipe,
-            length_mode=length_mode,
-            guided_instruction=guided_instruction,
-        )
-        from core.llm_api import build_prompt_inspection
 
-        _pre_inspect = build_prompt_inspection(
-            system_prompt,
-            messages,
-            prep=prep,
-            usage_out=None,
-            guided_instruction=guided_instruction,
-            model=str(profile.get("model") or ""),
-        )
-        with _LAST_PROMPT_INSPECT_LOCK:
-            _LAST_PROMPT_INSPECT[sess["id"]] = _pre_inspect
-            _LAST_PROMPT_INSPECT["_latest"] = _pre_inspect
-        sent_user_api_content = (
-            messages[-1]["content"] if (messages and messages[-1]["role"] == "user") else user_input
-        )
-
-        # Start SSE response stream
+        # Start SSE response stream early so Director planning events stream before Writer begins
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -2218,9 +2118,68 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
 
         full_chunks: list[str] = []
         try:
-            self._send_sse_event({"type": "start", "model": profile.get("model"), "as_swipe": as_swipe})
+            self._send_sse_event({"type": "start", "model": writer_profile.get("model"), "as_swipe": as_swipe})
             if dice_check:
                 self._send_sse_event({"type": "dice", "check": dice_check})
+
+            director_outline = ""
+            if mgr.is_role_enabled("director"):
+                self._send_sse_event({"type": "director_status", "status": "planning"})
+                director_profile = mgr.resolve_role_client("director", fallback_profile=writer_profile)
+                try:
+                    outline, dir_usage, dir_err = generate_director_beat(director_profile, prep, user_input)
+                except Exception as dir_exc:
+                    outline, dir_usage, dir_err = "", {}, str(dir_exc)[:200]
+                if outline:
+                    director_outline = outline
+                    try:
+                        store.record_role_usage(
+                            sess["id"],
+                            "director",
+                            dir_usage if isinstance(dir_usage, dict) else {},
+                            profile_id=str(director_profile.get("id") or ""),
+                            model=str(director_profile.get("model") or (dir_usage or {}).get("model") or ""),
+                        )
+                    except Exception:
+                        pass
+                    self._send_sse_event({
+                        "type": "director_status",
+                        "status": "done",
+                        "outline_chars": len(outline),
+                    })
+                else:
+                    self._send_sse_event({
+                        "type": "director_status",
+                        "status": "skipped",
+                        "reason": dir_err or "empty",
+                    })
+
+            system_prompt, messages = build_chat_messages(
+                prep=prep,
+                user_input=user_input,
+                enable_meta_sync=False if use_async_extractor else enable_meta,
+                dice_check=dice_check,
+                as_swipe=as_swipe,
+                length_mode=length_mode,
+                guided_instruction=guided_instruction,
+                director_outline=director_outline,
+            )
+            from core.llm_api import build_prompt_inspection
+
+            _pre_inspect = build_prompt_inspection(
+                system_prompt,
+                messages,
+                prep=prep,
+                usage_out=None,
+                guided_instruction=guided_instruction,
+                model=str(writer_profile.get("model") or ""),
+            )
+            with _LAST_PROMPT_INSPECT_LOCK:
+                _LAST_PROMPT_INSPECT[sess["id"]] = _pre_inspect
+                _LAST_PROMPT_INSPECT["_latest"] = _pre_inspect
+            sent_user_api_content = (
+                messages[-1]["content"] if (messages and messages[-1]["role"] == "user") else user_input
+            )
 
             thinking_chars = 0
             in_meta = False
@@ -2246,7 +2205,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 })
 
             usage_out: dict[str, Any] = {}
-            for kind, delta in stream_llm_events(profile, system_prompt, messages, usage_out=usage_out):
+            for kind, delta in stream_llm_events(writer_profile, system_prompt, messages, usage_out=usage_out):
                 if kind == "thinking":
                     thinking_chars += len(delta)
                     self._send_sse_event({"type": "thinking", "text": delta})
@@ -2291,7 +2250,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 prep=prep,
                 usage_out=usage_out,
                 guided_instruction=guided_instruction,
-                model=str(profile.get("model") or ""),
+                model=str(writer_profile.get("model") or ""),
             )
             with _LAST_PROMPT_INSPECT_LOCK:
                 _LAST_PROMPT_INSPECT[sess["id"]] = _post_inspect
@@ -2301,57 +2260,6 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
 
                 raise RuntimeError(format_empty_response_reason(usage_out, thinking_chars=thinking_chars))
 
-            state_patch: dict[str, Any] = {}
-            for k in ("mood", "location", "time", "weather", "outfit", "inner_thought"):
-                if meta.get(k) not in (None, ""):
-                    state_patch[k] = str(meta[k])
-            if meta.get("affection_delta") not in (None, "", 0):
-                try:
-                    state_patch["affection_delta"] = int(meta["affection_delta"])
-                except (ValueError, TypeError):
-                    pass
-            if isinstance(meta.get("custom"), dict) and meta["custom"]:
-                state_patch["custom"] = {str(k): str(v) for k, v in meta["custom"].items()}
-            if meta.get("inventory_add"):
-                state_patch["inventory_add"] = meta["inventory_add"]
-            if meta.get("inventory_remove"):
-                state_patch["inventory_remove"] = meta["inventory_remove"]
-
-            def _as_str_list(val: Any) -> list[str] | None:
-                if isinstance(val, list):
-                    out = [str(x).strip() for x in val if str(x).strip()]
-                    return out or None
-                return None
-
-            choices_list = _as_str_list(meta.get("choices"))
-            need_choices = not choices_list
-            need_state = not any(meta.get(k) for k in ("title", "mood", "location", "time"))
-            if enable_meta and (need_choices or not meta):
-                fb_meta = generate_fallback_meta(
-                    profile=aux_profile,
-                    prose=prose,
-                    persona_name=prep["persona"].get("name", "主角"),
-                    character_name=prep["character"].get("name", ""),
-                    current_state=prep.get("current_state"),
-                    user_input=user_input,
-                    memory_summary=str(prep.get("memory_summary") or ""),
-                    need_state=need_state,
-                    need_choices=need_choices,
-                )
-                if fb_meta:
-                    if need_choices and fb_meta.get("choices"):
-                        choices_list = list(fb_meta["choices"])
-                        meta["choices"] = choices_list
-                    if need_state:
-                        if fb_meta.get("title") and not meta.get("title"):
-                            meta["title"] = fb_meta["title"]
-                        for k in ("mood", "location", "time"):
-                            if fb_meta.get(k) and k not in state_patch:
-                                state_patch[k] = str(fb_meta[k])
-                                meta[k] = str(fb_meta[k])
-                        if fb_meta.get("npcs") and not meta.get("npcs"):
-                            meta["npcs"] = list(fb_meta["npcs"])
-
             usage_for_save: dict[str, Any] | None = None
             if usage_out:
                 pt_val = int(usage_out.get("prompt_tokens") or 0)
@@ -2359,50 +2267,188 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 usage_out["miss_tokens"] = max(0, pt_val - ct_val)
                 if pt_val > 0:
                     usage_for_save = dict(usage_out)
-                    if profile.get("model"):
-                        usage_for_save["model"] = str(profile.get("model"))
+                    if writer_profile.get("model"):
+                        usage_for_save["model"] = str(writer_profile.get("model"))
 
-            clock_delta_val: int | None = None
-            if meta.get("clock_delta") not in (None, ""):
+            if use_async_extractor:
+                commit_res = store.commit_turn(
+                    user_input=user_input,
+                    assistant_reply=prose,
+                    state_patch=None,
+                    summary_update=None,
+                    facts_add=None,
+                    choices=None,
+                    check_result=dice_check,
+                    node_title=None,
+                    session_id=sess["id"],
+                    as_swipe=as_swipe,
+                    summary_only=False,
+                    prep=prep,
+                    user_api_content=sent_user_api_content,
+                    assistant_api_content=raw_full,
+                    usage=usage_for_save,
+                )
+                node_id = str(commit_res.get("node_id") or "")
+                branch_name = str(commit_res.get("branch") or sess.get("active_branch") or "main")
+                swipe_idx = int(commit_res.get("swipe_idx", commit_res.get("swipe_index", 0)))
+                gen_token = str(commit_res.get("generation_token") or "")
+                if usage_out or writer_profile.get("id") or writer_profile.get("model"):
+                    store.record_role_usage(
+                        sess["id"],
+                        "writer",
+                        usage_out or {},
+                        profile_id=str(writer_profile.get("id") or ""),
+                        model=str(writer_profile.get("model") or ""),
+                        node_id=node_id or None,
+                        swipe_idx=swipe_idx,
+                    )
+                store.mark_node_extract_status(
+                    sess["id"],
+                    expected_node_id=node_id,
+                    expected_swipe_idx=swipe_idx,
+                    expected_generation_token=gen_token,
+                    status="pending",
+                )
+                ext_rec = _launch_async_extractor_task(
+                    store,
+                    mgr,
+                    session_id=sess["id"],
+                    branch=branch_name,
+                    node_id=node_id,
+                    swipe_idx=swipe_idx,
+                    generation_token=gen_token,
+                    prep=prep,
+                    user_input=user_input,
+                    assistant_reply=prose,
+                    writer_profile=writer_profile,
+                    extractor_profile=extractor_profile,
+                )
+                self._send_sse_event({
+                    "type": "done",
+                    "result": commit_res,
+                    "prose": prose,
+                    "meta": {},
+                    "usage": usage_out,
+                    "extracting": True,
+                    "extractor_task_id": ext_rec.task_id,
+                    "node_id": node_id,
+                    "generation_token": gen_token,
+                })
+            else:
+                state_patch: dict[str, Any] = {}
+                for k in ("mood", "location", "time", "weather", "outfit", "inner_thought"):
+                    if meta.get(k) not in (None, ""):
+                        state_patch[k] = str(meta[k])
+                if meta.get("affection_delta") not in (None, "", 0):
+                    try:
+                        state_patch["affection_delta"] = int(meta["affection_delta"])
+                    except (ValueError, TypeError):
+                        pass
+                if isinstance(meta.get("custom"), dict) and meta["custom"]:
+                    state_patch["custom"] = {str(k): str(v) for k, v in meta["custom"].items()}
+                if meta.get("inventory_add"):
+                    state_patch["inventory_add"] = meta["inventory_add"]
+                if meta.get("inventory_remove"):
+                    state_patch["inventory_remove"] = meta["inventory_remove"]
+
+                def _as_str_list(val: Any) -> list[str] | None:
+                    if isinstance(val, list):
+                        out = [str(x).strip() for x in val if str(x).strip()]
+                        return out or None
+                    return None
+
+                choices_list = _as_str_list(meta.get("choices"))
+                need_choices = not choices_list
+                need_state = not any(meta.get(k) for k in ("title", "mood", "location", "time"))
+                if enable_meta and (need_choices or not meta):
+                    fb_meta = generate_fallback_meta(
+                        profile=extractor_profile,
+                        prose=prose,
+                        persona_name=prep["persona"].get("name", "主角"),
+                        character_name=prep["character"].get("name", ""),
+                        current_state=prep.get("current_state"),
+                        user_input=user_input,
+                        memory_summary=str(prep.get("memory_summary") or ""),
+                        need_state=need_state,
+                        need_choices=need_choices,
+                    )
+                    if fb_meta:
+                        if need_choices and fb_meta.get("choices"):
+                            choices_list = list(fb_meta["choices"])
+                            meta["choices"] = choices_list
+                        if need_state:
+                            if fb_meta.get("title") and not meta.get("title"):
+                                meta["title"] = fb_meta["title"]
+                            for k in ("mood", "location", "time"):
+                                if fb_meta.get(k) and k not in state_patch:
+                                    state_patch[k] = str(fb_meta[k])
+                                    meta[k] = str(fb_meta[k])
+                            if fb_meta.get("npcs") and not meta.get("npcs"):
+                                meta["npcs"] = list(fb_meta["npcs"])
+
+                clock_delta_val: int | None = None
+                if meta.get("clock_delta") not in (None, ""):
+                    try:
+                        clock_delta_val = int(meta["clock_delta"])
+                    except (ValueError, TypeError):
+                        clock_delta_val = None
+
+                commit_res = store.commit_turn(
+                    user_input=user_input,
+                    assistant_reply=prose,
+                    state_patch=state_patch or None,
+                    summary_update=str(meta.get("summary") or "").strip() or None,
+                    facts_add=_as_str_list(meta.get("facts")),
+                    choices=choices_list,
+                    check_result=dice_check,
+                    node_title=str(meta.get("title") or "").strip() or None,
+                    npcs_spec=_as_str_list(meta.get("npcs")),
+                    remove_npcs=_as_str_list(meta.get("remove_npcs")),
+                    companions_spec=_as_str_list(meta.get("companions")),
+                    marry_spec=_as_str_list(meta.get("marry")),
+                    children_spec=_as_str_list(meta.get("children")),
+                    char_aff_spec=_as_str_list(meta.get("char_aff")),
+                    player_info=_as_str_list(meta.get("player_info")),
+                    player_abilities=_as_str_list(meta.get("player_abilities")),
+                    act_next=bool(meta.get("act_next", False)),
+                    clock_delta=clock_delta_val,
+                    session_id=sess["id"],
+                    as_swipe=as_swipe,
+                    summary_only=False,
+                    prep=prep,
+                    user_api_content=sent_user_api_content,
+                    assistant_api_content=raw_full,
+                    usage=usage_for_save,
+                )
+                if usage_out or writer_profile.get("id") or writer_profile.get("model"):
+                    store.record_role_usage(
+                        sess["id"],
+                        "writer",
+                        usage_out or {},
+                        profile_id=str(writer_profile.get("id") or ""),
+                        model=str(writer_profile.get("model") or ""),
+                        node_id=str(commit_res.get("node_id") or "") or None,
+                        swipe_idx=int(commit_res.get("swipe_idx", commit_res.get("swipe_index", 0))),
+                    )
+                self._send_sse_event({
+                    "type": "done",
+                    "result": commit_res,
+                    "prose": prose,
+                    "meta": meta,
+                    "usage": usage_out,
+                })
+
+            if not as_swipe:
                 try:
-                    clock_delta_val = int(meta["clock_delta"])
-                except (ValueError, TypeError):
-                    clock_delta_val = None
-
-            commit_res = store.commit_turn(
-                user_input=user_input,
-                assistant_reply=prose,
-                state_patch=state_patch or None,
-                summary_update=str(meta.get("summary") or "").strip() or None,
-                facts_add=_as_str_list(meta.get("facts")),
-                choices=choices_list,
-                check_result=dice_check,
-                node_title=str(meta.get("title") or "").strip() or None,
-                npcs_spec=_as_str_list(meta.get("npcs")),
-                remove_npcs=_as_str_list(meta.get("remove_npcs")),
-                companions_spec=_as_str_list(meta.get("companions")),
-                marry_spec=_as_str_list(meta.get("marry")),
-                children_spec=_as_str_list(meta.get("children")),
-                char_aff_spec=_as_str_list(meta.get("char_aff")),
-                player_info=_as_str_list(meta.get("player_info")),
-                player_abilities=_as_str_list(meta.get("player_abilities")),
-                act_next=bool(meta.get("act_next", False)),
-                clock_delta=clock_delta_val,
-                session_id=sess["id"],
-                as_swipe=as_swipe,
-                summary_only=False,
-                prep=prep,
-                user_api_content=sent_user_api_content,
-                assistant_api_content=raw_full,
-                usage=usage_for_save,
-            )
-            self._send_sse_event({
-                "type": "done",
-                "result": commit_res,
-                "prose": prose,
-                "meta": meta,
-                "usage": usage_out,
-            })
+                    _wl_floor = int((commit_res or {}).get("floor") or 0)
+                    _wl_branch = str((commit_res or {}).get("branch") or sess.get("active_branch") or "main")
+                    store.maybe_trigger_worldline_diff_check(
+                        sess["id"],
+                        branch_id=_wl_branch,
+                        current_floor=_wl_floor,
+                    )
+                except Exception:
+                    pass
 
             if pending_overflow:
                 ov = pending_overflow
@@ -2451,6 +2497,15 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                                 fail_map = fresh.get("auto_summary_failures")
                                 if isinstance(fail_map, dict):
                                     fail_map.pop(str(ov_floor), None)
+                                ov_usage = st_out.get("usage")
+                                if isinstance(ov_usage, dict) and ov_usage:
+                                    store._record_role_usage_unlocked(
+                                        fresh,
+                                        "extractor",
+                                        ov_usage,
+                                        profile_id=str((ov.get("profile") or {}).get("id") or ""),
+                                        model=str((ov.get("profile") or {}).get("model") or ov_usage.get("model") or ""),
+                                    )
                                 store.save_session(fresh)
                             else:
                                 # Do NOT advance last_auto_summary_floor on failure; cap retries to 2 per range
@@ -3031,7 +3086,8 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
     def _handle_llm_agent_stream(self, body: dict[str, Any]) -> None:
         store = self.store
         mgr = LLMApiManager(store)
-        profile = mgr.get_active_profile(body.get("profile_id") or None)
+        req_pid = str(body.get("profile_id") or "").strip()
+        profile = mgr.get_active_profile(req_pid) if req_pid else mgr.resolve_role_client("copilot")
         if not profile.get("model"):
             self._send_json({"error": "请先在「🔌 API 接入」中填写模型名称与密钥"}, 400)
             return
@@ -3043,6 +3099,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
         if not message and attachments:
             message = "请查看我上传的文件或图片，并告诉我需要如何处理。"
         history = body.get("history") if isinstance(body.get("history"), list) else []
+        usage_out: dict[str, Any] = {}
         self._begin_sse_response()
         try:
             for ev in run_tavern_agent_stream(
@@ -3052,6 +3109,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 user_message=message,
                 max_steps=min(8, max(1, int(body.get("max_steps", 6)))),
                 attachments=attachments,
+                usage_out=usage_out,
             ):
                 self._send_sse_event(ev)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -3061,6 +3119,20 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 self._send_sse_event({"type": "error", "error": _sanitize_error_msg(exc)})
             except OSError:
                 pass
+        finally:
+            if usage_out:
+                try:
+                    active_sid = str(store.get_config().get("active_session") or "").strip()
+                    if active_sid:
+                        store.record_role_usage(
+                            active_sid,
+                            "copilot",
+                            usage_out,
+                            profile_id=str(profile.get("id") or ""),
+                            model=str(profile.get("model") or usage_out.get("model") or ""),
+                        )
+                except Exception:
+                    pass
 
     def do_POST(self) -> None:
         global LAN_PIN_CODE, LAN_AUTH_TOKEN
@@ -3075,82 +3147,17 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
         try:
             store = self.store
             ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-            if path == "/api/lan/auth":
-                client_ip = str((self.client_address or ("", 0))[0] or "unknown")
-                locked_sec = _lan_auth_check_rate_limit(client_ip)
-                if locked_sec > 0:
-                    msg = f"尝试次数过多，请 {locked_sec} 秒后再试"
-                    if ctype == "application/json":
-                        self._send_json({"ok": False, "error": msg, "retry_after": locked_sec}, 429)
-                    else:
-                        self._send_bytes(_lan_pin_login_html(msg), "text/html; charset=utf-8", status=429)
+            for _pd in PRE_AUTH_RAW_POST_DISPATCHERS:
+                if _pd(self, path, parsed, ctype):
                     return
-                raw = self._read_raw_body(4096, label="PIN验证")
-                pin_val = ""
-                if ctype == "application/json":
-                    try:
-                        pin_val = str(json.loads(raw.decode("utf-8")).get("pin") or "").strip()
-                    except Exception:
-                        pin_val = ""
-                else:
-                    qs_form = parse_qs(raw.decode("utf-8", errors="replace"))
-                    pin_val = str((qs_form.get("pin") or [""])[0]).strip()
-                pin_ok = bool(
-                    (LAN_MODE_ENABLED and LAN_PIN_CODE and secrets.compare_digest(pin_val, LAN_PIN_CODE))
-                    or COMPANION.verify_pin(pin_val)
-                )
-                if pin_ok:
-                    _lan_auth_clear_failure(client_ip)
-                    auth_tok = COMPANION.auth_token or LAN_AUTH_TOKEN
-                    if ctype == "application/json":
-                        self._send_bytes(
-                            json.dumps({"ok": True}).encode("utf-8"),
-                            "application/json; charset=utf-8",
-                            extra_headers={"Set-Cookie": f"agy_lan_token={auth_tok}; Path=/; HttpOnly; SameSite=Lax"},
-                        )
-                    else:
-                        self.send_response(302)
-                        self.send_header("Location", "/m")
-                        self.send_header("Set-Cookie", f"agy_lan_token={auth_tok}; Path=/; HttpOnly; SameSite=Lax")
-                        self.end_headers()
-                else:
-                    lock_now = _lan_auth_record_failure(client_ip)
-                    err_txt = f"口令错误次数过多，已锁定 {lock_now} 秒" if lock_now else "口令错误，请核对电脑端显示的 6 位 PIN"
-                    status_code = 429 if lock_now else 401
-                    if ctype == "application/json":
-                        self._send_json({"ok": False, "error": err_txt}, status_code)
-                    else:
-                        self._send_bytes(_lan_pin_login_html(err_txt), "text/html; charset=utf-8", status=status_code)
-                return
 
             if _is_companion_active() and not self._is_lan_authenticated():
                 self._send_json({"error": "需要局域网 PIN 口令验证", "lan_auth_required": True}, 401)
                 return
 
-            if path == "/api/backup/restore":
-                if not self._is_loopback_client():
-                    self._send_json({"error": "为保护宿主机安全，恢复备份仅允许电脑本机操作"}, 403)
+            for _rd in RAW_POST_DISPATCHERS:
+                if _rd(self, path, parsed, ctype):
                     return
-                from core.backup import MAX_BACKUP_RESTORE_BYTES, restore_full_backup_zip
-
-                qs = parse_qs(parsed.query)
-                restore_sec = str((qs.get("restore_secrets") or ["1"])[0]).strip().lower() not in ("0", "false", "no")
-                raw_bytes = self._read_raw_body(MAX_BACKUP_RESTORE_BYTES, label="全量备份包")
-                res = restore_full_backup_zip(store, raw_bytes, restore_secrets=restore_sec)
-                with _LIVE_PAYLOAD_CACHE_LOCK:
-                    _LIVE_PAYLOAD_CACHE.clear()
-                self._send_json(res)
-                return
-
-            if path == "/api/import/novel" and ctype != "application/json":
-                qs = parse_qs(parsed.query)
-                raw_name = (qs.get("filename") or [None])[0] or self.headers.get("X-Filename") or "novel.txt"
-                filename = unquote(str(raw_name)).strip() or "novel.txt"
-                raw_bytes = self._read_raw_body(MAX_NOVEL_UPLOAD_BYTES, label="小说 TXT 文件")
-                nw = NovelWorkshop(store.root)
-                manifest = nw.import_novel_bytes(filename, raw_bytes)
-                self._send_json({"ok": True, "novel": manifest})
-                return
 
             if path == "/api/bg/upload" and ctype != "application/json":
                 raw_bytes = self._read_raw_body(MAX_BG_UPLOAD_BYTES, label="背景图片")
@@ -3158,33 +3165,11 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, **info})
                 return
 
-            if path == "/api/novel/reader_cover" and ctype != "application/json":
-                qs = parse_qs(parsed.query)
-                nid = unquote(str((qs.get("novel_id") or [""])[0])).strip()
-                raw_bytes = self._read_raw_body(5 * 1024 * 1024, label="小说封面图片")
-                meta = _save_reader_cover_bytes(store, nid, raw_bytes)
-                self._send_json({"ok": True, "meta": meta})
-                return
-
             body = self._read_json_body()
 
-            if path == "/api/update/apply":
-                if not self._is_loopback_client():
-                    self._send_json({"error": "为保护宿主机安全，版本更新仅允许电脑本机操作"}, 403)
+            for _pd2 in POST_DISPATCHERS:
+                if _pd2(self, path, parsed, body):
                     return
-                # Ignore untrusted client-supplied arbitrary URLs unless strictly verified against official repo
-                prefer_git = bool(body.get("prefer_git", False))
-                res = apply_hot_update(ROOT, download_url=None, prefer_git=prefer_git)
-                self._send_json(res, status=200 if res.get("ok") else 500)
-                return
-
-            if path == "/api/time_sense/config":
-                cfg = store.get_config()
-                ts_cfg = normalize_time_sense_config(body)
-                cfg["time_sense"] = ts_cfg
-                store.save_config(cfg)
-                self._send_json({"ok": True, "time_sense": ts_cfg})
-                return
 
             if path == "/api/avatar/auto_fetch":
                 ttype = str(body.get("target_type") or "character").strip()
@@ -3628,24 +3613,6 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(res)
                 return
 
-            if path == "/api/mode":
-                enabled = bool(body.get("tavern_mode"))
-                cfg = store.get_config()
-                active_sid = cfg.get("active_session")
-                bound_cid = None
-                if active_sid:
-                    try:
-                        s = store.get_session(session_id=active_sid)
-                        bound_cid = s.get("bound_conv_id")
-                    except Exception:
-                        bound_cid = None
-                if bound_cid:
-                    store.set_binding(conv_id=bound_cid, session_id=active_sid, tavern_mode=enabled)
-                else:
-                    store.set_binding(conv_id=None, session_id=active_sid, tavern_mode=enabled)
-                self._send_json({"ok": True, "bound_conv_id": bound_cid, "tavern_mode": enabled})
-                return
-
             if path == "/api/session/start":
                 raw_lores = body.get("lorebook_ids") if "lorebook_ids" in body else None
                 raw_cast = body.get("cast_ids") if "cast_ids" in body else None
@@ -3697,12 +3664,6 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     session_id=str(body.get("session_id") or "").strip() or None,
                 )
                 self._send_json({"ok": True, **res})
-                return
-
-            if path == "/api/inspector/layout":
-                act = str(body.get("action") or "replace").strip().lower()
-                layout = store.mutate_inspector_layout(act, body)
-                self._send_json({"ok": True, "inspector_layout": layout})
                 return
 
             if path == "/api/session/author_note":
@@ -3897,72 +3858,6 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, **res})
                 return
 
-            if path == "/api/import/card":
-                filename = str(body.get("filename") or "card.json")
-                data_b64 = str(body["data_base64"])
-                raw_bytes = base64.b64decode(data_b64)
-                suffix = Path(filename).suffix.lower() or ".json"
-                with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                    tmp.write(raw_bytes)
-                    tmp_path = Path(tmp.name)
-                try:
-                    card = store.import_character(tmp_path)
-                finally:
-                    tmp_path.unlink(missing_ok=True)
-                self._send_json({"ok": True, "card": {"id": card["id"], "name": card["name"]}, "era_sanitized": card.get("era_sanitized")})
-                return
-
-            if path == "/api/import/lore":
-                filename = str(body.get("filename") or "lore.json")
-                data_b64 = str(body["data_base64"])
-                raw_bytes = base64.b64decode(data_b64)
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".json") as tmp:
-                    tmp.write(raw_bytes)
-                    tmp_path = Path(tmp.name)
-                try:
-                    book = store.import_lorebook(tmp_path, book_id=Path(filename).stem)
-                finally:
-                    tmp_path.unlink(missing_ok=True)
-                self._send_json({"ok": True, "lorebook": {"id": book["id"], "name": book["name"]}})
-                return
-
-            if path == "/api/import/novel":
-                filename = str(body.get("filename") or "novel.txt")
-                raw_bytes = base64.b64decode(str(body["data_base64"]))
-                nw = NovelWorkshop(store.root)
-                manifest = nw.import_novel_bytes(filename, raw_bytes)
-                self._send_json({"ok": True, "novel": manifest})
-                return
-
-            if path == "/api/pack/inspect":
-                raw_bytes = base64.b64decode(str(body["data_base64"]))
-                preview = inspect_world_pack(store, raw_bytes)
-                self._send_json({"ok": True, "preview": preview})
-                return
-
-            if path == "/api/pack/import":
-                raw_bytes = base64.b64decode(str(body["data_base64"]))
-                policy = str(body.get("conflict_policy") or "skip")
-                report = import_world_pack(store, raw_bytes, conflict_policy=policy)
-                self._send_json({"ok": True, "report": report})
-                return
-
-            if path == "/api/character/export_png":
-                cid = str(body.get("id") or "").strip()
-                if not cid:
-                    raise ValueError("缺少角色卡 id")
-                cover_b64 = str(body.get("cover_base64") or "").strip()
-                custom_png = base64.b64decode(cover_b64) if cover_b64 else None
-                fname, png_bytes = export_character_png(store, cid, custom_png_bytes=custom_png)
-                self._send_json(
-                    {
-                        "ok": True,
-                        "filename": fname,
-                        "data_base64": base64.b64encode(png_bytes).decode("ascii"),
-                    }
-                )
-                return
-
             if path == "/api/bg/upload":
                 raw_b64 = str(body.get("data_base64") or "").strip()
                 if raw_b64.startswith("data:"):
@@ -4019,501 +3914,6 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, **res})
                 return
 
-            if path == "/api/novel/prepare_distill":
-                nw = NovelWorkshop(store.root)
-                res = nw.prepare_distill_bundle(
-                    novel_id=str(body["novel_id"]),
-                    start_ch=int(body.get("start_ch", 1)),
-                    end_ch=int(body.get("end_ch", 20)),
-                    mode=str(body.get("mode") or "create"),
-                    player_role=str(body.get("player_role") or ""),
-                    extra_note=str(body.get("extra_note") or ""),
-                )
-                self._send_json({"ok": True, **res})
-                return
-
-            if path == "/api/novel/delete":
-                nid = str(body["novel_id"])
-                nw = NovelWorkshop(store.root)
-                nw.delete_novel(nid)
-                _cleanup_reader_novel_records(store, nid)
-                self._send_json({"ok": True})
-                return
-
-            if path == "/api/novel/reader_meta":
-                nid = str(body.get("novel_id") or "").strip()
-                ct = body.get("custom_title") if "custom_title" in body else None
-                clear_cov = bool(body.get("clear_cover", False))
-                meta = _update_reader_meta(store, nid, custom_title=ct, clear_cover=clear_cov)
-                self._send_json({"ok": True, "meta": meta})
-                return
-
-            if path == "/api/novel/reader_cover":
-                nid = str(body.get("novel_id") or "").strip()
-                img_url = str(body.get("image_url") or "").strip()
-                if img_url:
-                    fb_url = str(body.get("fallback_url") or "").strip()
-                    try:
-                        raw_bytes, _ = fetch_remote_image_for_proxy(img_url, fallback_url=fb_url)
-                    except Exception:
-                        if fb_url and fb_url != img_url:
-                            raw_bytes, _ = fetch_remote_image_for_proxy(fb_url)
-                        else:
-                            raise
-                else:
-                    raw_b64 = str(body.get("data_base64") or "").strip()
-                    if raw_b64.startswith("data:"):
-                        raw_b64 = raw_b64.split(",", 1)[-1]
-                    raw_bytes = base64.b64decode(raw_b64) if raw_b64 else b""
-                meta = _save_reader_cover_bytes(store, nid, raw_bytes)
-                self._send_json({"ok": True, "meta": meta})
-                return
-
-            if path == "/api/novel/progress":
-                nid = str(body.get("novel_id") or "").strip()
-                ch_idx = int(body.get("chapter_index") or 1)
-                ratio = float(body.get("scroll_ratio") or 0.0)
-                prog = _save_reader_progress_entry(store, nid, ch_idx, ratio)
-                self._send_json({"ok": True, "progress": prog})
-                return
-
-            if path == "/api/novel/direct_read_create":
-                from core.direct_read import create_direct_read_world
-
-                res = create_direct_read_world(
-                    store,
-                    novel_id=str(body.get("novel_id") or "").strip(),
-                    target_chars_per_act=int(body.get("target_chars_per_act") or 12000),
-                    player_role=str(body.get("player_role") or ""),
-                    protagonist_name=str(body.get("protagonist_name") or ""),
-                    start_chapter=int(body.get("start_chapter") or 1),
-                    auto_start=bool(body.get("auto_start", False)),
-                    extra_note=str(body.get("extra_note") or ""),
-                    use_light_llm=bool(body.get("use_light_llm", False)),
-                    profile_id=str(body.get("profile_id") or "").strip() or None,
-                    build_agy_prompt=bool(body.get("build_agy_prompt", False)),
-                )
-                self._send_json({"ok": True, **res})
-                return
-
-            if path == "/api/ai/quick_generate":
-                from core.quick_gen import (
-                    build_agy_quick_gen_prompt,
-                    generate_ip_character,
-                    generate_ip_scenario,
-                )
-
-                kind = str(body.get("kind") or "scenario").strip().lower()
-                prompt_text = str(body.get("prompt") or "").strip()
-                auto_start = bool(body.get("auto_start", False))
-                if bool(body.get("build_agy_prompt", False)):
-                    if not prompt_text:
-                        self._send_json({"error": "请先输入一句话设定或知名 IP 名称"}, 400)
-                        return
-                    self._send_json(
-                        {
-                            "ok": True,
-                            "mode": "agy_prompt",
-                            "kind": kind,
-                            "agy_prompt": build_agy_quick_gen_prompt(kind, prompt_text, auto_start=auto_start),
-                        }
-                    )
-                    return
-                profile_id = str(body.get("profile_id") or "").strip() or None
-                if kind == "character":
-                    res = generate_ip_character(store, prompt_text, profile_id=profile_id, auto_start=auto_start)
-                else:
-                    res = generate_ip_scenario(store, prompt_text, profile_id=profile_id, auto_start=auto_start)
-                self._send_json(res)
-                return
-
-            if path == "/api/novel/micro_distill_act":
-                from core.direct_read import micro_distill_act
-
-                res = micro_distill_act(
-                    store,
-                    session_id=str(body.get("session_id") or "").strip() or None,
-                    act_id=str(body.get("act_id") or "").strip(),
-                    profile_id=str(body.get("profile_id") or "").strip(),
-                    force=bool(body.get("force", False)),
-                )
-                self._send_json(res)
-                return
-
-            if path == "/api/session/archive_dossier":
-                from core.direct_read import archive_early_floors_to_dossier
-
-                res = archive_early_floors_to_dossier(
-                    store,
-                    session_id=str(body.get("session_id") or "").strip() or None,
-                    keep_recent=int(body.get("keep_recent") or 40),
-                    dossier_title=str(body.get("dossier_title") or ""),
-                )
-                self._send_json({"ok": True, **res})
-                return
-
-            if path == "/api/character/save":
-                raw_payload = dict(body or {})
-                cid_in = str(raw_payload.get("id") or "").strip() or None
-                if cid_in:
-                    try:
-                        existing_card = store.get_character(cid_in)
-                        for keep_key in (
-                            "character_book",
-                            "regex_scripts",
-                            "initial_state",
-                            "codex_schema",
-                            "initial_choices",
-                            "era_sanitized",
-                            "genre",
-                        ):
-                            if keep_key not in raw_payload and keep_key in existing_card:
-                                raw_payload[keep_key] = existing_card[keep_key]
-                    except Exception:
-                        pass
-                card = normalize_character_card(raw_payload, card_id=cid_in)
-                with store._store_lock():
-                    store._write_json(safe_id_path(store.chars_dir, card["id"], ".json"), card)
-                self._send_json({"ok": True, "id": card["id"], "card": {"id": card["id"], "name": card["name"]}})
-                return
-
-            if path == "/api/character/delete":
-                ok = store.delete_character(str(body["id"]))
-                self._send_json({"ok": ok})
-                return
-
-            if path == "/api/lorebook/delete":
-                ok = store.delete_lorebook(str(body["book_id"]))
-                self._send_json({"ok": ok})
-                return
-
-            if path == "/api/lorebook/delete_entry":
-                ok = store.delete_lore_entry(str(body["book_id"]), str(body["uid"]))
-                self._send_json({"ok": ok})
-                return
-
-            if path == "/api/lorebook/batch_toggle":
-                res = batch_toggle_lorebook(
-                    store,
-                    book_id=str(body["book_id"]),
-                    enabled=bool(body["enabled"]),
-                )
-                self._send_json(res)
-                return
-
-            if path == "/api/lorebook/search":
-                res = search_lore_entries(
-                    store,
-                    query=str(body.get("query") or body.get("q") or ""),
-                    book_id=body.get("book_id") or None,
-                    enabled_only=bool(body.get("enabled_only", False)),
-                )
-                self._send_json(res)
-                return
-
-            if path == "/api/lorebook/conflicts":
-                res = analyze_lorebook_conflicts(
-                    store,
-                    book_ids=body.get("book_ids") or None,
-                    include_embedded=bool(body.get("include_embedded", True)),
-                    session_id=body.get("session_id") or None,
-                )
-                self._send_json(res)
-                return
-
-            if path == "/api/lorebook/extract_embedded":
-                res = extract_embedded_character_book(
-                    store,
-                    char_id=str(body["char_id"]),
-                    new_book_id=body.get("new_book_id") or None,
-                    new_book_name=body.get("new_book_name") or None,
-                    disable_embedded=bool(body.get("disable_embedded", True)),
-                    clear_embedded=bool(body.get("clear_embedded", False)),
-                    mount_to_session=bool(body.get("mount_to_session", True)),
-                    session_id=body.get("session_id") or None,
-                )
-                self._send_json(res)
-                return
-
-            if path == "/api/preset/save":
-                pr = store.save_preset(body)
-                self._send_json({"ok": True, "preset": pr})
-                return
-
-            if path == "/api/preset/import_st":
-                from core.models import parse_st_preset_json
-
-                raw_json = body.get("raw")
-                if isinstance(raw_json, str):
-                    raw_json = json.loads(raw_json)
-                if not isinstance(raw_json, dict):
-                    self._send_json({"error": "请上传合法的 SillyTavern 预设 JSON 文件"}, 400)
-                    return
-                fallback_name = str(body.get("filename") or "Imported ST Preset").strip()
-                parsed_pr = parse_st_preset_json(raw_json, fallback_name=fallback_name)
-                saved_pr = store.save_preset(parsed_pr)
-                sampling_applied = False
-                if bool(body.get("apply_sampling", False)) and isinstance(parsed_pr.get("sampling"), dict):
-                    mgr = LLMApiManager(store)
-                    try:
-                        cur_prof = mgr.get_active_profile()
-                        if cur_prof and cur_prof.get("id"):
-                            upd_prof = dict(cur_prof)
-                            for sk in ("temperature", "top_p", "min_p", "frequency_penalty", "presence_penalty"):
-                                if sk in parsed_pr["sampling"]:
-                                    upd_prof[sk] = parsed_pr["sampling"][sk]
-                            mgr.save_profile(upd_prof, activate=False)
-                            sampling_applied = True
-                    except Exception:
-                        sampling_applied = False
-                self._send_json(
-                    {
-                        "ok": True,
-                        "preset": saved_pr,
-                        "sampling": parsed_pr.get("sampling") or {},
-                        "regex_count": len(parsed_pr.get("regex_scripts") or []),
-                        "sampling_applied": sampling_applied,
-                    }
-                )
-                return
-
-            if path == "/api/preset/delete":
-                ok = store.delete_preset(str(body["id"]))
-                self._send_json({"ok": ok})
-                return
-
-            if path == "/api/lorebook/toggle":
-                book_id = str(body["book_id"])
-                uid = str(body["uid"])
-                enabled = bool(body["enabled"])
-                with store._store_lock():
-                    book = store.get_lorebook(book_id)
-                    for e in book.get("entries", []):
-                        if str(e.get("uid")) == uid:
-                            e["enabled"] = enabled
-                    store._write_json(safe_id_path(store.lore_dir, book_id, ".json"), book)
-                self._send_json({"ok": True})
-                return
-
-            if path == "/api/config/lore_preload":
-                scope = str(body.get("scope") or "global").strip().lower()
-                raw_val = body.get("preload_all_lore")
-                with store._store_lock():
-                    if scope == "session":
-                        cfg = store.get_config()
-                        if not cfg.get("active_session"):
-                            raise ValueError("当前没有激活的存档，无法设置单存档覆写")
-                        s = store.get_session()
-                        if raw_val is None or raw_val == "" or raw_val == "inherit":
-                            s.pop("preload_all_lore", None)
-                            saved_val = None
-                        else:
-                            saved_val = bool(raw_val)
-                            s["preload_all_lore"] = saved_val
-                        store.save_session(s)
-                        self._send_json({"ok": True, "scope": "session", "preload_all_lore": saved_val})
-                    else:
-                        cfg = store.get_config()
-                        saved_val = bool(raw_val)
-                        cfg["preload_all_lore"] = saved_val
-                        store.save_config(cfg)
-                        self._send_json({"ok": True, "scope": "global", "preload_all_lore": saved_val})
-                return
-
-            if path == "/api/config/lore_budget":
-                raw_b = int(body.get("lore_budget_chars") or 12000)
-                clamped_b = max(2000, min(40000, raw_b))
-                with store._store_lock():
-                    cfg = store.get_config()
-                    cfg["lore_budget_chars"] = clamped_b
-                    store.save_config(cfg)
-                self._send_json({"ok": True, "lore_budget_chars": clamped_b})
-                return
-
-            if path == "/api/lorebook/create":
-                res = create_lorebook(
-                    store,
-                    name=str(body.get("name") or ""),
-                    description=str(body.get("description") or ""),
-                    mount_to_session=bool(body.get("mount_to_session", False)),
-                    session_id=str(body.get("session_id") or "").strip() or None,
-                )
-                self._send_json(res)
-                return
-
-            if path == "/api/lorebook/rename":
-                res = rename_lorebook(
-                    store,
-                    str(body.get("book_id") or ""),
-                    name=str(body.get("name") or ""),
-                    description=body.get("description") if "description" in body else None,
-                )
-                self._send_json(res)
-                return
-
-            if path == "/api/lorebook/update_entry":
-                res = update_lore_entry(
-                    store,
-                    str(body.get("book_id") or ""),
-                    str(body.get("uid") or ""),
-                    body,
-                )
-                self._send_json(res)
-                return
-
-            if path == "/api/lorebook/add_entry":
-                book_id = str(body["book_id"])
-                with store._store_lock():
-                    book = store.get_lorebook(book_id)
-                    entries = book.get("entries", [])
-                    new_uid = f"e{len(entries) + 1}_{slugify(body.get('comment', 'entry'))[:8]}"
-                    raw_entry = {
-                        "uid": new_uid,
-                        "comment": body.get("comment") or "新词条",
-                        "content": body.get("content") or "",
-                        "state_condition": str(body.get("state_condition") or "").strip(),
-                        "keys": body.get("keys") or [],
-                        "secondary_keys": body.get("secondary_keys") or [],
-                        "selective": bool(body.get("secondary_keys")),
-                        "selective_logic": body.get("selective_logic", "AND_ANY"),
-                        "constant": bool(body.get("constant", False)),
-                        "enabled": True,
-                        "order": int(body.get("order", 100)),
-                        "sticky": int(body.get("sticky", 0)),
-                        "cooldown": int(body.get("cooldown", 0)),
-                        "delay": int(body.get("delay", 0)),
-                        "probability": 100,
-                        "case_sensitive": False,
-                        "exclude_recursion": False,
-                        "prevent_recursion": bool(body.get("constant", False)),
-                    }
-                    entries.append(raw_entry)
-                    book["entries"] = entries
-                    store._write_json(safe_id_path(store.lore_dir, book_id, ".json"), book)
-                self._send_json({"ok": True, "entry": raw_entry})
-                return
-
-            if path == "/api/lorebook/test":
-                sample_text = str(body.get("text") or "")
-                books = []
-                for p in sorted(store.lore_dir.glob("*.json")):
-                    books.append(store._read_json(p))
-                if store.get_config().get("active_session"):
-                    try:
-                        s = store.get_session()
-                        c = store.get_character(s["character_id"])
-                        if c.get("character_book"):
-                            books.insert(0, c["character_book"])
-                    except Exception:
-                        pass
-                hits, _ = evaluate_lorebooks(books, [sample_text], current_floor=1, scan_depth_override=1)
-                self._send_json(
-                    {
-                        "ok": True,
-                        "hits": [
-                            {
-                                "comment": h["comment"],
-                                "book_id": h["book_id"],
-                                "reason": h["trigger_reason"],
-                                "order": h["order"],
-                                "content": h["content"],
-                            }
-                            for h in hits
-                        ],
-                    }
-                )
-                return
-
-            if path == "/api/persona/save":
-                pid = slugify(body.get("id") or body.get("name") or "default_user")
-                tags = body.get("tags") or []
-                if isinstance(tags, str):
-                    tags = [t.strip() for t in tags.split(",") if t.strip()]
-                persona = {
-                    "id": pid,
-                    "name": str(body.get("name") or "旅人").strip(),
-                    "world": str(body.get("world") or "通用世界观").strip(),
-                    "birthday": normalize_birthday(body.get("birthday")),
-                    "description": str(body.get("description") or "").strip(),
-                    "default_lorebooks": list(body.get("default_lorebooks") or []),
-                    "default_preset": str(body.get("default_preset") or "galgame_sweet").strip(),
-                    "tags": tags,
-                }
-                with store._store_lock():
-                    store._write_json(safe_id_path(store.personas_dir, pid, ".json"), persona)
-                    if body.get("activate", True):
-                        cfg = store.get_config()
-                        cfg["active_persona"] = pid
-                        store.save_config(cfg)
-                self._send_json({"ok": True, "persona": persona})
-                return
-
-            if path == "/api/persona/select":
-                pid = str(body["id"])
-                sync_world = bool(body.get("sync_world", True))
-                with store._store_lock():
-                    persona = store.get_persona(pid)
-                    cfg = store.get_config()
-                    cfg["active_persona"] = pid
-                    if sync_world and persona.get("default_preset"):
-                        cfg["default_preset"] = persona["default_preset"]
-                    store.save_config(cfg)
-                    if cfg.get("active_session") and body.get("apply_to_session", True):
-                        try:
-                            s = store.get_session()
-                            s["persona_id"] = pid
-                            if sync_world:
-                                if persona.get("default_lorebooks"):
-                                    s["lorebook_ids"] = list(persona["default_lorebooks"])
-                                if persona.get("default_preset"):
-                                    s["preset_id"] = persona["default_preset"]
-                            store.save_session(s)
-                        except Exception:
-                            pass
-                self._send_json({"ok": True, "active_persona": pid, "persona": persona})
-                return
-
-            if path == "/api/persona/delete":
-                pid = str(body["id"])
-                if pid in ("default_user",):
-                    raise ValueError("默认人设不可删除")
-                with store._store_lock():
-                    safe_id_path(store.personas_dir, pid, ".json").unlink(missing_ok=True)
-                    cfg = store.get_config()
-                    if cfg.get("active_persona") == pid:
-                        cfg["active_persona"] = "default_user"
-                        store.save_config(cfg)
-                self._send_json({"ok": True})
-                return
-
-            if path == "/api/directive/save":
-                rec = store.upsert_directive(
-                    title=str(body.get("title", "")),
-                    content=str(body.get("content", "")),
-                    scope=str(body.get("scope", "global")),
-                    target=str(body.get("target", "")),
-                    category=str(body.get("category", "文风")),
-                    enabled=bool(body.get("enabled", True)),
-                    order=int(body.get("order", 100)),
-                    dir_id=body.get("id") or None,
-                )
-                self._send_json({"ok": True, "directive": rec})
-                return
-
-            if path == "/api/directive/toggle":
-                en = body.get("enabled")
-                rec = store.toggle_directive(
-                    str(body["id"]),
-                    enabled=bool(en) if en is not None else None,
-                )
-                self._send_json({"ok": True, "directive": rec})
-                return
-
-            if path == "/api/directive/delete":
-                ok = store.delete_directive(str(body["id"]))
-                self._send_json({"ok": ok})
-                return
-
             # ---- Direct LLM API Mode Routes (100% isolated from Antigravity mode) ----
             if path == "/api/llm/mode":
                 mgr = LLMApiManager(store)
@@ -4559,6 +3959,110 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 mgr = LLMApiManager(store)
                 pub = mgr.delete_profile(str(body["id"]))
                 self._send_json({"ok": True, "api_config": pub})
+                return
+
+            if path == "/api/llm/roles":
+                mgr = LLMApiManager(store)
+                roles_patch = body.get("ai_roles") if isinstance(body.get("ai_roles"), dict) else body
+                mgr.save_ai_roles(roles_patch)
+                pub = mgr.get_public_config()
+                self._send_json({
+                    "ok": True,
+                    "ai_roles": pub.get("ai_roles"),
+                    "resolved_roles": pub.get("resolved_roles"),
+                    "config": pub,
+                })
+                return
+
+            if path == "/api/llm/extract_retry":
+                mgr = LLMApiManager(store)
+                req_sid = str(body.get("session_id") or "").strip() or None
+                with store._store_lock():
+                    sess = store.get_session(session_id=req_sid)
+                    sid = sess["id"]
+                    branch = str(sess.get("active_branch") or "main")
+                    target_node_id = str(body.get("node_id") or "").strip() or str((sess.get("branches") or {}).get(branch) or "")
+                    node = (sess.get("nodes") or {}).get(target_node_id)
+                    if not isinstance(node, dict):
+                        self._send_json({"error": f"节点不存在: {target_node_id}"}, 404)
+                        return
+                    if node.get("role") != "assistant":
+                        self._send_json({"error": "只能对 AI 回复节点重试状态提取"}, 400)
+                        return
+                    swipes = node.get("swipes") or [""]
+                    swipe_idx = min(max(0, int(node.get("active_swipe", 0))), len(swipes) - 1)
+                    assistant_reply = str(swipes[swipe_idx] or "")
+                    if not assistant_reply.strip():
+                        self._send_json({"error": "该楼层正文为空，无法提取状态"}, 400)
+                        return
+                    sw_tokens = list(node.get("swipe_generation_tokens") or [])
+                    while len(sw_tokens) < len(swipes):
+                        sw_tokens.append("")
+                    gen_token = str(sw_tokens[swipe_idx] or "").strip()
+                    if not gen_token:
+                        gen_token = str(node.get("generation_token") or "").strip() or secrets.token_hex(6)
+                        sw_tokens[swipe_idx] = gen_token
+                        node["swipe_generation_tokens"] = sw_tokens
+                        node["generation_token"] = gen_token
+                        store.save_session(sess)
+                    parent_id = node.get("parent")
+                    parent_node = (sess.get("nodes") or {}).get(parent_id) if parent_id else None
+                    user_input = store.node_text(parent_node) if isinstance(parent_node, dict) else ""
+                    char_obj = store.get_character(sess["character_id"])
+                    persona_obj = store.get_persona(sess["persona_id"])
+                    ents_map = store._normalize_entities_map(sess.get("entities"))
+                    base_state = (
+                        dict(parent_node.get("state") or {})
+                        if isinstance(parent_node, dict) and isinstance(parent_node.get("state"), dict)
+                        else dict(node.get("state") or {})
+                    )
+                    prep = {
+                        "session_id": sid,
+                        "branch": branch,
+                        "character": {"id": char_obj["id"], "name": char_obj["name"]},
+                        "persona": {"id": persona_obj["id"], "name": persona_obj.get("name", "主角")},
+                        "current_state": base_state,
+                        "scenario": sess.get("scenario"),
+                        "memory_summary": str(sess.get("memory_summary") or ""),
+                        "known_companions": [
+                            {"name": e["name"]}
+                            for e in ents_map.values()
+                            if isinstance(e, dict) and e.get("kind", "NPC") == "NPC" and e.get("tier") == "companion" and e.get("name")
+                        ],
+                        "known_npcs": [
+                            {"name": e["name"]}
+                            for e in ents_map.values()
+                            if isinstance(e, dict) and e.get("kind", "NPC") == "NPC" and e.get("tier", "character") not in ("companion", "offspring") and e.get("name")
+                        ],
+                    }
+
+                writer_profile = mgr.resolve_role_client("writer")
+                extractor_profile = mgr.resolve_role_client("extractor", fallback_profile=writer_profile)
+                if not extractor_profile.get("model"):
+                    self._send_json({"error": "请先在「🔌 API 接入」中填写模型名称"}, 400)
+                    return
+                store.mark_node_extract_status(
+                    sid,
+                    expected_node_id=target_node_id,
+                    expected_swipe_idx=swipe_idx,
+                    expected_generation_token=gen_token,
+                    status="pending",
+                )
+                rec = _launch_async_extractor_task(
+                    store,
+                    mgr,
+                    session_id=sid,
+                    branch=branch,
+                    node_id=target_node_id,
+                    swipe_idx=swipe_idx,
+                    generation_token=gen_token,
+                    prep=prep,
+                    user_input=user_input,
+                    assistant_reply=assistant_reply,
+                    writer_profile=writer_profile,
+                    extractor_profile=extractor_profile,
+                )
+                self._send_json({"ok": True, "task_id": rec.task_id, "node_id": target_node_id})
                 return
 
             if path == "/api/llm/test":
@@ -4617,26 +4121,6 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True, "models": models})
                 return
 
-            if path == "/api/llm/chat_stream":
-                self._handle_llm_chat_stream(body)
-                return
-
-            if path == "/api/agy_cli/chat_stream":
-                agy_mgr = AgyCliManager(store)
-                if not self._is_agy_cli_allowed_for_client(agy_mgr):
-                    self._send_json({"error": "为保护宿主机安全，默认禁止非本机客户端调用 agy CLI"}, 403)
-                    return
-                self._handle_agy_cli_chat_stream(body)
-                return
-
-            if path == "/api/agy_cli/agent_stream":
-                agy_mgr = AgyCliManager(store)
-                if not self._is_agy_cli_allowed_for_client(agy_mgr):
-                    self._send_json({"error": "为保护宿主机安全，默认禁止非本机客户端调用 agy CLI"}, 403)
-                    return
-                self._handle_agy_cli_agent_stream(body)
-                return
-
             if path == "/api/agy_cli/settings":
                 agy_mgr = AgyCliManager(store)
                 if not self._is_agy_cli_allowed_for_client(agy_mgr):
@@ -4671,52 +4155,6 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 sess = store.get_session(session_id=body.get("session_id") or None)
                 br = str(body.get("branch") or sess.get("active_branch") or "main")
                 self._send_json(agy_mgr.compact_thread(sess["id"], br))
-                return
-
-            if path == "/api/companion/toggle":
-                if not self._is_loopback_client():
-                    self._send_json({"error": "为保护宿主机安全，局域网伴侣开关仅允许在电脑本机操作"}, 403)
-                    return
-                want_on = bool(body.get("enabled", True))
-                if want_on:
-                    pref_port = int(body["port"]) if body.get("port") else None
-                    custom_pin = str(body.get("pin") or "").strip()
-                    st = COMPANION.enable(preferred_port=pref_port, custom_pin=custom_pin)
-                else:
-                    st = COMPANION.disable()
-                if LAN_MODE_ENABLED:
-                    LAN_PIN_CODE = COMPANION.pin_code
-                    LAN_AUTH_TOKEN = COMPANION.auth_token
-                st["is_local_client"] = True
-                self._send_json({"ok": True, "companion": st})
-                return
-
-            if path == "/api/companion/rotate_pin":
-                if not self._is_loopback_client():
-                    self._send_json({"error": "刷新局域网 PIN 仅允许在电脑本机操作"}, 403)
-                    return
-                st = COMPANION.rotate_pin(str(body.get("pin") or "").strip())
-                if LAN_MODE_ENABLED:
-                    LAN_PIN_CODE = COMPANION.pin_code
-                    LAN_AUTH_TOKEN = COMPANION.auth_token
-                st["is_local_client"] = True
-                self._send_json({"ok": True, "companion": st})
-                return
-
-            if path == "/api/lan/logout":
-                self._send_bytes(
-                    json.dumps({"ok": True}).encode("utf-8"),
-                    "application/json; charset=utf-8",
-                    extra_headers={"Set-Cookie": "agy_lan_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"},
-                )
-                return
-
-            if path == "/api/llm/novel_distill_stream":
-                self._handle_llm_novel_distill_stream(body)
-                return
-
-            if path == "/api/llm/agent_stream":
-                self._handle_llm_agent_stream(body)
                 return
 
             # ---- v0.5.0 Optional External Engine Extension Center POST Routes ----
@@ -4863,7 +4301,10 @@ def run_server(
     if lan_mode or host == "0.0.0.0":
         host = "0.0.0.0"
         LAN_MODE_ENABLED = True
-        LAN_PIN_CODE = str(lan_pin or "").strip() or f"{secrets.randbelow(900000) + 100000}"
+        clean_pin = str(lan_pin or "").strip()
+        if clean_pin and len(clean_pin) < 4:
+            raise ValueError("局域网安全口令 PIN 至少需要 4 位字符")
+        LAN_PIN_CODE = clean_pin or f"{secrets.randbelow(900000) + 100000}"
         LAN_AUTH_TOKEN = secrets.token_hex(24)
     else:
         LAN_MODE_ENABLED = False

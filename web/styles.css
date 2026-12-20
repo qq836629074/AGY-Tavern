@@ -3082,6 +3082,10 @@ code {
 }
 .custom-bg-img {
   position: absolute;
+  top: calc(var(--bg-img-blur, 0px) * -1.8);
+  right: calc(var(--bg-img-blur, 0px) * -1.8);
+  bottom: calc(var(--bg-img-blur, 0px) * -1.8);
+  left: calc(var(--bg-img-blur, 0px) * -1.8);
   inset: calc(var(--bg-img-blur, 0px) * -1.8);
   background-size: cover;
   background-position: center center;
@@ -3112,11 +3116,13 @@ html.has-custom-bg .app-shell {
 html.has-custom-bg .sidebar,
 html.has-custom-bg .inspector,
 html.has-custom-bg .sync-footer {
+  background: var(--bg-panel, rgba(15, 18, 31, 0.92));
   background: color-mix(in srgb, var(--bg-elev) 74%, transparent);
   backdrop-filter: blur(10px);
 }
 html.has-custom-bg .topbar,
 html.has-custom-bg .action-dock {
+  background: var(--bg-topbar, rgba(16, 19, 34, 0.85));
   background: color-mix(in srgb, var(--bg-elev) 78%, transparent);
   backdrop-filter: blur(10px);
 }
@@ -3128,10 +3134,12 @@ html.has-custom-bg .panel-box,
 html.has-custom-bg .tree-detail,
 html.has-custom-bg .card,
 html.has-custom-bg .api-profile-card {
+  background: var(--bg-panel, rgba(15, 18, 31, 0.92));
   background: color-mix(in srgb, var(--bg-elev) 82%, transparent);
   backdrop-filter: blur(8px);
 }
 html.has-custom-bg .msg-card.user {
+  background: var(--accent-soft, rgba(155, 135, 245, 0.18));
   background: color-mix(in srgb, var(--accent) 18%, color-mix(in srgb, var(--bg-elev) 76%, transparent));
 }
 
@@ -3627,6 +3635,10 @@ html.has-custom-bg .msg-card.user {
 
 .vn-sprite-stage {
   position: absolute;
+  top: 38px;
+  right: 0;
+  bottom: 0;
+  left: 0;
   inset: 38px 0 0 0;
   z-index: 3;
   display: flex;
@@ -6844,5 +6856,84 @@ html[data-font-size="xl"] .vn-adv-text { font-size: 18px; line-height: 1.76; }
   }
   .ls-open-list {
     max-height: 220px;
+  }
+}
+
+/* v0.7.5 Background Pre-Distill Status Pill & Light Settings Modal */
+.prefetch-pill {
+  border-radius: 999px !important;
+  font-size: 11.5px !important;
+  padding: 2px 9px !important;
+  line-height: 1.5;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+.prefetch-pill.pf-off {
+  opacity: 0.78;
+  color: var(--text-muted);
+}
+.prefetch-pill.pf-running {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: rgba(155, 135, 245, 0.14);
+}
+.prefetch-pill.pf-ready {
+  border-color: var(--green);
+  color: var(--green);
+  background: rgba(82, 196, 128, 0.12);
+}
+.prefetch-pill.pf-failed {
+  border-color: var(--gold, #eab96d);
+  color: var(--gold, #eab96d);
+  background: rgba(234, 185, 109, 0.14);
+}
+.prefetch-modal-backdrop {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  inset: 0;
+  z-index: 260;
+}
+.prefetch-modal-card {
+  width: min(440px, 94vw);
+  max-width: 94vw;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.pf-toggle-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  cursor: pointer;
+}
+.pf-toggle-row input[type="checkbox"] {
+  margin-top: 3px;
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+.pf-fields-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+.pf-field-hint {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin-top: 2px;
+  line-height: 1.4;
+}
+@media (max-width: 520px) {
+  .pf-fields-grid {
+    grid-template-columns: 1fr;
   }
 }

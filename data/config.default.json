@@ -3,5 +3,11 @@
   "active_session": null,
   "active_persona": "default_user",
   "default_preset": "galgame_sweet",
-  "bindings": {}
+  "bindings": {},
+  "distill_prefetch": {
+    "enabled": true,
+    "lookahead_steps": 1,
+    "workshop_initial_acts": 3,
+    "cooldown_sec_on_rate_limit": 30
+  }
 }

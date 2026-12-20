@@ -31,6 +31,26 @@ _ACTION_SPEECH_CUE_RE = re.compile(
 )
 
 
+def _safe_int(val: Any, default: int = 0) -> int:
+    """Safely parse integer fields (chapter index, order, uid) without crashing on strings."""
+    if val is None or isinstance(val, bool):
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val)
+    s = str(val).strip()
+    if not s:
+        return default
+    try:
+        return int(s)
+    except (TypeError, ValueError):
+        try:
+            return int(float(s))
+        except (TypeError, ValueError):
+            return default
+
+
 def _clean_distilled_char_name(raw_comment: str, keys: list[str] | None = None) -> tuple[str, list[str]]:
     """Extract canonical character name + aliases from a lorebook entry comment & keys."""
     cmt = str(raw_comment or "").strip()
@@ -141,7 +161,7 @@ def _extract_safe_chapter_texts(
             if isinstance(item, dict):
                 chapters.append(
                     {
-                        "index": int(item.get("index", idx)),
+                        "index": _safe_int(item.get("index"), idx),
                         "title": str(item.get("title") or ""),
                         "content": str(item.get("content") or ""),
                     }
@@ -168,10 +188,11 @@ def _extract_safe_chapter_texts(
 
     if avoid_final_chapter:
         if len(chapters) >= 2:
-            eff_total = int(total_chapters) if (total_chapters and int(total_chapters) >= 2) else None
+            raw_total = _safe_int(total_chapters, 0)
+            eff_total = raw_total if raw_total >= 2 else None
             filtered: list[dict[str, Any]] = []
             for i, ch in enumerate(chapters):
-                if eff_total is not None and int(ch.get("index", i + 1)) >= eff_total:
+                if eff_total is not None and _safe_int(ch.get("index"), i + 1) >= eff_total:
                     continue
                 if eff_total is None and i == len(chapters) - 1:
                     continue
@@ -336,9 +357,9 @@ def _load_novel_chapters_for_distill_quotes(
         return []
     ch_dir = nw._novel_dir(novel_id) / "chapters"
     loaded: list[dict[str, Any]] = []
-    max_idx = max(1, int(end_ch))
+    max_idx = max(1, _safe_int(end_ch, 1))
     for cm in ch_meta_list:
-        idx = int(cm.get("index", 0))
+        idx = _safe_int(cm.get("index"), 0)
         if idx <= 0 or idx > max_idx:
             continue
         fp = ch_dir / str(cm.get("file") or f"ch_{idx:04d}.txt")
@@ -556,12 +577,18 @@ def _build_distill_prompts(
     mode: str,
     player_role: str,
     extra_note: str,
+    *,
+    workshop_initial_acts: int | None = None,
 ) -> tuple[str, str]:
+    from .session import get_distill_prefetch_config
+
     title = manifest["title"]
     novel_id = manifest["id"]
     targets = manifest.get("targets") or {}
     role_hint = player_role.strip() or "按原著最自然的主角身份（支持自由改写命运）"
     note_hint = f"\n额外要求：{extra_note.strip()}" if extra_note.strip() else ""
+    cfg_pf = get_distill_prefetch_config(store)
+    init_acts_n = max(1, min(5, _safe_int(workshop_initial_acts, cfg_pf.get("workshop_initial_acts", 3)) or 3))
 
     if mode == "append" and targets:
         lore_id = targets.get("lorebook_id") or f"{novel_id}_lore"
@@ -614,7 +641,7 @@ JSON 结构要求：
     user_prompt = f"""请将《{title}》第 {start_ch}～{end_ch} 章蒸馏为 AGY-Tavern 四件套 JSON：
 - 主角定位：{role_hint}{note_hint}
 - 世界书规则：常驻核心规则设 `"constant": true`，人物/地点/体系词条的 `keys` 必须使用精准专有名词（2字以上防误触），每个主要角色写清当前阶段性格与关系。
-- 剧本要求：将本次蒸馏区间第 {start_ch}～{end_ch} 章按剧情推进拆分为 3～6 个连续子章节区间分配给各 `acts`，首幕 `status` 为 `"active"`，其余为 `"pending"`，附带 3 个风格各异的 `initial_choices`（A/B/C）；每个 `act` 的 `id` 必须命名为 `"ch起始章_结束章"`（如 `"ch01_04"`），`title` 必须带 `"第X-Y章 · 幕标题"`（单章写 `"第X章 · 幕标题"`）。
+- 剧本要求：将本次蒸馏区间第 {start_ch}～{end_ch} 章按剧情推进聚焦拆分为 {init_acts_n}～{max(init_acts_n, 5)} 个连续子章节区间分配给各 `acts`（先聚焦前 {init_acts_n} 幕让开局即可畅玩，后续幕次支持后台按需预蒸馏），首幕 `status` 为 `"active"`，其余为 `"pending"`，附带 3 个风格各异的 `initial_choices`（A/B/C）；每个 `act` 的 `id` 必须命名为 `"ch起始章_结束章"`（如 `"ch01_04"`），`title` 必须带 `"第X-Y章 · 幕标题"`（单章写 `"第X章 · 幕标题"`）。
 
 必须严格遵循此 JSON 结构：
 {{
@@ -670,8 +697,8 @@ def _calibrate_act_chapter_ranges(
     if not acts:
         return acts
 
-    s_ch = max(1, int(start_ch))
-    e_ch = max(s_ch, int(end_ch))
+    s_ch = max(1, _safe_int(start_ch, 1))
+    e_ch = max(s_ch, _safe_int(end_ch, s_ch))
     n = len(acts)
     total = e_ch - s_ch + 1
     parsed = [parse_act_chapter_range(a) for a in acts]
@@ -718,7 +745,12 @@ def _apply_distilled_result(
     start_ch: int,
     end_ch: int,
     mode: str,
+    *,
+    workshop_initial_acts: int | None = None,
 ) -> dict[str, Any]:
+    from .chapter_grounding import parse_act_chapter_range
+    from .session import get_distill_prefetch_config
+
     novel_id = manifest["id"]
     title = manifest["title"]
     targets = dict(manifest.get("targets") or {})
@@ -726,6 +758,9 @@ def _apply_distilled_result(
     lore_id = targets.get("lorebook_id") or f"{novel_id}_lore"
     scen_id = targets.get("scenario_id") or f"{novel_id}_main"
     persona_id = f"{novel_id}_mc"
+    cfg_pf = get_distill_prefetch_config(store)
+    init_acts_n = max(1, min(5, _safe_int(workshop_initial_acts, cfg_pf.get("workshop_initial_acts", 3)) or 3))
+    total_novel_ch = _safe_int(manifest.get("chapter_count"), 0) or len(manifest.get("chapters") or [])
 
     if mode == "append" and targets:
         added_lore = 0
@@ -757,7 +792,7 @@ def _apply_distilled_result(
                         "selective_logic": "AND_ANY",
                         "constant": is_const,
                         "enabled": True,
-                        "order": int(raw_e.get("order", 100)),
+                        "order": _safe_int(raw_e.get("order"), 100),
                         "position": "before_char" if is_const else "after_char",
                         "depth": 4,
                         "sticky": 0,
@@ -776,6 +811,9 @@ def _apply_distilled_result(
             sc = store.get_scenario(scen_id)
             if not sc.get("source_novel"):
                 sc["source_novel"] = novel_id
+            if not sc.get("source_novel_id"):
+                sc["source_novel_id"] = novel_id
+            sc["workshop_prefetch_enabled"] = True
             existing_ids = {str(a.get("id") or "") for a in sc.get("acts", [])}
             new_acts_batch: list[dict[str, Any]] = []
             for idx, raw_a in enumerate(data.get("new_acts") or [], start=1):
@@ -796,6 +834,13 @@ def _apply_distilled_result(
             _calibrate_act_chapter_ranges(new_acts_batch, start_ch, end_ch, existing_ids=existing_ids)
             sc.setdefault("acts", []).extend(new_acts_batch)
             added_acts += len(new_acts_batch)
+            max_act_ch_app = max(
+                (rng[1] for a in (sc.get("acts") or []) for rng in [parse_act_chapter_range(a)] if rng),
+                default=_safe_int(end_ch, 1),
+            )
+            sc["sliced_until_chapter"] = max(_safe_int(sc.get("sliced_until_chapter"), 0), max_act_ch_app)
+            if total_novel_ch > 0:
+                sc["has_more_acts"] = sc["sliced_until_chapter"] < total_novel_ch
             extra_sum = str(data.get("summary_append") or "").strip()
             if extra_sum:
                 sc["summary"] = (str(sc.get("summary") or "") + "；" + extra_sum).strip("；")
@@ -804,7 +849,7 @@ def _apply_distilled_result(
             # 3. Extract up to 5 authentic <START> dialogue quotes for newly distilled characters
             appended_quote_counts: dict[str, int] = {}
             ch_docs = _load_novel_chapters_for_distill_quotes(nw, manifest, end_ch)
-            total_ch = int(manifest.get("chapter_count") or len(manifest.get("chapters") or []))
+            total_ch = _safe_int(manifest.get("chapter_count"), 0) or len(manifest.get("chapters") or [])
             if ch_docs:
                 new_chars = _discover_distilled_characters(list(data.get("new_lore_entries") or []))
                 if new_chars:
@@ -882,7 +927,7 @@ def _apply_distilled_result(
                 "keys": [str(k).strip() for k in (raw_e.get("keys") or []) if str(k).strip()],
                 "constant": is_const,
                 "enabled": True,
-                "order": int(raw_e.get("order", 120 if is_const else 100)),
+                "order": _safe_int(raw_e.get("order"), 120 if is_const else 100),
                 "position": "before_char" if is_const else "after_char",
                 "exclude_recursion": is_const,
                 "prevent_recursion": is_const,
@@ -914,6 +959,11 @@ def _apply_distilled_result(
     if not acts:
         acts = [{"id": f"ch{start_ch:02d}_{end_ch:02d}", "title": f"第一幕（第{start_ch}～{end_ch}章）", "goal": "开启原著主线", "status": "active"}]
     _calibrate_act_chapter_ranges(acts, start_ch, end_ch)
+    sliced_until_ch = max(
+        (rng[1] for a in acts for rng in [parse_act_chapter_range(a)] if rng),
+        default=_safe_int(end_ch, 1),
+    )
+    has_more_acts = bool(total_novel_ch > sliced_until_ch)
 
     scenario_obj = {
         "id": scen_id,
@@ -921,7 +971,12 @@ def _apply_distilled_result(
         "order": 2,
         "name": str(sc_raw.get("name") or f"《{title}》主线（第{start_ch}～{end_ch}章）"),
         "world": world_label,
+        "source_novel_id": novel_id,
         "source_novel": novel_id,
+        "workshop_prefetch_enabled": True,
+        "workshop_initial_acts": init_acts_n,
+        "sliced_until_chapter": sliced_until_ch,
+        "has_more_acts": has_more_acts,
         "summary": str(sc_raw.get("summary") or f"改编自《{title}》第 {start_ch}～{end_ch} 章。"),
         "recommended_char": world_id,
         "recommended_cast": [],
@@ -947,7 +1002,7 @@ def _apply_distilled_result(
 
     # Auto-extract up to 5 authentic original dialogue quotes (<START> blocks) per distilled character
     ch_docs = _load_novel_chapters_for_distill_quotes(nw, manifest, end_ch)
-    total_ch = int(manifest.get("chapter_count") or len(manifest.get("chapters") or []))
+    total_ch = _safe_int(manifest.get("chapter_count"), 0) or len(manifest.get("chapters") or [])
     explicit_char_cards_raw = list(data.get("characters") or data.get("character_cards") or [])
     extra_norm_char_cards: list[dict[str, Any]] = []
     character_quotes: dict[str, int] = {}
@@ -1046,6 +1101,7 @@ def run_novel_distill_stream(
     mode: str = "create",
     player_role: str = "",
     extra_note: str = "",
+    workshop_initial_acts: int | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Generator yielding SSE event dicts for API one-click novel distillation."""
     nw = NovelWorkshop(store.root)
@@ -1065,7 +1121,15 @@ def run_novel_distill_stream(
         slice_text = slice_text[:max_chars] + "\n\n[...内容超长已自动截断至前 18 万字，建议分批蒸馏...]"
 
     sys_prompt, user_prompt = _build_distill_prompts(
-        store, manifest, slice_text, prep["start_ch"], prep["end_ch"], mode, player_role, extra_note
+        store,
+        manifest,
+        slice_text,
+        prep["start_ch"],
+        prep["end_ch"],
+        mode,
+        player_role,
+        extra_note,
+        workshop_initial_acts=workshop_initial_acts,
     )
     yield {
         "type": "start",
@@ -1079,9 +1143,9 @@ def run_novel_distill_stream(
     }
 
     distill_prof = copy.deepcopy(profile)
-    distill_prof["max_tokens"] = max(8192, int(profile.get("max_tokens", 8192)))
-    distill_prof["temperature"] = min(0.5, float(profile.get("temperature", 0.5)))
-    distill_prof["timeout"] = max(180, int(profile.get("timeout", 180)))
+    distill_prof["max_tokens"] = max(8192, _safe_int(profile.get("max_tokens"), 8192) or 8192)
+    distill_prof["temperature"] = min(0.5, float(profile.get("temperature", 0.5) or 0.5))
+    distill_prof["timeout"] = max(180, _safe_int(profile.get("timeout"), 180) or 180)
     distill_prof["frequency_penalty"] = 0.0
     distill_prof["presence_penalty"] = 0.0
     # Lower excessive reasoning effort during structured JSON distillation so CoT doesn't exhaust max_tokens
@@ -1108,5 +1172,14 @@ def run_novel_distill_stream(
         )
     yield {"type": "status", "message": "正在解析蒸馏结果并写入酒馆四件套…"}
     parsed = extract_json_object(raw_output)
-    result = _apply_distilled_result(store, nw, manifest, parsed, prep["start_ch"], prep["end_ch"], mode)
+    result = _apply_distilled_result(
+        store,
+        nw,
+        manifest,
+        parsed,
+        prep["start_ch"],
+        prep["end_ch"],
+        mode,
+        workshop_initial_acts=workshop_initial_acts,
+    )
     yield {"type": "done", "result": result}

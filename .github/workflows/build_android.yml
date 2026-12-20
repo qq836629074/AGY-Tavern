@@ -46,7 +46,7 @@ jobs:
           assets_dst = repo / "android" / "app" / "src" / "main" / "assets" / "agy_tavern"
 
           # Clean previous staged artifacts (keep android_entry.py!)
-          for old_name in ("web_ui.py", "tavern.py", "core", "agy_tavern"):
+          for old_name in ("web_ui.py", "tavern.py", "core", "routes", "agy_tavern"):
               old_p = py_dst / old_name
               if old_p.is_dir():
                   shutil.rmtree(old_p)
@@ -59,7 +59,7 @@ jobs:
           # 1) Python modules directly in src/main/python/ for native Chaquopy import
           for fname in ("web_ui.py", "tavern.py"):
               shutil.copy2(repo / fname, py_dst / fname)
-          for p in (repo / "core").rglob("*"):
+          for p in [*(repo / "core").rglob("*"), *(repo / "routes").rglob("*")]:
               if not p.is_file() or "__pycache__" in p.parts or p.suffix.lower() in (".pyc", ".pyo"):
                   continue
               out = py_dst / p.relative_to(repo)
@@ -74,7 +74,7 @@ jobs:
                   rel = p.relative_to(repo).as_posix()
                   if rel.startswith(("data/sessions/", "data/novels/")) and p.name != ".gitkeep":
                       continue
-                  if rel.startswith(("data/voice_cache", "data/cg/", "data/sprites/", "data/agy_cli_sandbox/", "data/reader_covers/", "data/workshop_cover_cache/", "data/.history/")):
+                  if rel.startswith(("data/voice_cache", "data/cg/", "data/sprites/", "data/agy_cli_sandbox/", "data/reader_covers/", "data/workshop_cover_cache/", "data/.history/", "data/.cache/")):
                       continue
                   if rel in ("data/config.json", "data/api_config.json", "data/ext_engines.json", "data/directives.json", "data/agy_cli_config.json", "data/agy_cli_cache.json", "data/reader_progress.json", "data/reader_bookshelf_meta.json"):
                       continue

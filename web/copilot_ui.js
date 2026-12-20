@@ -285,7 +285,9 @@ function renderCopilotMessages() {
   if (!box) return;
   const agyOn = isCopilotAgyDirect();
   const d = (typeof DATA !== "undefined" && DATA) ? DATA : (window.DATA || {});
-  const prof = typeof getActiveApiProfile === "function" ? getActiveApiProfile() : null;
+  const prof = typeof getRoleApiProfile === "function"
+    ? getRoleApiProfile("copilot")
+    : (typeof getActiveApiProfile === "function" ? getActiveApiProfile() : null);
   const sub = document.getElementById("copilotModelBadge");
   if (sub) {
     if (agyOn) {
@@ -375,7 +377,9 @@ async function sendCopilotMessage() {
 
   const agyOn = isCopilotAgyDirect();
   if (!agyOn) {
-    const prof = typeof getActiveApiProfile === "function" ? getActiveApiProfile() : null;
+    const prof = typeof getRoleApiProfile === "function"
+      ? getRoleApiProfile("copilot")
+      : (typeof getActiveApiProfile === "function" ? getActiveApiProfile() : null);
     const localFree = typeof isLocalNoKeyProfile === "function" ? isLocalNoKeyProfile(prof) : (prof && prof.id === "ollama_local");
     if (!prof || !prof.model || (!prof.has_key && !localFree)) {
       toast("请先在「🔌 API 接入」配置模型与 API Key（或开启本机反重力直连）");

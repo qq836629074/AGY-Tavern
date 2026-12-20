@@ -40,7 +40,11 @@
   const defaultFontSize = () => (window.matchMedia && window.matchMedia("(min-width: 900px) and (hover: hover)").matches ? 17 : 18);
 
   const $ = (id) => document.getElementById(id);
-  const clampNum = (v, lo, hi, fb) => (Number.isFinite(Number(v)) ? Math.min(hi, Math.max(lo, Number(v))) : fb);
+  const clampNum = (v, lo, hi, fb) => {
+    if (v === null || v === undefined || v === "" || typeof v === "boolean" || (typeof v === "string" && !v.trim())) return fb;
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : fb;
+  };
 
   function h(tag, props, ...children) {
     const node = document.createElement(tag);
@@ -217,6 +221,8 @@
 
   function renderShelf() {
     S.view = "shelf";
+    if (window.ReaderPrefetch) window.ReaderPrefetch.stopPoll();
+    if ($("theaterPrefetchBar")) $("theaterPrefetchBar").classList.add("hidden");
     if (window.ReaderTTS) window.ReaderTTS.stop(true);
     if (window.ReaderPager) window.ReaderPager.setActive(false);
     closeSheet();
@@ -652,6 +658,8 @@
       closeSheet(); setMenuVisible(false);
       $("shelfView").classList.add("hidden"); $("readerView").classList.remove("hidden");
       $("theaterDock").classList.add("hidden");
+      if (window.ReaderPrefetch) window.ReaderPrefetch.stopPoll();
+      if ($("theaterPrefetchBar")) $("theaterPrefetchBar").classList.add("hidden");
       $("readerScroll").classList.remove("theater-mode", "dock-expanded");
       const topSearch = $("topSearchBtn");
       if (topSearch) topSearch.classList.remove("hidden");
@@ -963,15 +971,39 @@
     $("novelFooterNav").classList.add("hidden");
     $("theaterDock").classList.remove("hidden");
     $("readerScroll").classList.add("theater-mode");
+    $("readerView").classList.remove("paged-active");
+    $("readerScroll").classList.remove("paged-mode", "anim-slide", "anim-none", "anim-cover");
+    const _art = $("readerArticle");
+    if (_art) {
+      _art.style.transform = "";
+      _art.style.columnWidth = "";
+      _art.style.columnGap = "";
+      _art.style.columnFill = "";
+    }
     const topSearch = $("topSearchBtn");
     if (topSearch) topSearch.classList.add("hidden");
     renderReaderBottomBar();
     renderTheaterMessages(true);
   }
 
+  function _pfCtx() {
+    return { h, openSheet, closeSheet, showToast, apiGet, apiPost, getLive: () => S.live, getView: () => S.view };
+  }
+  if (typeof window.triggerActPrefetchSilent !== "function") {
+    window.triggerActPrefetchSilent = (sid, actIdx) => (window.ReaderPrefetch ? window.ReaderPrefetch.triggerSilent(_pfCtx(), sid, actIdx) : Promise.resolve(null));
+  }
+  function openPrefetchConfigSheet() {
+    if (window.ReaderPrefetch) return window.ReaderPrefetch.openSheet(_pfCtx());
+  }
+
   function renderTheaterMessages(scrollBottom) {
     const sess = S.live && S.live.active_session;
     if (!sess) return;
+    if (window.ReaderPrefetch) {
+      const pctx = _pfCtx();
+      window.ReaderPrefetch.renderBar(pctx);
+      if (window.ReaderPrefetch.isDirectReadSession(sess)) window.ReaderPrefetch.syncStatus(pctx, sess.id, false).catch(() => {});
+    }
     const cleanTitle = String((sess.scenario && sess.scenario.name) || sess.character_name || sess.id).replace(/^📜\s*/, "");
     const activeAct = sess.scenario && Array.isArray(sess.scenario.acts) ? sess.scenario.acts.find((a) => a && a.status === "active") : null;
     $("readerTitle").textContent = cleanTitle;
@@ -1112,7 +1144,7 @@
       };
       while (true) {
         const { value, done } = await reader.read();
-        buf += (done ? decoder.decode() : decoder.decode(value, { stream: true })).replace(/\r\n/g, "\n");
+        buf = (buf + (done ? decoder.decode() : decoder.decode(value, { stream: true }))).replace(/\r\n/g, "\n");
         const parts = buf.split("\n\n");
         buf = done ? "" : (parts.pop() || "");
         processChunks(parts);
@@ -1225,7 +1257,7 @@
       const moyuBtn = h("button", { cls: "pill-opt" + (S.prefs.moyu ? " active" : ""), type: "button" }, S.prefs.moyu ? "已开启" : "已关闭");
       moyuBtn.addEventListener("click", () => { S.prefs.moyu = !S.prefs.moyu; applyPrefs(); moyuBtn.classList.toggle("active", S.prefs.moyu); moyuBtn.textContent = S.prefs.moyu ? "已开启" : "已关闭"; });
 
-      body.append(
+      const rows = [
         h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "字号与字体（14px ~ 36px）"), h("div", { cls: "stepper-pill" }, minusBtn, fsVal, plusBtn), ffGroup),
         h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "行距（1.5 ~ 2.2）"), h("div", { cls: "range-row" }, lhRange, lhVal)),
         h("div", { cls: "set-row" },
@@ -1233,9 +1265,12 @@
           h("div", { cls: "range-row" }, brRange, brVal)
         ),
         h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "配色主题（与完整版共享）"), tRow),
-        h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "翻页模式"), pmGroup),
-        h("div", { cls: "set-row-inline" }, h("div", { cls: "set-label" }, "🐟 纯文字摸鱼模式（隐藏插画）"), moyuBtn)
-      );
+      ];
+      if (S.view === "novel") {
+        rows.push(h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "翻页模式"), pmGroup));
+      }
+      rows.push(h("div", { cls: "set-row-inline" }, h("div", { cls: "set-label" }, "🐟 纯文字摸鱼模式（隐藏插画）"), moyuBtn));
+      body.append(...rows);
     });
   }
 
@@ -1320,6 +1355,7 @@
     if (action === "toggle-tts") { setMenuVisible(false); if (window.ReaderTTS) window.ReaderTTS.toggle(); return; }
     if (action === "open-isekai") { closeMorePopover(); openIsekaiSheet(); return; }
     if (action === "open-settings") { openSettingsSheet(); return; }
+    if (action === "open-prefetch-config") { await openPrefetchConfigSheet(); return; }
     if (action === "open-status") { closeMorePopover(); openStatusSheet(); return; }
     if (action === "close-sheet") { closeSheet(); return; }
     if (action === "pick-choice") { const inp = $("theaterInput"); inp.value = target.dataset.choiceText || ""; inp.focus(); return; }
@@ -1362,10 +1398,23 @@
     window.addEventListener("scroll", () => { const y = window.scrollY; if (S.view !== "shelf" && S.menuVisible && Math.abs(y - S.lastScrollY) > 24) setMenuVisible(false); S.lastScrollY = y; if (S.view === "novel") scheduleSaveNovelProgress(); }, { passive: true });
     document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushNovelProgressNow(); });
     window.addEventListener("pagehide", flushNovelProgressNow);
+    window.addEventListener("agy:task-finished", () => {
+      if (S.streaming) return;
+      refreshLiveState().then(() => {
+        if (S.view === "theater") renderTheaterMessages(true);
+        else if (S.view === "shelf") renderShelf();
+      }).catch(() => {});
+    });
     const vv = window.visualViewport;
     if (vv) {
+      const isIos = /iPad|iPhone|iPod/.test(navigator.userAgent || "") || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
       const syncKb = () => {
-        const kb = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+        if (vv.scale && vv.scale > 1.05) {
+          document.documentElement.style.setProperty("--kb-offset", "0px");
+          return;
+        }
+        const offsetTop = isIos ? 0 : Math.max(0, vv.offsetTop || 0);
+        const kb = Math.max(0, Math.round((window.innerHeight || 0) - (vv.height || 0) - offsetTop));
         document.documentElement.style.setProperty("--kb-offset", (kb > 40 ? kb : 0) + "px");
       };
       vv.addEventListener("resize", syncKb);

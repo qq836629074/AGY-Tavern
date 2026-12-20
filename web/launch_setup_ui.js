@@ -532,7 +532,9 @@
       const recLores = Array.isArray(sc.recommended_lorebooks) ? sc.recommended_lorebooks.filter(Boolean) : [];
       _state.recommendedLoreIds = recLores.slice();
       _state.lorebookIds = new Set(recLores);
-      const recCast = Array.isArray(sc.recommended_cast) ? sc.recommended_cast.filter(id => id && id !== _state.charId) : [];
+      const recCast = Array.isArray(sc.recommended_cast)
+        ? sc.recommended_cast.filter(id => id && id !== _state.charId && Boolean(_getChar(id)))
+        : [];
       _state.castIds = new Set(recCast);
       const scOpen = _getScenarioOpeningInfo(sc, _state.startAct);
       _state.openingChoice = scOpen.text ? "scenario" : "char:0";
@@ -571,7 +573,7 @@
     } else {
       _state.openingChoice = "char:0";
     }
-    const curStage = (typeof STAGE_DISPLAY_MODE !== "undefined" && STAGE_DISPLAY_MODE === "vn") ? "vn" : "scroll";
+    const curStage = (typeof isVnStageMode === "function" ? isVnStageMode() : false) ? "vn" : "scroll";
     _state.stageMode = curStage;
     return true;
   }

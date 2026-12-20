@@ -511,9 +511,11 @@ def get_chapter_grounding_for_turn(
         try:
             from .direct_read import scan_foreshadowing_radar
 
+            raw_ents = session.get("entities")
+            ent_iter = raw_ents.values() if isinstance(raw_ents, dict) else (raw_ents if isinstance(raw_ents, list) else [])
             known = {
                 str(e.get("name") or "").strip()
-                for e in (session.get("entities") or {}).values()
+                for e in ent_iter
                 if isinstance(e, dict) and e.get("name")
             }
             radar = scan_foreshadowing_radar(

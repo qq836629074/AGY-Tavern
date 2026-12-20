@@ -5,10 +5,27 @@ from __future__ import annotations
 import ipaddress
 import secrets
 import socket
+import sys
 import threading
 import time
 from http.server import ThreadingHTTPServer
 from typing import Any, Callable
+
+
+MIN_PIN_LENGTH = 4
+MAX_PIN_LENGTH = 12
+
+
+class _CompanionHTTPServer(ThreadingHTTPServer):
+    """ThreadingHTTPServer hardened against Windows port-hijack via SO_EXCLUSIVEADDRUSE."""
+
+    allow_reuse_address = sys.platform != "win32"
+    daemon_threads = True
+
+    def server_bind(self) -> None:
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
 
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")  # Tailscale / WireGuard CGNAT range
@@ -135,10 +152,11 @@ class CompanionManager:
             self._main_port = int(port or 8765)
             self._handler_cls = handler_cls
             if lan_mode or self._main_host == "0.0.0.0":
+                pin_val = self._validate_custom_pin(lan_pin) if (lan_pin is not None and str(lan_pin) != "") else self._gen_pin()
                 self._enabled = True
                 self._bound_by_main = True
                 self._companion_port = self._main_port
-                self._pin_code = str(lan_pin or "").strip() or self._gen_pin()
+                self._pin_code = pin_val
                 self._auth_token = secrets.token_hex(24)
                 self._started_at = time.time()
             else:
@@ -150,8 +168,18 @@ class CompanionManager:
                 self._pair_codes.clear()
 
     @staticmethod
+    def _validate_custom_pin(pin: str) -> str:
+        cleaned = str(pin or "").strip()
+        if len(cleaned) < MIN_PIN_LENGTH:
+            raise ValueError(f"自定义 PIN 口令长度至少需要 {MIN_PIN_LENGTH} 位（去除首尾空白后判断）")
+        return cleaned[:MAX_PIN_LENGTH]
+
+    @staticmethod
     def _gen_pin() -> str:
-        return f"{secrets.randbelow(900000) + 100000}"
+        pin = f"{secrets.randbelow(900000) + 100000}"
+        if len(pin) < MIN_PIN_LENGTH:
+            raise ValueError(f"生成的 PIN 口令长度不足 {MIN_PIN_LENGTH} 位")
+        return pin
 
     @property
     def enabled(self) -> bool:
@@ -209,9 +237,11 @@ class CompanionManager:
 
     def enable(self, preferred_port: int | None = None, custom_pin: str = "") -> dict[str, Any]:
         with self._lock:
+            has_custom = custom_pin is not None and str(custom_pin) != ""
+            validated_pin = self._validate_custom_pin(custom_pin) if has_custom else ""
             if self._enabled:
-                if custom_pin.strip():
-                    self._pin_code = custom_pin.strip()[:12]
+                if has_custom:
+                    self._pin_code = validated_pin
                     self._auth_token = secrets.token_hex(24)
                     self._pair_codes.clear()
                 return self.get_status()
@@ -223,14 +253,14 @@ class CompanionManager:
             if start_port == self._main_port and self._main_host == "127.0.0.1":
                 start_port = self._main_port + 1
 
-            srv: ThreadingHTTPServer | None = None
+            srv: _CompanionHTTPServer | None = None
             chosen_port = 0
             last_err: Exception | None = None
             for cand in range(start_port, start_port + 30):
                 if cand == self._main_port:
                     continue
                 try:
-                    srv = ThreadingHTTPServer(("0.0.0.0", cand), self._handler_cls)
+                    srv = _CompanionHTTPServer(("0.0.0.0", cand), self._handler_cls)
                     srv.daemon_threads = True
                     chosen_port = cand
                     break
@@ -243,7 +273,7 @@ class CompanionManager:
 
             self._server = srv
             self._companion_port = chosen_port
-            self._pin_code = str(custom_pin or "").strip()[:12] or self._gen_pin()
+            self._pin_code = validated_pin if has_custom else self._gen_pin()
             self._auth_token = secrets.token_hex(24)
             self._pair_codes.clear()
             self._enabled = True
@@ -284,7 +314,8 @@ class CompanionManager:
         with self._lock:
             if not self._enabled:
                 raise RuntimeError("请先开启手机伴侣局域网服务")
-            self._pin_code = str(custom_pin or "").strip()[:12] or self._gen_pin()
+            has_custom = custom_pin is not None and str(custom_pin) != ""
+            self._pin_code = self._validate_custom_pin(custom_pin) if has_custom else self._gen_pin()
             self._auth_token = secrets.token_hex(24)
             self._pair_codes.clear()
             return self.get_status()

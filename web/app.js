@@ -9,6 +9,9 @@ let LAST_ETAG = "";
 let IS_REFRESHING = false;
 let SHOW_THOUGHT = true;
 let EDITING_FLOOR = null;
+let WORLDLINE_EDITING_DIFF_ID = null;
+let WORLDLINE_DIFFS_COLLAPSED = false;
+let WORLDLINE_DIFF_BUSY_ID = null;
 let SELECTED_TREE_NODE = null;
 const TAB_SCROLL = {};
 let LAST_STAGE_KEY = "";
@@ -108,6 +111,7 @@ function isUserBusyEditing() {
   if (typeof API_STREAMING !== "undefined" && API_STREAMING) return true;
   if (typeof NOVEL_DISTILLING !== "undefined" && NOVEL_DISTILLING) return true;
   if (EDITING_FLOOR !== null) return true;
+  if (WORLDLINE_EDITING_DIFF_ID !== null) return true;
   if (
     document.querySelector(
       ".modal-backdrop.open, .av-modal.open, .sce-backdrop.open, .agy-ce-backdrop.open, .extc-backdrop.open, .wt-modal-backdrop.open, .agy-lm-modal-backdrop, .mp-modal.open"
@@ -329,7 +333,8 @@ function renderTopbar() {
             const _act = _sc && Array.isArray(_sc.acts) ? _sc.acts.find(a => a && a.status === "active") : null;
             if (!_act || (!(_sc && _sc.direct_read_mode) && !sess.chapter_grounding_novel)) return "";
             const done = Boolean(_act.micro_distilled);
-            return `<button class="btn sm ${done ? "" : "primary"}" title="${done ? "重新按当前蝴蝶效应微蒸馏本幕并更新世界书" : "一键微蒸馏当前幕：自适应蝴蝶效应、提炼节拍并增量沉淀世界书"}" onclick="if(typeof microDistillCurrentAct==='function') microDistillCurrentAct(${done})">${done ? "🔄 重蒸本幕" : "✨ 微蒸本幕"}</button>`;
+            const pillHtml = typeof renderPrefetchPillHtml === "function" ? renderPrefetchPillHtml(sess) : "";
+            return `<button class="btn sm ${done ? "" : "primary"}" title="${done ? "重新按当前蝴蝶效应微蒸馏本幕并更新世界书" : "一键微蒸馏当前幕：自适应蝴蝶效应、提炼节拍并增量沉淀世界书"}" onclick="if(typeof microDistillCurrentAct==='function') microDistillCurrentAct(${done})">${done ? "🔄 重蒸本幕" : "✨ 微蒸本幕"}</button>${pillHtml}`;
           })()}
           <button class="btn sm" title="管理全局与本世界长期导演准则" onclick="switchTab('directives')">📌 规则(${sess.active_directive_count ?? 0})</button>
           <button class="btn sm" title="切换剧场正文阅读字号（紧凑 / 标准 / 大号 / 超大）" onclick="if(typeof cycleReadingFontSize==='function') cycleReadingFontSize()">🅰️ 字号</button>
@@ -340,7 +345,13 @@ function renderTopbar() {
     anBar.style.display = "flex";
     const anInput = document.getElementById("anInput");
     if (document.activeElement !== anInput) anInput.value = sess.author_note || "";
+    if (typeof isNovelDirectReadSession === "function" && isNovelDirectReadSession(sess)) {
+      if (typeof syncPrefetchStatusForSession === "function") syncPrefetchStatusForSession(sess.id);
+    } else if (typeof stopPrefetchStatusPoll === "function") {
+      stopPrefetchStatusPoll();
+    }
   } else {
+    if (typeof stopPrefetchStatusPoll === "function") stopPrefetchStatusPoll();
     bar.classList.remove("stage-topbar");
     anBar.style.display = "none";
     const titles = {
@@ -378,6 +389,347 @@ function renderTopbar() {
   if (window.LayoutUI && typeof window.LayoutUI.syncToggleButtons === "function") {
     window.LayoutUI.syncToggleButtons();
   }
+}
+
+function ensureWorldlineStageStyles() {
+  if (document.getElementById("agy-worldline-stage-css")) return;
+  const st = document.createElement("style");
+  st.id = "agy-worldline-stage-css";
+  st.textContent = `
+    .wl-diff-deck {
+      margin-top: 12px;
+      border-radius: 14px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-elev);
+      overflow: hidden;
+    }
+    .wl-diff-deck-head {
+      display: flex; align-items: center; justify-content: space-between;
+      flex-wrap: wrap; gap: 8px; padding: 10px 14px;
+      background: var(--accent-soft);
+      border-bottom: 1px solid var(--border);
+    }
+    .wl-diff-deck-body {
+      padding: 10px 14px;
+      display: flex; flex-direction: column; gap: 10px;
+    }
+    .wl-diff-card {
+      padding: 11px 12px;
+      border-radius: 11px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .wl-diff-meta {
+      display: flex; align-items: center; justify-content: space-between;
+      flex-wrap: wrap; gap: 6px;
+    }
+    .wl-diff-compare {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 8px;
+    }
+    .wl-diff-col {
+      padding: 8px 10px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: var(--bg-sub);
+      font-size: 12px;
+      line-height: 1.55;
+    }
+    .wl-diff-col-label {
+      font-size: 11px; font-weight: 700; color: var(--text-muted);
+      margin-bottom: 4px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    }
+    .wl-diff-text {
+      color: var(--text-body);
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 180px;
+      overflow-y: auto;
+    }
+    .wl-diff-actions {
+      display: flex; align-items: center; justify-content: flex-end;
+      flex-wrap: wrap; gap: 6px;
+    }
+    .wl-diff-edit-box {
+      padding: 10px;
+      border-radius: 10px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-sub);
+      display: flex; flex-direction: column; gap: 8px;
+    }
+    .wl-diff-edit-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+      gap: 8px;
+    }
+    .wl-diff-edit-box label {
+      display: block; font-size: 11px; color: var(--text-muted); margin-bottom: 3px;
+    }
+    .wl-diff-edit-box input,
+    .wl-diff-edit-box select,
+    .wl-diff-edit-box textarea {
+      width: 100%; box-sizing: border-box;
+      padding: 6px 8px; border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-input, var(--bg-elev));
+      color: var(--text); font-size: 12.5px;
+    }
+  `;
+  document.head.appendChild(st);
+}
+
+function _worldlineModeMeta(mode) {
+  const m = String(mode || "override").toLowerCase();
+  if (m === "suppress") return { label: "屏蔽 suppress", tagCls: "red" };
+  if (m === "append") return { label: "追加 append", tagCls: "accent" };
+  if (m === "add") return { label: "新增 add", tagCls: "green" };
+  return { label: "覆写 override", tagCls: "gold" };
+}
+
+function renderWorldlineDiffCardsHtml(sess) {
+  const diffs = Array.isArray(sess && sess.pending_worldline_diffs) ? sess.pending_worldline_diffs : [];
+  if (!diffs.length) {
+    if (WORLDLINE_EDITING_DIFF_ID !== null) WORLDLINE_EDITING_DIFF_ID = null;
+    return "";
+  }
+  ensureWorldlineStageStyles();
+  if (
+    WORLDLINE_EDITING_DIFF_ID !== null &&
+    !diffs.some((d) => String((d && (d.diff_id || d.id)) || "") === String(WORLDLINE_EDITING_DIFF_ID))
+  ) {
+    WORLDLINE_EDITING_DIFF_ID = null;
+  }
+
+  const cardsHtml = WORLDLINE_DIFFS_COLLAPSED
+    ? ""
+    : `<div class="wl-diff-deck-body">
+        ${diffs.map((d) => {
+          const diffId = String((d && (d.diff_id || d.id)) || "");
+          const mode = String((d && d.mode) || "override").toLowerCase();
+          const mm = _worldlineModeMeta(mode);
+          const title = String((d && (d.title || d.comment)) || "未命名变动");
+          const content = String((d && d.content) || "");
+          const baseTitle = String((d && (d.base_title || d.target_base_uid)) || "原著设定");
+          const baseExcerpt = String((d && d.base_excerpt) || "");
+          const sourceFloor = (d && d.source_floor != null) ? d.source_floor : ((d && d.floor != null) ? d.floor : null);
+          const keysArr = Array.isArray(d && d.keys)
+            ? d.keys
+            : (typeof (d && d.keys) === "string" && d.keys ? d.keys.split(/[,，]/).map((s) => s.trim()).filter(Boolean) : []);
+          const keysStr = keysArr.join(", ");
+          const targetBaseUid = String((d && d.target_base_uid) || "");
+          const category = String((d && d.category) || "");
+          const reason = String((d && d.reason) || "");
+          const isEditing = WORLDLINE_EDITING_DIFF_ID !== null && String(WORLDLINE_EDITING_DIFF_ID) === diffId;
+          const isBusy = WORLDLINE_DIFF_BUSY_ID !== null && String(WORLDLINE_DIFF_BUSY_ID) === diffId;
+
+          return `
+            <div class="wl-diff-card" data-wl-diff-card="${esc(diffId)}">
+              <div class="wl-diff-meta">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <span class="tag ${esc(mm.tagCls)}">${esc(mm.label)}</span>
+                  <strong style="font-size:13px;">${esc(title)}</strong>
+                  ${category ? `<span class="tag">${esc(category)}</span>` : ""}
+                  ${keysArr.length ? `<span class="tag accent">🔑 ${esc(keysArr.join(" · "))}</span>` : ""}
+                </div>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  ${sourceFloor != null ? `<span class="tag">来源 F${esc(sourceFloor)}</span>` : ""}
+                  ${targetBaseUid ? `<span class="tag" title="关联原著基础词条 UID">UID:${esc(targetBaseUid)}</span>` : ""}
+                </div>
+              </div>
+              ${reason ? `<div style="font-size:11.5px;color:var(--text-muted);">变动依据：${esc(reason)}</div>` : ""}
+              <div class="wl-diff-compare">
+                <div class="wl-diff-col">
+                  <div class="wl-diff-col-label">📖 原著设定 · <span>${esc(baseTitle)}</span></div>
+                  <div class="wl-diff-text">${baseExcerpt ? esc(baseExcerpt) : `<span style="color:var(--text-muted);">（${mode === "add" ? "原著无此条目，将作为分支新设定注入" : "暂无原著对照摘录"}）</span>`}</div>
+                </div>
+                <div class="wl-diff-col" style="border-color:var(--border-strong);">
+                  <div class="wl-diff-col-label">🌌 建议变更为 · <span class="tag ${esc(mm.tagCls)}" style="padding:0 6px;font-size:10.5px;">${esc(mm.label)}</span></div>
+                  <div class="wl-diff-text">${content ? esc(content) : `<span style="color:var(--text-muted);">（${mode === "suppress" ? "屏蔽该原著词条，不在当前分支注入" : "无正文内容"}）</span>`}</div>
+                </div>
+              </div>
+              ${isEditing ? `
+                <div class="wl-diff-edit-box" data-wl-edit-panel="${esc(diffId)}">
+                  <div class="wl-diff-edit-grid">
+                    <div>
+                      <label>覆写模式 (mode)</label>
+                      <select data-wl-edit-field="mode">
+                        <option value="override" ${mode === "override" ? "selected" : ""}>覆写 override</option>
+                        <option value="suppress" ${mode === "suppress" ? "selected" : ""}>屏蔽 suppress</option>
+                        <option value="append" ${mode === "append" ? "selected" : ""}>追加 append</option>
+                        <option value="add" ${mode === "add" ? "selected" : ""}>新增 add</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label>条目标题 (title)</label>
+                      <input type="text" data-wl-edit-field="title" value="${esc(title)}" />
+                    </div>
+                    <div>
+                      <label>触发关键词 (keys，逗号分隔)</label>
+                      <input type="text" data-wl-edit-field="keys" value="${esc(keysStr)}" />
+                    </div>
+                    <div>
+                      <label>原著词条 UID (target_base_uid)</label>
+                      <input type="text" data-wl-edit-field="target_base_uid" value="${esc(targetBaseUid)}" />
+                    </div>
+                    <div>
+                      <label>分类 (category)</label>
+                      <input type="text" data-wl-edit-field="category" value="${esc(category)}" />
+                    </div>
+                  </div>
+                  <div>
+                    <label>设定正文 (content)</label>
+                    <textarea rows="4" data-wl-edit-field="content">${esc(content)}</textarea>
+                  </div>
+                  <div class="wl-diff-actions">
+                    <button type="button" class="btn sm" data-wl-stage-action="cancel-edit-diff" ${isBusy ? "disabled" : ""}>取消</button>
+                    <button type="button" class="btn sm primary" data-wl-stage-action="confirm-edit-diff" data-diff-id="${esc(diffId)}" ${isBusy ? "disabled" : ""}>${isBusy ? "提交中..." : "✅ 确认微调并采纳"}</button>
+                  </div>
+                </div>
+              ` : `
+                <div class="wl-diff-actions">
+                  <button type="button" class="btn sm primary" data-wl-stage-action="accept-diff" data-diff-id="${esc(diffId)}" ${isBusy ? "disabled" : ""}>${isBusy ? "处理中..." : "✅ 采纳"}</button>
+                  <button type="button" class="btn sm" data-wl-stage-action="start-edit-diff" data-diff-id="${esc(diffId)}" ${isBusy ? "disabled" : ""}>✏️ 微调后采纳</button>
+                  <button type="button" class="btn sm" data-wl-stage-action="ignore-diff" data-diff-id="${esc(diffId)}" ${isBusy ? "disabled" : ""}>🙈 忽略</button>
+                </div>
+              `}
+            </div>
+          `;
+        }).join("")}
+      </div>`;
+
+  return `
+    <section class="wl-diff-deck" aria-label="世界线变动审核">
+      <div class="wl-diff-deck-head">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+          <strong style="font-size:13.5px;">🌌 世界线变动建议（${diffs.length} 条待审核）</strong>
+          <span style="font-size:11.5px;color:var(--text-muted);">仅作用于当前分支「${esc(sess.active_branch || "main")}」，不修改原著模板</span>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <button type="button" class="btn sm" data-wl-stage-action="open-worldline-panel">🌌 管理覆写 ↗</button>
+          <button type="button" class="btn sm" data-wl-stage-action="toggle-collapse">${WORLDLINE_DIFFS_COLLAPSED ? "展开 ▾" : "收起 ▴"}</button>
+        </div>
+      </div>
+      ${cardsHtml}
+    </section>
+  `;
+}
+
+async function resolveWorldlineDiff(diffId, action, edits = null) {
+  const sess = DATA && DATA.active_session;
+  if (!sess || !diffId) return;
+  WORLDLINE_DIFF_BUSY_ID = diffId;
+  renderStage({ preserveScroll: true });
+  try {
+    const payload = {
+      session_id: sess.id,
+      branch_id: sess.active_branch || "main",
+      diff_id: diffId,
+      action,
+    };
+    if (edits && typeof edits === "object") payload.edits = edits;
+    await api("/api/worldline/diff/resolve", payload);
+    WORLDLINE_EDITING_DIFF_ID = null;
+    WORLDLINE_DIFF_BUSY_ID = null;
+    if (action === "accept") toast("✅ 已采纳世界线变动并写入当前分支覆写");
+    else if (action === "edit_accept") toast("✅ 已微调并采纳该世界线变动");
+    else toast("🙈 已忽略该世界线变动建议");
+    await refresh(true);
+  } catch (err) {
+    WORLDLINE_DIFF_BUSY_ID = null;
+    renderStage({ preserveScroll: true });
+    toast("处理世界线变动失败：" + (err.message || err));
+  }
+}
+
+function openWorldlineManagerPanel(tab = "entries") {
+  if (window.LoreManagerUI && typeof window.LoreManagerUI.openWorldlineSection === "function") {
+    window.LoreManagerUI.openWorldlineSection(tab);
+  }
+  switchTab("lorebooks");
+}
+
+async function triggerWorldlineProposeFromInspector() {
+  const sess = DATA && DATA.active_session;
+  if (!sess) return;
+  try {
+    const res = await api("/api/worldline/propose", {
+      session_id: sess.id,
+      branch_id: sess.active_branch || "main",
+    });
+    const added = Number((res && res.added) || 0);
+    const total = Array.isArray(res && res.pending_diffs) ? res.pending_diffs.length : 0;
+    if (added > 0) toast(`🌌 检测到 ${added} 条新的世界线变动建议（共 ${total} 条待审核）`);
+    else toast(total > 0 ? `🌌 暂无新增冲突（当前有 ${total} 条待审核）` : "🌌 暂未检测到新的世界线冲突");
+    await refresh(true);
+  } catch (err) {
+    toast("世界线检测失败：" + (err.message || err));
+  }
+}
+
+function _bindWorldlineStageEvents(body) {
+  if (!body || body._wlStageBound) return;
+  body._wlStageBound = true;
+  body.addEventListener("click", (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest("[data-wl-stage-action]") : null;
+    if (!btn || !body.contains(btn)) return;
+    const act = btn.getAttribute("data-wl-stage-action") || "";
+    const diffId = btn.getAttribute("data-diff-id") || "";
+    if (act === "toggle-collapse") {
+      WORLDLINE_DIFFS_COLLAPSED = !WORLDLINE_DIFFS_COLLAPSED;
+      renderStage({ preserveScroll: true });
+    } else if (act === "open-worldline-panel") {
+      openWorldlineManagerPanel("entries");
+    } else if (act === "accept-diff") {
+      resolveWorldlineDiff(diffId, "accept");
+    } else if (act === "ignore-diff") {
+      resolveWorldlineDiff(diffId, "ignore");
+    } else if (act === "start-edit-diff") {
+      WORLDLINE_EDITING_DIFF_ID = diffId;
+      renderStage({ preserveScroll: true });
+    } else if (act === "cancel-edit-diff") {
+      WORLDLINE_EDITING_DIFF_ID = null;
+      renderStage({ preserveScroll: true });
+    } else if (act === "confirm-edit-diff") {
+      const card = btn.closest("[data-wl-diff-card]");
+      const panel = card ? card.querySelector("[data-wl-edit-panel]") : null;
+      if (!panel) return;
+      const getVal = (field) => {
+        const el = panel.querySelector(`[data-wl-edit-field="${field}"]`);
+        return el ? el.value : "";
+      };
+      const keys = String(getVal("keys") || "")
+        .replace(/[，；;]/g, ",")
+        .split(/[,\n]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const edits = {
+        mode: getVal("mode") || "override",
+        title: getVal("title").trim() || "未命名变动",
+        content: getVal("content"),
+        keys,
+        target_base_uid: getVal("target_base_uid").trim(),
+        category: getVal("category").trim(),
+      };
+      resolveWorldlineDiff(diffId, "edit_accept", edits);
+    }
+  });
+}
+
+function _bindWorldlineInspectorEvents(ins) {
+  if (!ins || ins._wlInspBound) return;
+  ins._wlInspBound = true;
+  ins.addEventListener("click", (ev) => {
+    const btn = ev.target && ev.target.closest ? ev.target.closest("[data-wl-insp-action]") : null;
+    if (!btn || !ins.contains(btn)) return;
+    const act = btn.getAttribute("data-wl-insp-action") || "";
+    if (act === "open-panel") {
+      openWorldlineManagerPanel("entries");
+    } else if (act === "propose") {
+      triggerWorldlineProposeFromInspector();
+    }
+  });
 }
 
 function renderStage(opts = {}) {
@@ -476,15 +828,17 @@ function renderStage(opts = {}) {
           const ct = Number(u.cached_tokens || 0);
           const mt = Number(u.miss_tokens != null ? u.miss_tokens : Math.max(0, pt - ct));
           const ot = Number(u.completion_tokens || 0);
+          const rt = Number(u.reasoning_tokens || 0);
           const pct = u.hit_rate != null ? Number(u.hit_rate) : Math.min(100, Math.round((ct / pt) * 100));
           const fmtNum = (n) => Number(n || 0).toLocaleString("en-US");
-          const tip = `${u.model ? `模型：${u.model} · ` : ""}总输入 ${fmtNum(pt)}t ｜ 缓存命中 ${fmtNum(ct)}t（${pct}%） ｜ 未命中 ${fmtNum(mt)}t${ot > 0 ? ` ｜ 输出 ${fmtNum(ot)}t` : ""}`;
+          const tip = `${u.model ? `模型：${u.model} · ` : ""}总输入 ${fmtNum(pt)}t ｜ 缓存命中 ${fmtNum(ct)}t（${pct}%） ｜ 未命中 ${fmtNum(mt)}t${ot > 0 ? ` ｜ 输出 ${fmtNum(ot)}t` : ""}${rt > 0 ? ` ｜ 思考 ${fmtNum(rt)}t` : ""}`;
           const cachePill = ct > 0
             ? `<span class="tag green" title="${esc(tip)}">⚡ 缓存命中 ${pct}% · 省 ${fmtNum(ct)}t</span>`
             : `<span class="tag" style="color:var(--text-muted);" title="${esc(tip)}">🧊 冷启动 · 写入缓存 ${fmtNum(pt)}t</span>`;
           const detailItems = [
             `<span title="${esc(tip)}">未命中 ${fmtNum(mt)}t</span>`,
             ot > 0 ? `<span>输出 ${fmtNum(ot)}t</span>` : "",
+            rt > 0 ? `<span class="tag gold" style="font-size:10.5px;" title="本轮思考推理消耗的 Token">🧠 思考 ${fmtNum(rt)}t</span>` : "",
             u.model ? `<span class="tag" style="font-size:10.5px;opacity:0.85;">${esc(u.model)}</span>` : "",
           ].filter(Boolean).join(`<span style="opacity:0.4;">·</span>`);
           usageFooterHtml = `
@@ -535,6 +889,17 @@ function renderStage(opts = {}) {
              </div>`
           : "";
         const eventBadgesStr = [npcBadges, rmNpcBadges, compBadges, marryBadges, childBadges, affBadges, checkBadge].filter(Boolean).join("");
+        let extractStatusHtml = "";
+        if (m.role === "assistant") {
+          const extSt = String(m.extract_status || "");
+          if (extSt === "pending") {
+            extractStatusHtml = `<div class="msg-extract-status" style="margin-top:6px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><span class="tag accent" style="font-size:11.5px;opacity:0.9;">📋 场记后台提取中…</span></div>`;
+          } else if (extSt === "failed") {
+            const nodeId = String(m.id || m.node_id || "");
+            const errTip = m.extract_error ? `失败原因：${m.extract_error}` : "后台状态提取失败，点击手动补提取";
+            extractStatusHtml = `<div class="msg-extract-status" style="margin-top:6px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;"><button type="button" class="btn sm" data-node-id="${esc(nodeId)}" title="${esc(errTip)}" style="font-size:11.5px;padding:2px 8px;border-color:rgba(242,109,125,0.45);color:var(--red);" onclick="if(typeof retryTurnExtraction==='function')retryTurnExtraction(this.getAttribute('data-node-id'))">🔄 手动补提取状态</button>${m.extract_error ? `<span style="font-size:11px;color:var(--text-muted);">${esc(String(m.extract_error).slice(0, 80))}</span>` : ""}</div>`;
+          }
+        }
         return `
           <article class="msg-card ${m.role}">
             <div class="msg-head">
@@ -572,13 +937,16 @@ function renderStage(opts = {}) {
             ${m.act_clear && typeof renderActClearBanner === "function" ? renderActClearBanner(m.act_clear) : ""}
             ${inlineChoicesHtml}
             ${loreTags}
+            ${extractStatusHtml}
             ${usageFooterHtml}
           </article>
         `;
       }).join("")}
       ${typeof renderStreamingBubblesHtml === "function" ? renderStreamingBubblesHtml(sess) : ""}
+      ${renderWorldlineDiffCardsHtml(sess)}
     </div>
   `;
+  _bindWorldlineStageEvents(body);
   if (opts.preserveScroll && body) {
     body.scrollTop = prevTop;
   }
@@ -950,7 +1318,7 @@ function renderInspector(opts = {}) {
     const grLevel = sess.chapter_grounding || "full";
     const syncAvail = Number(sess.scenario_sync_available || 0);
     return `
-      <h3><span>📜 当前剧本：${esc(sc.name)}</span></h3>
+      <h3 style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;"><span>📜 当前剧本：${esc(sc.name)}</span>${typeof renderPrefetchPillHtml === "function" ? renderPrefetchPillHtml(sess) : ""}</h3>
       ${grNovel ? `
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:8px;padding:5px 8px;border-radius:8px;background:rgba(155,135,245,0.08);border:1px solid var(--border);font-size:11.5px;">
           <span title="每进入新幕的首轮一次性载入当前幕原著正文，同幕后续轮次自动走前缀缓存不重复计费" style="color:var(--text-muted);white-space:nowrap;flex-shrink:0;">📖 原著细节</span>
@@ -1050,11 +1418,23 @@ function renderInspector(opts = {}) {
     </div>
   `;
 
+  const wlOverlayN = Number(sess.worldline_overlay_count || 0);
+  const wlMemoirsN = Number(sess.worldline_memoirs_count || 0);
+  const wlPendingN = Array.isArray(sess.pending_worldline_diffs) ? sess.pending_worldline_diffs.length : 0;
   panels.lorebooks = `
     <h3><span>📖 挂载世界书</span></h3>
     ${sess.character_book ? `<div class="tag accent" style="margin-bottom:6px;display:inline-block;">✦ 角色卡内置书：${esc(sess.character_book.name)}</div>` : ""}
     ${bookCheckboxes || `<div style="font-size:12px;color:var(--text-muted);">暂无独立世界书</div>`}
     ${lore.length ? `<div style="margin-top:8px;font-size:11px;color:var(--text-muted);">本楼触发：${lore.map(x => `「${esc(x)}」`).join(" ")}</div>` : ""}
+    <div style="margin-top:9px;padding-top:8px;border-top:1px dashed var(--border);display:flex;flex-direction:column;gap:5px;">
+      <div style="display:flex;gap:5px;align-items:center;">
+        <button type="button" class="btn sm ${wlPendingN > 0 ? "primary" : ""}" style="flex:1;justify-content:center;" data-wl-insp-action="open-panel" title="在世界书管理器中管理当前分支的动态世界线覆写、人物回忆录与快照回滚">
+          🌌 世界线覆写 (${wlOverlayN}) · 回忆录 (${wlMemoirsN})
+        </button>
+        <button type="button" class="btn sm" data-wl-insp-action="propose" title="立即检测最新剧情是否触发世界线冲突或变动">🔍</button>
+      </div>
+      ${wlPendingN > 0 ? `<div style="font-size:11px;color:var(--gold);">⚡ 有 ${wlPendingN} 条世界线变动建议待审核（见剧场底部）</div>` : ""}
+    </div>
   `;
 
   const billingHtml = typeof renderSessionBillingBox === "function" ? renderSessionBillingBox(sess) : "";
@@ -1063,19 +1443,43 @@ function renderInspector(opts = {}) {
     Number(sess.quarantined_facts_count || 0) > 0 ? `<span class="tag" title="已自动隔离 ${sess.quarantined_facts_count} 条其他时间线的未来事实，防止回溯串线">🛡 隔离 ${sess.quarantined_facts_count}</span>` : "",
   ].filter(Boolean).join(" ");
 
+  const memEditOn = Boolean(window._MEM_SUMMARY_EDIT);
   panels.memory = `
     <h3>
       <span>🧠 长期记忆与账单</span>
-      ${memBadges ? `<span style="display:inline-flex;gap:4px;">${memBadges}</span>` : ""}
+      <span style="display:inline-flex;gap:4px;align-items:center;">
+        ${memBadges}
+        <button type="button" class="btn sm" style="padding:2px 7px;font-size:11px;" title="原地编辑长期摘要与关键事实" onclick="toggleMemorySummaryEdit()">${memEditOn ? "完成" : "✎ 编辑"}</button>
+      </span>
     </h3>
     ${billingHtml}
-    ${sess.memory_summary ? `<div style="font-size:12px;color:var(--text-body);margin-bottom:6px;white-space:pre-wrap;">${esc(sess.memory_summary)}</div>` : `<div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">超出上下文窗口时自动沉淀 600~1100 字长期摘要</div>`}
-    ${(sess.key_facts || []).length ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:8px;">${sess.key_facts.map(f => {
+    ${memEditOn ? `
+      <div style="margin-bottom:8px;">
+        <textarea id="memSummaryEditor" rows="5" style="width:100%;font-size:12px;line-height:1.5;padding:6px 8px;border-radius:8px;resize:vertical;" placeholder="输入长期剧情摘要...">${esc(sess.memory_summary || "")}</textarea>
+        <div style="display:flex;gap:5px;justify-content:flex-end;margin-top:5px;">
+          <button type="button" class="btn sm" onclick="toggleMemorySummaryEdit(false)">取消</button>
+          <button type="button" class="btn sm primary" onclick="saveMemorySummaryInline()">💾 保存摘要</button>
+        </div>
+      </div>
+    ` : (sess.memory_summary
+      ? `<div style="font-size:12px;color:var(--text-body);margin-bottom:6px;white-space:pre-wrap;">${esc(sess.memory_summary)}</div>`
+      : `<div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">超出上下文窗口时自动沉淀 600~1100 字长期摘要</div>`)}
+    ${(sess.key_facts || []).length ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px;">${sess.key_facts.map((f, idx) => {
       const txt = typeof f === "string" ? f : f.text;
-      const badge = typeof f === "string" ? "✦" : (f.pinned ? "📌" : `★${f.importance ?? 4}`);
-      const cls = (typeof f === "object" && (f.pinned || (f.importance ?? 4) >= 4)) ? "green" : "";
-      return `<span class="tag ${cls}">${badge} ${esc(txt)}</span>`;
+      const fid = (typeof f === "object" && f.id) ? String(f.id) : "";
+      const isPin = typeof f === "object" && Boolean(f.pinned);
+      const badge = typeof f === "string" ? "✦" : (isPin ? "📌" : `★${f.importance ?? 4}`);
+      const cls = (typeof f === "object" && (isPin || (f.importance ?? 4) >= 4)) ? "green" : "";
+      return `<span class="tag ${cls}" style="display:inline-flex;align-items:center;gap:4px;">
+        <span style="cursor:pointer;" title="点击切换置顶（📌 永久保留）" onclick="toggleKeyFactPin(${idx},'${escJs(fid)}')">${badge}</span>
+        <span>${esc(txt)}</span>
+        <button type="button" style="background:none;border:none;color:var(--red);cursor:pointer;font-size:10.5px;padding:0 1px;line-height:1;" title="删除此条关键事实" onclick="deleteKeyFactItem(${idx},'${escJs(fid)}')">✕</button>
+      </span>`;
     }).join("")}</div>` : ""}
+    <div style="display:flex;gap:5px;margin-bottom:6px;">
+      <input id="memNewFactInput" type="text" style="flex:1;padding:4px 8px;font-size:12px;" placeholder="＋ 添加关键事实（Enter 快速新增）..." onkeydown="if(event.key==='Enter'&&!event.isComposing){event.preventDefault();addKeyFactInline();}" />
+      <button type="button" class="btn sm" onclick="addKeyFactInline()">＋ 记事</button>
+    </div>
     <div style="display:flex;gap:5px;">
       <input id="memRecallInput" type="text" style="flex:1;padding:4px 8px;font-size:12px;" placeholder="检索历史原文（支持别名）..." />
       <button class="btn sm" onclick="runMemoryRecall()">回捞</button>
@@ -1195,6 +1599,7 @@ function renderInspector(opts = {}) {
   }).join("");
 
   ins.innerHTML = toolbarHtml + editHintHtml + renderedPanels;
+  _bindWorldlineInspectorEvents(ins);
   if (!opts.skipScrollRestore && ins) {
     ins.scrollTop = prevInsTop;
   }
@@ -1398,9 +1803,12 @@ function renderCodex() {
           <div class="codex-card ${isCompTab ? "companion" : ""}" style="${isKidTab ? "border-color:rgba(234,185,109,0.5);" : ""}">
             <div class="codex-card-head">
               <div class="codex-card-identity">
-                ${ent.avatar
-                  ? `<img class="avatar" style="width:46px;height:46px;border-radius:11px;cursor:pointer;flex-shrink:0;" title="点击更换或 AI 生成头像" onclick="openAvatarStudio('entity','${escJs(ent.id)}','${escJs(ent.name)}','${escJs(ent.avatar)}')" src="${esc(ent.avatar)}" />`
-                  : `<div class="avatar" style="width:46px;height:46px;border-radius:11px;font-size:18px;cursor:pointer;flex-shrink:0;" title="点击上传或 AI 生成头像" onclick="openAvatarStudio('entity','${escJs(ent.id)}','${escJs(ent.name)}','')">${esc(String(ent.name || "?").trim().slice(0, 1))}</div>`}
+                ${(() => {
+                  const av = resolveEntityAvatarFallback(ent);
+                  return av
+                    ? `<img class="avatar" style="width:46px;height:46px;border-radius:11px;cursor:pointer;flex-shrink:0;" title="点击更换或 AI 生成头像" onclick="openAvatarStudio('entity','${escJs(ent.id)}','${escJs(ent.name)}','${escJs(av)}')" src="${esc(av)}" />`
+                    : `<div class="avatar" style="width:46px;height:46px;border-radius:11px;font-size:18px;cursor:pointer;flex-shrink:0;" title="点击上传或 AI 生成头像" onclick="openAvatarStudio('entity','${escJs(ent.id)}','${escJs(ent.name)}','')">${esc(String(ent.name || "?").trim().slice(0, 1))}</div>`;
+                })()}
                 <div class="codex-card-meta">
                   <div class="codex-card-name">${isKidTab ? "👶" : (isMarried ? "💍" : (isCompTab ? "💞" : "👤"))} ${esc(ent.name)}</div>
                   <div class="codex-card-sub">${esc(isKidTab ? `双亲：主角 × ${ent.parent_name || "伴侣"} · ${ent.age_stage || "幼年期"}` : (ent.role || "身份待探明"))} · ${isKidTab ? "诞生" : "初遇"} F${ent.first_floor ?? "?"}</div>
@@ -3133,6 +3541,114 @@ if (window.ExtCenterUI && typeof window.ExtCenterUI.setHooks === "function") {
   };
   apply();
 })();
+
+function _cleanEntityBaseName(raw) {
+  return String(raw || "")
+    .replace(/\s*[（(][^）)]*[）)]\s*/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function resolveEntityAvatarFallback(ent) {
+  if (!ent || ent.avatar_cleared) return "";
+  if (ent.avatar) return ent.avatar;
+  const chars = (DATA && Array.isArray(DATA.characters)) ? DATA.characters : [];
+  if (ent.promoted_card_id) {
+    const byId = chars.find(c => c && c.id === ent.promoted_card_id && c.avatar);
+    if (byId) return byId.avatar;
+  }
+  const targets = new Set();
+  const addName = (n) => {
+    const s = String(n || "").trim().toLowerCase();
+    if (s) targets.add(s);
+    const b = _cleanEntityBaseName(n);
+    if (b) targets.add(b);
+  };
+  addName(ent.name);
+  if (Array.isArray(ent.aliases)) ent.aliases.forEach(addName);
+  if (targets.size) {
+    for (const c of chars) {
+      if (!c || !c.avatar) continue;
+      const cn = String(c.name || "").trim().toLowerCase();
+      const cb = _cleanEntityBaseName(c.name);
+      if ((cn && targets.has(cn)) || (cb && targets.has(cb))) {
+        return c.avatar;
+      }
+    }
+  }
+  return "";
+}
+
+function toggleMemorySummaryEdit(forceState) {
+  window._MEM_SUMMARY_EDIT = typeof forceState === "boolean" ? forceState : !window._MEM_SUMMARY_EDIT;
+  renderInspector();
+}
+
+async function saveMemorySummaryInline() {
+  const el = document.getElementById("memSummaryEditor");
+  if (!el) return;
+  try {
+    await api("/api/session/memory", {
+      action: "set_summary",
+      memory_summary: el.value,
+    });
+    window._MEM_SUMMARY_EDIT = false;
+    toast("💾 长期摘要已保存");
+    await refresh(true);
+  } catch (err) {
+    toast("保存失败：" + (err.message || err));
+  }
+}
+
+async function addKeyFactInline() {
+  const el = document.getElementById("memNewFactInput");
+  if (!el) return;
+  const txt = (el.value || "").trim();
+  if (!txt) {
+    toast("请先输入关键事实内容");
+    return;
+  }
+  try {
+    await api("/api/session/memory", {
+      action: "add_fact",
+      fact_text: txt,
+      pinned: true,
+    });
+    el.value = "";
+    toast("📌 已新增关键事实");
+    await refresh(true);
+  } catch (err) {
+    toast("新增失败：" + (err.message || err));
+  }
+}
+
+async function deleteKeyFactItem(idx, factId) {
+  try {
+    await api("/api/session/memory", {
+      action: "delete_fact",
+      fact_index: idx,
+      fact_id: factId || "",
+    });
+    toast("🗑 已删除该条关键事实");
+    await refresh(true);
+  } catch (err) {
+    toast("删除失败：" + (err.message || err));
+  }
+}
+
+async function toggleKeyFactPin(idx, factId) {
+  try {
+    await api("/api/session/memory", {
+      action: "toggle_pin",
+      fact_index: idx,
+      fact_id: factId || "",
+    });
+    await refresh(true);
+  } catch (err) {
+    toast("操作失败：" + (err.message || err));
+  }
+}
 
 try {
   const _initTab = new URLSearchParams(window.location.search).get("tab");

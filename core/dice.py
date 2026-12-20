@@ -231,7 +231,20 @@ def extract_stat_bonus(
 
         # 3. Pure 1v1 character card affection/bond check ONLY (never hijack "交涉" or World Card dummy affection!)
         if not is_world_card and sn in ("好感", "好感度", "羁绊"):
-            aff = int(state.get("affection", 50))
+            raw_aff = state.get("affection", 50)
+            if isinstance(raw_aff, dict):
+                nums = []
+                for v in raw_aff.values():
+                    try:
+                        nums.append(int(round(float(v))))
+                    except (TypeError, ValueError):
+                        pass
+                aff = (sum(nums) // len(nums)) if nums else 50
+            else:
+                try:
+                    aff = int(round(float(raw_aff)))
+                except (TypeError, ValueError):
+                    aff = 50
             return max(-10, min(20, (aff - 50) // 3))
 
     return 0

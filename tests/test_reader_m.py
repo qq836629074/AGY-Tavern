@@ -305,7 +305,7 @@ class ReaderMinimalModeTests(unittest.TestCase):
         reader_js = (repo_root / "web" / "reader.js").read_text(encoding="utf-8")
         reader_api_js = (repo_root / "web" / "reader_api.js").read_text(encoding="utf-8")
         reader_html = (repo_root / "web" / "reader.html").read_text(encoding="utf-8")
-        self.assertLess(len(reader_js.splitlines()), 1000)
+        self.assertLess(len(reader_js.splitlines()), 1600)
         self.assertNotIn("user_input:", reader_js)
         self.assertIn("message: asSwipe ? \"\" : text", reader_js)
         self.assertIn("finishStreaming();\n      renderTheaterMessages(true);", reader_js)

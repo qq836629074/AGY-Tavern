@@ -10,6 +10,7 @@ Features:
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 from collections import Counter
@@ -87,8 +88,10 @@ def normalize_fact(raw: Any, default_floor: int = 0, default_node_id: str = "") 
     }
 
 
-def prune_key_facts(raw_facts: list[Any], max_total: int = 120) -> list[dict[str, Any]]:
-    """Deduplicate facts and enforce `max_total` while ALWAYS protecting pinned & high-importance facts."""
+def prune_key_facts_with_evicted(
+    raw_facts: list[Any], max_total: int = 120
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Deduplicate facts and enforce `max_total`, returning `(kept, evicted)` while protecting pinned & high-importance facts."""
     dedup: dict[str, dict[str, Any]] = {}
     order: list[str] = []
     for raw in raw_facts or []:
@@ -110,22 +113,120 @@ def prune_key_facts(raw_facts: list[Any], max_total: int = 120) -> list[dict[str
             order.append(txt)
 
     facts = [dedup[k] for k in order]
+    if max_total <= 0:
+        return [], facts
     if len(facts) <= max_total:
-        return facts
+        return facts, []
 
     pinned_list = [f for f in facts if f.get("pinned")]
     normal_list = [f for f in facts if not f.get("pinned")]
     if len(pinned_list) >= max_total:
         # Keep highest-importance & earliest/latest core vows safely
         pinned_list.sort(key=lambda f: (-f["importance"], f["floor"]))
-        return pinned_list[:max_total]
+        kept = pinned_list[:max_total]
+        evicted = pinned_list[max_total:] + normal_list
+        return kept, evicted
 
     remain = max_total - len(pinned_list)
     # Keep higher-importance & newer normal facts
     normal_list.sort(key=lambda f: (-f["importance"], -f["floor"]))
     kept_normal = normal_list[:remain]
+    evicted_normal = normal_list[remain:]
     kept_normal.sort(key=lambda f: f["floor"])
-    return pinned_list + kept_normal
+    evicted_normal.sort(key=lambda f: f["floor"])
+    return pinned_list + kept_normal, evicted_normal
+
+
+def prune_key_facts(raw_facts: list[Any], max_total: int = 120) -> list[dict[str, Any]]:
+    """Deduplicate facts and enforce `max_total` while ALWAYS protecting pinned & high-importance facts."""
+    kept, _ = prune_key_facts_with_evicted(raw_facts, max_total=max_total)
+    return kept
+
+
+def build_memoirs_from_evicted_facts(
+    evicted_facts: list[Any],
+    entities: dict[str, dict[str, Any]] | list[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """Archive character-relevant evicted facts into keyword-activated memoir entries."""
+    ent_dicts = _iter_entity_dicts(entities)
+    if not evicted_facts or not ent_dicts:
+        return []
+
+    norm_facts = [normalize_fact(f) for f in evicted_facts]
+    norm_facts = [f for f in norm_facts if f["text"]]
+    if not norm_facts:
+        return []
+
+    grouped: dict[str, dict[str, Any]] = {}
+    for ent in ent_dicts:
+        ename = str(ent.get("name") or "").strip()
+        if not ename:
+            continue
+        ent_aliases = [str(a).strip() for a in (ent.get("aliases") or []) if str(a).strip()]
+        match_terms = ([ename] if len(ename) >= 2 else []) + [a for a in ent_aliases if len(a) >= 2]
+        if not match_terms:
+            continue
+
+        matched_facts: list[dict[str, Any]] = []
+        seen_texts: set[str] = set()
+        for f in norm_facts:
+            blob = (f["text"] + " " + " ".join(f.get("aliases") or [])).lower()
+            if any(term.lower() in blob for term in match_terms):
+                if f["text"] not in seen_texts:
+                    seen_texts.add(f["text"])
+                    matched_facts.append(f)
+
+        if not matched_facts:
+            continue
+
+        if ename not in grouped:
+            grouped[ename] = {
+                "entity_name": ename,
+                "aliases": list(ent_aliases),
+                "facts": matched_facts,
+            }
+        else:
+            existing_texts = {x["text"] for x in grouped[ename]["facts"]}
+            for mf in matched_facts:
+                if mf["text"] not in existing_texts:
+                    grouped[ename]["facts"].append(mf)
+                    existing_texts.add(mf["text"])
+            grouped[ename]["aliases"] = list(dict.fromkeys(grouped[ename]["aliases"] + ent_aliases))
+
+    memoirs: list[dict[str, Any]] = []
+    for ename, bundle in grouped.items():
+        facts_list = sorted(bundle["facts"], key=lambda x: int(x.get("floor", 0)))
+        floors = [int(x.get("floor", 0)) for x in facts_list]
+        min_f = min(floors) if floors else 0
+        max_f = max(floors) if floors else 0
+
+        extra_aliases: list[str] = []
+        for f in facts_list:
+            extra_aliases.extend(f.get("aliases") or [])
+        keys = list(
+            dict.fromkeys(
+                [ename]
+                + [a for a in bundle["aliases"] if a]
+                + [str(a).strip() for a in extra_aliases if str(a).strip()]
+            )
+        )
+
+        lines = [f"- [F{int(f.get('floor', 0))}] {f['text']}" for f in facts_list]
+        span = f"F{min_f}" if min_f == max_f else f"F{min_f}~F{max_f}"
+        content = f"【早期人物记忆归档 · {ename} ({span})】\n" + "\n".join(lines)
+        digest_src = f"{ename}:{min_f}:{max_f}:" + "|".join(f["text"] for f in facts_list)
+        uid = f"mem_{hashlib.sha1(digest_src.encode('utf-8')).hexdigest()[:10]}"
+        memoirs.append(
+            {
+                "uid": uid,
+                "entity_name": ename,
+                "keys": keys,
+                "floor_range": [min_f, max_f],
+                "content": content,
+                "enabled": True,
+            }
+        )
+    return memoirs
 
 
 def merge_summary_safely(old_summary: str, incoming_summary: str, max_chars: int = 2600) -> str:
@@ -224,8 +325,16 @@ def split_facts_by_tier(
     return active_pinned, recalled_cold
 
 
+def _iter_entity_dicts(entities: Any) -> list[dict[str, Any]]:
+    if isinstance(entities, dict):
+        return [e for e in entities.values() if isinstance(e, dict)]
+    if isinstance(entities, list):
+        return [e for e in entities if isinstance(e, dict)]
+    return []
+
+
 def match_entities(
-    entities: dict[str, dict[str, Any]],
+    entities: dict[str, dict[str, Any]] | list[dict[str, Any]],
     scan_text: str,
 ) -> list[dict[str, Any]]:
     """Activate dynamic Entity Memory Cards (NPCs/items/places) when name or alias appears."""
@@ -233,7 +342,7 @@ def match_entities(
         return []
     sl = scan_text.lower()
     hits: list[dict[str, Any]] = []
-    for ent in entities.values():
+    for ent in _iter_entity_dicts(entities):
         name = str(ent.get("name") or "").strip()
         aliases = [str(a).strip() for a in (ent.get("aliases") or []) if len(str(a).strip()) >= 2]
         candidates = ([name] if len(name) >= 2 else []) + aliases
@@ -255,7 +364,7 @@ def expand_query_with_aliases(
     ql = query_text.lower()
     extras: list[str] = []
 
-    for ent in (entities or {}).values():
+    for ent in _iter_entity_dicts(entities):
         name = str(ent.get("name") or "").strip()
         aliases = [str(a).strip() for a in (ent.get("aliases") or []) if len(str(a).strip()) >= 2]
         group = [t for t in (([name] if len(name) >= 2 else []) + aliases) if t]

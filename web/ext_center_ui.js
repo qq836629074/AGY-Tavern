@@ -87,6 +87,9 @@
     activeSpriteJob: null,
     activeCgJob: null,
     pollTimer: null,
+    pollInFlight: false,
+    pollFailCount: 0,
+    allowBackgroundPoll: false,
     // Galgame TTS cancellation & overlap guard
     ttsGen: 0,
     ttsAbort: null,
@@ -387,16 +390,48 @@
     return res;
   }
 
-  function _stopPollingIfIdle() {
-    var sRunning = S.activeSpriteJob && (S.activeSpriteJob.status === "running" || S.activeSpriteJob.status === "queued");
-    var cRunning = S.activeCgJob && (S.activeCgJob.status === "running" || S.activeCgJob.status === "queued");
-    if (!sRunning && !cRunning && S.pollTimer) {
+  var MAX_POLL_FAILS = 3;
+
+  function _isJobActive(job) {
+    return Boolean(job && (job.status === "running" || job.status === "queued"));
+  }
+
+  function _isModalOpen() {
+    var bd = document.getElementById("extCenterBackdrop");
+    return Boolean(bd && bd.classList.contains("open"));
+  }
+
+  function _canPoll() {
+    if (typeof document !== "undefined" && document.hidden) return false;
+    if (!_isJobActive(S.activeSpriteJob) && !_isJobActive(S.activeCgJob)) return false;
+    if (_isModalOpen()) return S.activeTab === "image" || S.allowBackgroundPoll;
+    return S.allowBackgroundPoll;
+  }
+
+  function _pausePolling() {
+    if (S.pollTimer) {
       clearInterval(S.pollTimer);
       S.pollTimer = null;
     }
   }
 
+  function _setStatusText(msg, isErr) {
+    var statusEl = document.getElementById("extCenterStatus");
+    if (statusEl) {
+      statusEl.textContent = msg;
+      statusEl.className = "extc-status " + (isErr ? "err" : "ok");
+    }
+  }
+
+  function _stopPollingIfIdle() {
+    if (!_isJobActive(S.activeSpriteJob) && !_isJobActive(S.activeCgJob)) {
+      _pausePolling();
+      S.allowBackgroundPoll = false;
+    }
+  }
+
   function _ensurePolling() {
+    if (!_canPoll()) return;
     if (S.pollTimer) return;
     S.pollTimer = setInterval(function () {
       _pollActiveJobs();
@@ -404,46 +439,107 @@
   }
 
   async function _pollActiveJobs() {
+    if (S.pollInFlight) return;
+    if (!_canPoll()) {
+      _pausePolling();
+      return;
+    }
+    S.pollInFlight = true;
     var changed = false;
-    if (S.activeSpriteJob && (S.activeSpriteJob.status === "running" || S.activeSpriteJob.status === "queued")) {
-      var sr = await _apiJson("/api/ext/image/jobs/" + encodeURIComponent(S.activeSpriteJob.job_id), { method: "GET" });
-      if (sr && sr.ok) {
-        S.activeSpriteJob = sr;
-        changed = true;
-        if (sr.status === "done") {
-          _toast("立绘锻造完成（成功 " + sr.succeeded + "/" + sr.total + "）" + (sr.rembg_fallback ? " · 已回退前端抠图" : ""));
-          if (typeof S.onSpritesUpdated === "function") {
-            try { S.onSpritesUpdated(sr.avatar_key, sr.sprite_manifest || sr.slots); } catch (e) {}
+    try {
+      if (_isJobActive(S.activeSpriteJob)) {
+        try {
+          var sr = await _apiJson("/api/ext/image/jobs/" + encodeURIComponent(S.activeSpriteJob.job_id), { method: "GET" });
+          if (sr && sr.ok) {
+            S.pollFailCount = 0;
+            S.activeSpriteJob = sr;
+            changed = true;
+            if (sr.status === "done") {
+              _toast("立绘锻造完成（成功 " + sr.succeeded + "/" + sr.total + "）" + (sr.rembg_fallback ? " · 已回退前端抠图" : ""));
+              _setStatusText("立绘锻造已完成（成功 " + sr.succeeded + "/" + sr.total + "）", false);
+              if (typeof S.onSpritesUpdated === "function") {
+                try { S.onSpritesUpdated(sr.avatar_key, sr.sprite_manifest || sr.slots); } catch (e) {}
+              }
+              if (window.VNStageUI && typeof window.VNStageUI.refreshSprites === "function") {
+                try { window.VNStageUI.refreshSprites(sr.avatar_key); } catch (e) {}
+              }
+            } else if (sr.status === "cancelled") {
+              _toast("立绘锻造任务已取消");
+              _setStatusText("立绘锻造任务已取消", false);
+            } else if (sr.status === "error") {
+              var sErr = sr.error || "请检查引擎";
+              _toast("立绘锻造失败: " + sErr, true);
+              _setStatusText("立绘锻造失败: " + sErr, true);
+            } else if (!_isJobActive(sr)) {
+              var sEndMsg = sr.error || ("任务已结束 (" + (sr.status || "unknown") + ")");
+              _toast("立绘锻造已停止: " + sEndMsg, true);
+              _setStatusText("立绘锻造已停止: " + sEndMsg, true);
+            }
+          } else {
+            var sNotOk = (sr && sr.error) || "任务不存在或已过期";
+            S.activeSpriteJob = Object.assign({}, S.activeSpriteJob, { status: "expired", error: sNotOk });
+            changed = true;
+            _toast("立绘锻造轮询已停止: " + sNotOk, true);
+            _setStatusText("立绘锻造已停止: " + sNotOk, true);
           }
-          if (window.VNStageUI && typeof window.VNStageUI.refreshSprites === "function") {
-            try { window.VNStageUI.refreshSprites(sr.avatar_key); } catch (e) {}
-          }
-        } else if (sr.status === "cancelled") {
-          _toast("立绘锻造任务已取消");
-        } else if (sr.status === "error") {
-          _toast("立绘锻造失败: " + (sr.error || "请检查引擎"), true);
+        } catch (err) {
+          S.pollFailCount += 1;
         }
       }
-    }
-    if (S.activeCgJob && (S.activeCgJob.status === "running" || S.activeCgJob.status === "queued")) {
-      var cr = await _apiJson("/api/ext/image/jobs/" + encodeURIComponent(S.activeCgJob.job_id), { method: "GET" });
-      if (cr && cr.ok) {
-        S.activeCgJob = cr;
-        changed = true;
-        if (cr.status === "done" && cr.result) {
-          _toast("16:9 剧情 CG 已生成并绑定到楼层 #" + cr.floor);
-          if (typeof S.onFloorCgReady === "function") {
-            try { S.onFloorCgReady(cr.result); } catch (e) {}
+      if (_isJobActive(S.activeCgJob)) {
+        try {
+          var cr = await _apiJson("/api/ext/image/jobs/" + encodeURIComponent(S.activeCgJob.job_id), { method: "GET" });
+          if (cr && cr.ok) {
+            S.pollFailCount = 0;
+            S.activeCgJob = cr;
+            changed = true;
+            if (cr.status === "done" && cr.result) {
+              _toast("16:9 剧情 CG 已生成并绑定到楼层 #" + cr.floor);
+              _setStatusText("16:9 剧情 CG 已生成（楼层 #" + cr.floor + "）", false);
+              if (typeof S.onFloorCgReady === "function") {
+                try { S.onFloorCgReady(cr.result); } catch (e) {}
+              }
+            } else if (cr.status === "cancelled") {
+              _toast("剧情 CG 任务已取消");
+              _setStatusText("剧情 CG 任务已取消", false);
+            } else if (cr.status === "error") {
+              var cErr = cr.error || "请检查引擎";
+              _toast("剧情 CG 生成失败: " + cErr, true);
+              _setStatusText("剧情 CG 生成失败: " + cErr, true);
+            } else if (!_isJobActive(cr)) {
+              var cEndMsg = cr.error || ("任务已结束 (" + (cr.status || "unknown") + ")");
+              _toast("剧情 CG 轮询已停止: " + cEndMsg, true);
+              _setStatusText("剧情 CG 已停止: " + cEndMsg, true);
+            }
+          } else {
+            var cNotOk = (cr && cr.error) || "任务不存在或已过期";
+            S.activeCgJob = Object.assign({}, S.activeCgJob, { status: "expired", error: cNotOk });
+            changed = true;
+            _toast("剧情 CG 轮询已停止: " + cNotOk, true);
+            _setStatusText("剧情 CG 已停止: " + cNotOk, true);
           }
-        } else if (cr.status === "cancelled") {
-          _toast("剧情 CG 任务已取消");
-        } else if (cr.status === "error") {
-          _toast("剧情 CG 生成失败: " + (cr.error || "请检查引擎"), true);
+        } catch (err2) {
+          S.pollFailCount += 1;
         }
       }
+      if (S.pollFailCount >= MAX_POLL_FAILS) {
+        var netStopMsg = "后台任务状态轮询连续失败 " + MAX_POLL_FAILS + " 次，已停止轮询";
+        if (_isJobActive(S.activeSpriteJob)) {
+          S.activeSpriteJob = Object.assign({}, S.activeSpriteJob, { status: "error", error: netStopMsg });
+          changed = true;
+        }
+        if (_isJobActive(S.activeCgJob)) {
+          S.activeCgJob = Object.assign({}, S.activeCgJob, { status: "error", error: netStopMsg });
+          changed = true;
+        }
+        _toast(netStopMsg, true);
+        _setStatusText(netStopMsg, true);
+      }
+    } finally {
+      S.pollInFlight = false;
+      if (changed && _isModalOpen()) _renderBody();
+      _stopPollingIfIdle();
     }
-    if (changed) _renderBody();
-    _stopPollingIfIdle();
   }
 
   async function startSpriteForge(opts) {
@@ -454,6 +550,8 @@
     });
     if (res && res.ok && res.job_id) {
       S.activeSpriteJob = res;
+      S.pollFailCount = 0;
+      if (!_isModalOpen()) S.allowBackgroundPoll = true;
       _ensurePolling();
       _toast("已启动后台 6 表情立绘锻造（不阻塞界面）");
       _renderBody();
@@ -474,6 +572,8 @@
     });
     if (res && res.ok && res.job_id) {
       S.activeSpriteJob = res;
+      S.pollFailCount = 0;
+      if (!_isModalOpen()) S.allowBackgroundPoll = true;
       _ensurePolling();
       _toast("正在重绘单表情槽位：" + slot);
       _renderBody();
@@ -495,6 +595,7 @@
       if (S.activeCgJob && S.activeCgJob.job_id === jid) S.activeCgJob = res;
       _toast("已发送取消信号");
       _renderBody();
+      _stopPollingIfIdle();
     }
     return res;
   }
@@ -507,6 +608,8 @@
     });
     if (res && res.ok && res.job_id) {
       S.activeCgJob = res;
+      S.pollFailCount = 0;
+      if (!_isModalOpen()) S.allowBackgroundPoll = true;
       _ensurePolling();
       _toast("已启动后台 16:9 剧情 CG 绘制");
       _renderBody();
@@ -590,6 +693,12 @@
         _syncFormIntoState();
         S.activeTab = tabBtn.getAttribute("data-extc-tab") || "image";
         _renderBody();
+        if (_canPoll()) {
+          _ensurePolling();
+          _pollActiveJobs();
+        } else {
+          _pausePolling();
+        }
         return;
       }
       if (ev.target.closest("[data-extc-probe]")) {
@@ -700,7 +809,7 @@
       '  <div class="extc-field"><label>角色外观提示词 Prompt</label><input id="extcForgePrompt" class="extc-input" value="' + _esc((sJob && sJob.character_prompt) || (ctx.charName ? (ctx.charName + ", anime girl") : "")) + '" placeholder="例如: 1girl, silver hair, blue eyes, academy uniform"></div>',
       '  <div class="extc-row">',
       '    <button type="button" class="extc-btn primary" data-extc-forge-sprites' + (sRunning ? " disabled" : "") + '>✨ 开始 6 表情批量锻造</button>',
-      sJob ? '<span class="extc-hint">进度：' + _esc(sJob.done || 0) + "/" + _esc(sJob.total || 6) + " (" + _esc(sJob.percent || 0) + "%) · 状态: " + _esc(sJob.status) + (sJob.rembg_fallback ? " · rembg 已回退" : "") + "</span>" : "",
+      sJob ? '<span class="extc-hint">进度：' + _esc(sJob.done || 0) + "/" + _esc(sJob.total || 6) + " (" + _esc(sJob.percent || 0) + "%) · 状态: " + _esc(sJob.status) + (sJob.error ? (" · " + _esc(sJob.error)) : "") + (sJob.rembg_fallback ? " · rembg 已回退" : "") + "</span>" : "",
       '  </div>',
       sJob ? '<div class="extc-progress"><div style="width:' + Math.min(100, Number(sJob.percent || 0)) + '%"></div></div>' : "",
       sSlotsHtml,
@@ -715,7 +824,7 @@
       '  </div>',
       '  <div class="extc-row">',
       '    <button type="button" class="extc-btn" data-extc-forge-cg' + (cgRunning ? " disabled" : "") + '>🎬 生成 16:9 剧情 CG</button>',
-      cgJob ? '<span class="extc-hint">CG 状态：' + _esc(cgJob.status) + "</span>" : "",
+      cgJob ? '<span class="extc-hint">CG 状态：' + _esc(cgJob.status) + (cgJob.error ? (" · " + _esc(cgJob.error)) : "") + "</span>" : "",
       '  </div>',
       cgPreview,
       '</div>',
@@ -994,9 +1103,15 @@
 
   function open(tab) {
     if (tab === "image" || tab === "voice") S.activeTab = tab;
+    S.allowBackgroundPoll = false;
+    S.pollFailCount = 0;
     var bd = _ensureModal();
     bd.classList.add("open");
     _renderBody();
+    if (_canPoll()) {
+      _ensurePolling();
+      _pollActiveJobs();
+    }
     refreshConfig().then(function () {
       _renderBody();
     });
@@ -1005,6 +1120,22 @@
   function close() {
     var bd = document.getElementById("extCenterBackdrop");
     if (bd) bd.classList.remove("open");
+    S.allowBackgroundPoll = false;
+    _pausePolling();
+  }
+
+  if (typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", function () {
+      if (document.hidden) {
+        _pausePolling();
+      } else if (_canPoll()) {
+        _ensurePolling();
+        _pollActiveJobs();
+      }
+    });
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("pagehide", _pausePolling);
   }
 
   function toggle(tab) {

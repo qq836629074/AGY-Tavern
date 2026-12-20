@@ -310,7 +310,20 @@ def build_hud_html(
     - Allowlisted gstatic Tailwind CDN
     """
     esc = html.escape
-    affection = max(-100, min(100, int(state.get("affection", 50))))
+    raw_aff = state.get("affection", 50)
+    if isinstance(raw_aff, dict):
+        nums = []
+        for v in raw_aff.values():
+            try:
+                nums.append(int(round(float(v))))
+            except (TypeError, ValueError):
+                pass
+        affection = max(-100, min(100, (sum(nums) // len(nums)) if nums else 50))
+    else:
+        try:
+            affection = max(-100, min(100, int(round(float(raw_aff)))))
+        except (TypeError, ValueError):
+            affection = 50
     aff_bar_w = abs(affection)
     aff_bar_bg = "bg-[var(--error)]" if affection < 0 else "bg-[var(--primary)]"
     delta_badge = ""

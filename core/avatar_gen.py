@@ -159,6 +159,7 @@ def save_target_avatar(
             _atomic_write_bytes(dest, png_bytes)
             _cleanup_avatar_exts(store.avatars_dir, av_key, keep_ext=".png")
             ents[tid]["avatar_key"] = av_key
+            ents[tid].pop("avatar_cleared", None)
             # If entity was already promoted to a character card, sync avatar to that card too
             prom_cid = str(ents[tid].get("promoted_card_id") or "").strip()
             if prom_cid:
@@ -291,6 +292,8 @@ def delete_target_avatar(
             ents = sess.get("entities") or {}
             if tid in ents:
                 av_key = str(ents[tid].pop("avatar_key", "") or "").strip()
+                ents[tid].pop("avatar", None)
+                ents[tid]["avatar_cleared"] = True
                 keys_to_unlink = {k for k in (av_key, entity_avatar_key(sess["id"], tid)) if k}
                 for k in keys_to_unlink:
                     _cleanup_avatar_exts(store.avatars_dir, k)

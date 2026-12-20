@@ -16,7 +16,7 @@ import concurrent.futures
 from pathlib import Path
 from typing import Any, Sequence
 
-APP_VERSION = "0.7.3"
+APP_VERSION = "0.7.5"
 GITHUB_REPO = "qq836629074/AGY-Tavern"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 MAX_UPDATE_ZIP_BYTES = 80 * 1024 * 1024
@@ -250,20 +250,113 @@ def check_for_updates(
     }
 
 
+_COMMON_GH_MIRROR_PREFIXES: tuple[str, ...] = (
+    "https://ghfast.top/",
+    "https://ghproxy.com/",
+    "https://mirror.ghproxy.com/",
+    "https://ghp.ci/",
+    "https://gh.ddlc.top/",
+    "https://github.moeyy.xyz/",
+)
+_BLOCKED_PROBE_CONTENT_TYPES: frozenset[str] = frozenset(
+    {
+        "text/html",
+        "application/xhtml+xml",
+        "text/plain",
+    }
+)
+_HTML_SNIFF_PREFIXES: tuple[bytes, ...] = (
+    b"<!doctype html",
+    b"<html",
+    b"<head",
+    b"<script",
+    b"<body",
+)
+_NESTED_GH_URL_RE = re.compile(
+    r"^https?://[^/]+/(https://(?:[\w.-]+\.)?(?:github\.com|githubusercontent\.com)/.+)$",
+    re.IGNORECASE,
+)
+
+
+def _strip_mirror_prefixes(url: str, extra_prefixes: Sequence[str] = ()) -> str:
+    """Strip any known/nested GitHub mirror prefixes so mirror URLs never stack twice."""
+    cur = str(url or "").strip()
+    if not cur:
+        return ""
+    known = [
+        f"{str(p).strip().rstrip('/')}/"
+        for p in (*DEFAULT_MIRROR_PREFIXES, *_COMMON_GH_MIRROR_PREFIXES, *extra_prefixes)
+        if str(p or "").strip()
+    ]
+    for _ in range(5):
+        changed = False
+        for pref in known:
+            if cur.lower().startswith(pref.lower()):
+                cur = cur[len(pref) :].lstrip("/")
+                changed = True
+                break
+        if changed:
+            continue
+        m = _NESTED_GH_URL_RE.match(cur)
+        if m:
+            cur = m.group(1)
+            continue
+        break
+    return cur
+
+
+def _is_valid_probe_payload(resp: Any, status_code: int) -> bool:
+    """Reject fake-200/206 HTML/text error pages returned by hijacked/failing mirrors."""
+    if status_code in (301, 302, 303, 307, 308):
+        return True
+    if status_code not in (200, 206):
+        return False
+    headers = getattr(resp, "headers", None)
+    if headers is not None and hasattr(headers, "get"):
+        raw_ct = headers.get("Content-Type") or headers.get("content-type") or ""
+        ctype = str(raw_ct).split(";", 1)[0].strip().lower()
+        if ctype in _BLOCKED_PROBE_CONTENT_TYPES:
+            return False
+    if hasattr(resp, "read"):
+        try:
+            head = resp.read(512) or b""
+        except Exception:
+            head = b""
+        if isinstance(head, (bytes, bytearray)) and head:
+            head_low = bytes(head).lstrip(b"\xef\xbb\xbf\r\n\t ").lower()
+            if head_low.startswith(_HTML_SNIFF_PREFIXES):
+                return False
+    return True
+
+
 def _probe_url(url: str, timeout: float = 2.0) -> bool:
-    """Lightweight reachability probe: Range 0-0 GET, True on 200/206/3xx."""
+    """Lightweight reachability probe: Range 0-511 GET, rejecting fake-200 HTML error pages."""
     class _NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *a, **k):
             return None
     try:
         req = urllib.request.Request(
-            url, headers={"User-Agent": f"AGY-Tavern/{APP_VERSION}", "Range": "bytes=0-0"}
+            url, headers={"User-Agent": f"AGY-Tavern/{APP_VERSION}", "Range": "bytes=0-511"}
         )
         opener = urllib.request.build_opener(_NoRedirect)
         with opener.open(req, timeout=timeout) as resp:
-            return int(resp.status) in (200, 206, 301, 302, 303, 307, 308)
+            status = getattr(resp, "status", None)
+            if status is None and hasattr(resp, "getcode"):
+                status = resp.getcode()
+            return _is_valid_probe_payload(resp, int(status or 0))
     except urllib.error.HTTPError as exc:
-        return int(exc.code) in (301, 302, 303, 307, 308, 206)
+        try:
+            code = int(getattr(exc, "code", 0) or 0)
+            if code in (301, 302, 303, 307, 308):
+                return True
+            if code == 206:
+                return _is_valid_probe_payload(exc, code)
+            return False
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
     except Exception:
         return False
 
@@ -294,10 +387,11 @@ def build_download_candidates(
     mirrors: Sequence[str] | None = None,
 ) -> list[str]:
     """Build mirror-first fallback URL queue for GitHub release downloads."""
-    url = str(download_url or "").strip()
-    if not url:
+    raw_url = str(download_url or "").strip()
+    if not raw_url:
         return []
     prefixes = tuple(DEFAULT_MIRROR_PREFIXES if mirrors is None else mirrors)
+    url = _strip_mirror_prefixes(raw_url, extra_prefixes=prefixes) or raw_url
     is_github = (
         "github.com/" in url.lower()
         or "githubusercontent.com/" in url.lower()

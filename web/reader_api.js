@@ -49,6 +49,7 @@
       let editOrigUrl = "";
       let editName = activeProf ? (activeProf.name || "") : "自定义 API";
       let curHasKey = Boolean(activeProf && activeProf.has_key);
+      let curReasoningEffort = activeProf ? String(activeProf.reasoning_effort || "") : "";
       const normUrl = (u) => String(u || "").trim().replace(/\/+$/, "").toLowerCase();
 
       // 1. Engine mode switcher
@@ -83,6 +84,7 @@
         editOrigUrl = isNew ? "" : normUrl(p && p.base_url);
         editName = (p && p.name) || "自定义 API";
         curHasKey = Boolean(!isNew && p && p.has_key);
+        curReasoningEffort = isNew ? "" : String((p && p.reasoning_effort) || "");
         provSel.value = (p && p.provider) || "openai_compat";
         urlInp.value = (p && p.base_url) || "";
         modelInp.value = (p && p.model) || "";
@@ -168,15 +170,19 @@
         }, pr.label));
       });
 
-      const collectPayload = () => ({
-        id: editId || undefined,
-        name: editName || modelInp.value.trim() || "极简快速配置",
-        provider: provSel.value || "openai_compat",
-        base_url: urlInp.value.trim(),
-        api_key: keyInp.value.trim(),
-        model: modelInp.value.trim(),
-        activate: true,
-      });
+      const collectPayload = () => {
+        const pl = {
+          id: editId || undefined,
+          name: editName || modelInp.value.trim() || "极简快速配置",
+          provider: provSel.value || "openai_compat",
+          base_url: urlInp.value.trim(),
+          api_key: keyInp.value.trim(),
+          model: modelInp.value.trim(),
+          activate: true,
+        };
+        if (curReasoningEffort) pl.reasoning_effort = curReasoningEffort;
+        return pl;
+      };
 
       const fetchModelsBtn = h("button", {
         cls: "btn-outline",
@@ -276,5 +282,210 @@
     });
   }
 
+  // v0.7.5 Background Pre-Distillation Status Pill & Settings Sheet for /m Theater
+  const _PF = { sessionId: "", pollTimer: null, inFlight: false, status: null, config: null };
+  const _PF_DEF = () => ({ enabled: true, lookahead_steps: 1, workshop_initial_acts: 3, cooldown_sec_on_rate_limit: 30 });
+
+  function _pfCfg(live) {
+    const fromLive = live && live.config && live.config.distill_prefetch;
+    const fromStatus = _PF.status && _PF.status.config;
+    return Object.assign(
+      _PF_DEF(),
+      fromLive && typeof fromLive === "object" ? fromLive : {},
+      fromStatus && typeof fromStatus === "object" ? fromStatus : {},
+      _PF.config && typeof _PF.config === "object" ? _PF.config : {}
+    );
+  }
+
+  function isDirectReadSession(sess) {
+    if (!sess || typeof sess !== "object") return false;
+    const sc = sess.scenario;
+    return Boolean(sc && Array.isArray(sc.acts) && sc.acts.length && (sc.direct_read_mode || sess.chapter_grounding_novel));
+  }
+
+  function stopPoll() {
+    if (_PF.pollTimer) { clearTimeout(_PF.pollTimer); _PF.pollTimer = null; }
+  }
+
+  function computeSummary(statusObj, cfgObj) {
+    const cfg = Object.assign(_PF_DEF(), cfgObj || {});
+    const enabled = statusObj && typeof statusObj.enabled === "boolean" ? statusObj.enabled : Boolean(cfg.enabled);
+    const items = statusObj && Array.isArray(statusObj.items) ? statusObj.items : [];
+    const cachedCount = statusObj && Number.isFinite(Number(statusObj.cached_count))
+      ? Number(statusObj.cached_count) : items.filter((it) => it && it.status === "ready").length;
+    const totalActs = statusObj && Number.isFinite(Number(statusObj.total_acts)) ? Number(statusObj.total_acts) : 0;
+    const cfgSummary = "提前 " + cfg.lookahead_steps + " 幕 · 首蒸 " + cfg.workshop_initial_acts + " 幕 · 冷却 " + cfg.cooldown_sec_on_rate_limit + "s";
+    const cacheSummary = totalActs > 0 ? ("已缓存 " + cachedCount + "/" + totalActs + " 幕") : ("已缓存 " + cachedCount + " 幕");
+    let text = "⚡ 预蒸待机", stateCls = "pf-idle", running = false, extraNote = "";
+    if (!enabled) {
+      text = "💤 预蒸已关"; stateCls = "pf-off"; extraNote = "总开关已关闭，纯直读不消耗后台 Token";
+    } else {
+      const runItem = items.find((it) => it && it.status === "running");
+      const failItem = items.find((it) => it && it.status === "failed");
+      const cdItem = items.find((it) => it && it.status === "cooldown");
+      const readyItem = items.find((it) => it && it.status === "ready");
+      if (runItem) {
+        const actNum = Number(runItem.act_idx) + 1;
+        text = "⏳ 预蒸中（第 " + actNum + " 幕）"; stateCls = "pf-running"; running = true;
+        extraNote = "正在后台预蒸：" + (runItem.title || ("第 " + actNum + " 幕"));
+      } else if (failItem) {
+        text = "⚠️ 预蒸失败"; stateCls = "pf-failed"; extraNote = failItem.error ? ("失败原因：" + failItem.error) : "点击可重试";
+      } else if (cdItem) {
+        text = "⚠️ 预蒸失败"; stateCls = "pf-failed"; extraNote = "限流冷却中（约 " + Math.ceil(Number(cdItem.retry_after || 0)) + " 秒）";
+      } else if (readyItem) {
+        text = "⚡ 下幕已就绪"; stateCls = "pf-ready"; extraNote = "下一幕已就绪：" + (readyItem.title || ("第 " + (Number(readyItem.act_idx) + 1) + " 幕"));
+      } else {
+        text = items.length ? "⚡ 下幕待预蒸" : "⚡ 下幕已就绪"; stateCls = items.length ? "pf-idle" : "pf-ready";
+      }
+    }
+    const title = ["后台预蒸馏：" + text, cacheSummary + "｜配置：" + cfgSummary, extraNote, "点击打开预蒸馏开关与设置"].filter(Boolean).join("\n");
+    return { text, stateCls, title, running, enabled, cachedCount, totalActs, cfg };
+  }
+
+  function renderBar(ctx) {
+    const bar = document.getElementById("theaterPrefetchBar");
+    const pill = document.getElementById("theaterPrefetchPill");
+    const actEl = document.getElementById("theaterPrefetchAct");
+    if (!bar || !pill) return;
+    const live = ctx.getLive ? ctx.getLive() : null;
+    const sess = live && live.active_session;
+    if (ctx.getView() !== "theater" || !isDirectReadSession(sess)) {
+      bar.classList.add("hidden"); stopPoll(); return;
+    }
+    const activeAct = (sess.scenario.acts || []).find((a) => a && a.status === "active");
+    if (actEl) actEl.textContent = activeAct ? ("📖 " + (activeAct.title || "当前幕")) : "📖 小说直读";
+    const info = computeSummary(_PF.sessionId === sess.id ? _PF.status : null, _pfCfg(live));
+    pill.textContent = info.text; pill.title = info.title;
+    pill.classList.remove("pf-off", "pf-running", "pf-ready", "pf-failed", "pf-idle");
+    pill.classList.add(info.stateCls);
+    bar.classList.remove("hidden");
+  }
+
+  async function syncStatus(ctx, sessionId, forceFetch) {
+    const sid = String(sessionId || "").trim();
+    if (!sid || ctx.getView() !== "theater") { stopPoll(); return null; }
+    if (_PF.sessionId !== sid) { _PF.sessionId = sid; _PF.status = null; stopPoll(); }
+    if (_PF.inFlight && !forceFetch) return _PF.status;
+    _PF.inFlight = true;
+    try {
+      const data = await ctx.apiGet("/api/novel/prefetch_status?session_id=" + encodeURIComponent(sid));
+      if (_PF.sessionId !== sid || ctx.getView() !== "theater") return null;
+      _PF.status = data;
+      const live = ctx.getLive ? ctx.getLive() : null;
+      if (data && data.config && typeof data.config === "object") {
+        _PF.config = Object.assign(_PF_DEF(), data.config);
+        if (live && live.config) live.config.distill_prefetch = Object.assign({}, _PF.config);
+      }
+      renderBar(ctx);
+      const info = computeSummary(data, _pfCfg(live));
+      stopPoll();
+      if (info.running && ctx.getView() === "theater" && _PF.sessionId === sid) {
+        _PF.pollTimer = setTimeout(() => { syncStatus(ctx, sid, true).catch(() => {}); }, 3500);
+      }
+      return data;
+    } catch (_) {
+      return _PF.status;
+    } finally {
+      _PF.inFlight = false;
+    }
+  }
+
+  async function triggerSilent(ctx, sessionId, actIdx) {
+    if (!sessionId) return null;
+    const payload = { session_id: sessionId };
+    if (actIdx !== null && actIdx !== undefined) payload.act_idx = Number(actIdx);
+    try {
+      const data = await ctx.apiPost("/api/novel/prefetch_trigger", payload);
+      await syncStatus(ctx, sessionId, true);
+      return data;
+    } catch (_) { return null; }
+  }
+
+  async function openPrefetchSheet(ctx) {
+    const { h, openSheet, closeSheet, showToast, apiGet, apiPost, getLive } = ctx;
+    const live = getLive ? getLive() : null;
+    const sess = live && live.active_session;
+    let cfg = _pfCfg(live);
+    try {
+      const res = await apiGet("/api/novel/prefetch_config");
+      const remote = (res && res.distill_prefetch) ? res.distill_prefetch : res;
+      if (remote && typeof remote === "object") {
+        cfg = Object.assign(_PF_DEF(), remote);
+        _PF.config = cfg;
+        if (live && live.config) live.config.distill_prefetch = Object.assign({}, cfg);
+      }
+    } catch (_) {}
+    const info = computeSummary(_PF.status, cfg);
+    openSheet("⚡ 后台预蒸馏设置", (body) => {
+      const enabledChk = h("input", { type: "checkbox", checked: Boolean(cfg.enabled) });
+      const lookInput = h("input", { type: "number", min: "1", max: "3", step: "1", value: String(cfg.lookahead_steps) });
+      const initInput = h("input", { type: "number", min: "1", max: "5", step: "1", value: String(cfg.workshop_initial_acts) });
+      const cdInput = h("input", { type: "number", min: "10", max: "300", step: "5", value: String(cfg.cooldown_sec_on_rate_limit) });
+      const summaryEl = h("div", { cls: "pf-sheet-hint" },
+        "当前状态：" + info.text + " · " + (info.totalActs > 0 ? ("已缓存 " + info.cachedCount + "/" + info.totalActs + " 幕") : ("已缓存 " + info.cachedCount + " 幕"))
+      );
+      const saveBtn = h("button", {
+        cls: "btn-primary", type: "button", on: {
+          click: async () => {
+            const enabled = Boolean(enabledChk.checked);
+            const lookahead = parseInt(lookInput.value, 10);
+            const initialActs = parseInt(initInput.value, 10);
+            const cooldown = parseInt(cdInput.value, 10);
+            if (!Number.isFinite(lookahead) || lookahead < 1 || lookahead > 3) { showToast("提前预蒸幕数需在 1～3 之间"); return; }
+            if (!Number.isFinite(initialActs) || initialActs < 1 || initialActs > 5) { showToast("首蒸幕数需在 1～5 之间"); return; }
+            if (!Number.isFinite(cooldown) || cooldown < 10 || cooldown > 300) { showToast("限流冷却秒数需在 10～300 之间"); return; }
+            saveBtn.disabled = true;
+            try {
+              const res = await apiPost("/api/novel/prefetch_config", {
+                enabled, lookahead_steps: lookahead, workshop_initial_acts: initialActs, cooldown_sec_on_rate_limit: cooldown,
+              });
+              const saved = Object.assign(_PF_DEF(), (res && res.distill_prefetch) ? res.distill_prefetch : res);
+              _PF.config = saved;
+              if (live && live.config) live.config.distill_prefetch = Object.assign({}, saved);
+              if (!enabled) { stopPoll(); if (_PF.status) _PF.status.enabled = false; }
+              if (sess && sess.id) await syncStatus(ctx, sess.id, true);
+              else renderBar(ctx);
+              closeSheet();
+              showToast(enabled ? "预蒸馏设置已保存" : "已关闭后台自动预蒸馏");
+            } catch (err) {
+              showToast("保存失败：" + err.message);
+            } finally { saveBtn.disabled = false; }
+          },
+        },
+      }, "保存设置");
+      const trigBtn = h("button", {
+        cls: "btn-outline", type: "button", on: {
+          click: async () => {
+            if (!sess || !sess.id) { showToast("当前没有活跃的小说直读会话"); return; }
+            if (!_pfCfg(getLive ? getLive() : null).enabled) { showToast("总开关已关闭，请先开启并点击保存设置"); return; }
+            trigBtn.disabled = true;
+            try {
+              const res = await triggerSilent(ctx, sess.id);
+              const latest = computeSummary(_PF.status, _pfCfg(getLive ? getLive() : null));
+              summaryEl.textContent = "当前状态：" + latest.text + " · " + (latest.totalActs > 0 ? ("已缓存 " + latest.cachedCount + "/" + latest.totalActs + " 幕") : ("已缓存 " + latest.cachedCount + " 幕"));
+              if (res && Array.isArray(res.items) && res.items.some((it) => it && it.status === "running")) showToast("已触发后台预蒸馏下一幕");
+              else if (res && Array.isArray(res.items) && res.items.length && res.items.every((it) => it && it.status === "ready")) showToast("下一幕已就绪");
+              else showToast("已刷新预蒸馏状态");
+            } finally { trigBtn.disabled = false; }
+          },
+        },
+      }, "立即预蒸下一幕");
+      body.append(h("div", { cls: "pf-sheet-card" },
+        summaryEl,
+        h("label", { cls: "pf-sheet-toggle" }, enabledChk, h("div", null,
+          h("div", { cls: "set-label", style: { color: "var(--text-strong)" } }, "启用后台自动预蒸馏"),
+          h("div", { cls: "pf-sheet-hint" }, "关闭后切回纯直读，不再后台消耗 Token")
+        )),
+        h("div", { cls: "pf-sheet-grid" },
+          h("div", { cls: "pf-sheet-field" }, h("label", { cls: "set-label" }, "提前预蒸幕数 (1～3)"), lookInput, h("div", { cls: "pf-sheet-hint" }, "提前后台蒸馏未来几幕")),
+          h("div", { cls: "pf-sheet-field" }, h("label", { cls: "set-label" }, "首蒸幕数 (1～5)"), initInput, h("div", { cls: "pf-sheet-hint" }, "新开书首次预蒸幕数"))
+        ),
+        h("div", { cls: "pf-sheet-field" }, h("label", { cls: "set-label" }, "限流退避冷却秒数 (10～300)"), cdInput, h("div", { cls: "pf-sheet-hint" }, "触发 429 限流后静默等待秒数")),
+        h("div", { cls: "pf-sheet-actions" }, trigBtn, saveBtn)
+      ));
+    });
+  }
+
+  window.ReaderPrefetch = { isDirectReadSession, stopPoll, renderBar, syncStatus, triggerSilent, openSheet: openPrefetchSheet };
   window.ReaderApiSheet = { open, hasReadyEngine };
 })();

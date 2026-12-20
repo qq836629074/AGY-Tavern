@@ -13,6 +13,8 @@ let _API_DIRTY_KINDS = new Set();
 let API_LAST_CACHE_INFO = null; // { prompt_tokens, cached_tokens, pct }
 let API_LENGTH_MODE = (typeof localStorage !== "undefined" && localStorage.getItem("agy_length_mode")) || "";
 let API_RESCUED_DRAFT = null; // { text, file, error }
+let MULTI_AI_PANEL_OPEN = false;
+const _EXTRACTOR_WATCHERS = new Set();
 
 let API_TUNE_OPEN = false;
 
@@ -249,6 +251,141 @@ function getActiveApiProfile() {
   const cfg = DATA && DATA.api_config;
   if (!cfg || !(cfg.profiles || []).length) return null;
   return cfg.profiles.find(p => p.id === cfg.active_profile) || cfg.profiles[0];
+}
+
+function getRoleApiProfile(role) {
+  const active = getActiveApiProfile();
+  const cfg = DATA && DATA.api_config;
+  if (!cfg) return active;
+  const rr = cfg.resolved_roles && cfg.resolved_roles[role];
+  if (!rr) return active;
+  const pid = rr.effective_profile_id || rr.profile_id || "";
+  const profiles = Array.isArray(cfg.profiles) ? cfg.profiles : [];
+  const matched = pid ? (profiles.find(p => p.id === pid) || null) : null;
+  if (matched) {
+    return {
+      ...matched,
+      id: rr.effective_profile_id || matched.id,
+      name: rr.effective_name || matched.name,
+      model: rr.effective_model || matched.model,
+      has_key: rr.has_key != null ? Boolean(rr.has_key) : Boolean(matched.has_key),
+      _role_resolved: rr,
+    };
+  }
+  if (rr.effective_model || pid) {
+    return {
+      ...(active || {}),
+      id: pid || (active && active.id) || "",
+      name: rr.effective_name || (active && active.name) || "",
+      model: rr.effective_model || (active && active.model) || "",
+      has_key: rr.has_key != null ? Boolean(rr.has_key) : Boolean(active && active.has_key),
+      _role_resolved: rr,
+    };
+  }
+  return active;
+}
+
+async function saveAiRolesPatch(patch) {
+  try {
+    const cfg = (DATA && DATA.api_config) || {};
+    const curRoles = cfg.ai_roles || {};
+    const nextRoles = { ...curRoles };
+    if (patch && typeof patch === "object") {
+      for (const [role, val] of Object.entries(patch)) {
+        if (!val || typeof val !== "object") continue;
+        nextRoles[role] = { ...(curRoles[role] || {}), ...val };
+      }
+    }
+    const res = await api("/api/llm/roles", { ai_roles: nextRoles });
+    if (DATA) {
+      if (res && res.config && typeof res.config === "object") {
+        DATA.api_config = res.config;
+      } else {
+        DATA.api_config = DATA.api_config || {};
+        DATA.api_config.ai_roles = (res && res.ai_roles) || nextRoles;
+        if (res && res.resolved_roles) DATA.api_config.resolved_roles = res.resolved_roles;
+      }
+    }
+    if (typeof renderApiSettings === "function" && typeof ACTIVE_TAB !== "undefined" && ACTIVE_TAB === "api") {
+      renderApiSettings();
+    }
+    if (typeof renderCopilotMessages === "function") {
+      renderCopilotMessages();
+    }
+    toast("已保存多 AI 角色分工配置");
+  } catch (e) {
+    toast("保存多 AI 分工失败：" + (e.message || e));
+    if (typeof renderApiSettings === "function" && typeof ACTIVE_TAB !== "undefined" && ACTIVE_TAB === "api") {
+      renderApiSettings();
+    }
+  }
+}
+
+function watchExtractorTask(taskId) {
+  const tid = String(taskId || "").trim();
+  if (!tid || _EXTRACTOR_WATCHERS.has(tid)) return;
+  _EXTRACTOR_WATCHERS.add(tid);
+  const startedAt = Date.now();
+  const MAX_WAIT_MS = 45000;
+  const POLL_MS = 1200;
+
+  const finishWatch = () => {
+    _EXTRACTOR_WATCHERS.delete(tid);
+    if (typeof refreshState === "function") {
+      Promise.resolve(refreshState()).catch(() => {});
+    } else if (typeof refresh === "function") {
+      Promise.resolve(refresh(true)).catch(() => {});
+    }
+  };
+
+  const pollOnce = () => {
+    if (Date.now() - startedAt >= MAX_WAIT_MS) {
+      finishWatch();
+      return;
+    }
+    fetch(`/api/task/status?events=0&task_id=${encodeURIComponent(tid)}`, { cache: "no-store" })
+      .then(r => r.json())
+      .then(st => {
+        if (!st || !st.found || (st.status && st.status !== "running")) {
+          finishWatch();
+          return;
+        }
+        setTimeout(pollOnce, POLL_MS);
+      })
+      .catch(() => {
+        if (Date.now() - startedAt >= MAX_WAIT_MS) {
+          finishWatch();
+        } else {
+          setTimeout(pollOnce, POLL_MS);
+        }
+      });
+  };
+
+  setTimeout(pollOnce, POLL_MS);
+}
+
+async function retryTurnExtraction(nodeId) {
+  const sess = DATA && DATA.active_session;
+  if (!sess || !sess.id) return toast("当前没有激活的剧场会话");
+  const nid = String(nodeId || "").trim();
+  if (!nid) return toast("缺少消息节点 ID，无法补提取");
+  try {
+    toast("📋 正在重新启动后台场记提取…");
+    const res = await api("/api/llm/extract_retry", {
+      session_id: sess.id,
+      node_id: nid,
+    });
+    if (res && res.task_id) {
+      watchExtractorTask(res.task_id);
+    }
+    if (typeof refreshState === "function") {
+      await refreshState();
+    } else if (typeof refresh === "function") {
+      await refresh(true);
+    }
+  } catch (e) {
+    toast("补提取启动失败：" + (e.message || e));
+  }
 }
 
 function isDeepSeekProfile(prof) {
@@ -527,7 +664,14 @@ function renderApiActionDock(dock, sess) {
     .map(p => `<option value="${esc(p.id)}" ${prof && p.id === prof.id ? "selected" : ""}>⚡ ${esc(p.name)} (${esc(p.model)})</option>`)
     .join("");
   const curEffort = String((prof && prof.reasoning_effort) || "");
-  const isGlm53 = /^glm-5\.3/i.test(String((prof && prof.model) || ""));
+  const modelNameStr = String((prof && prof.model) || "");
+  const isGlm53 = /^glm-5\.3/i.test(modelNameStr);
+  const isDeepSeekModel = /deepseek/i.test(modelNameStr) || String((prof && prof.provider) || "").toLowerCase() === "deepseek";
+  const isThinkingLikelyOn = (
+    (/reasoner|r1|qwq|thinking/i.test(modelNameStr) && curEffort !== "none")
+    || (isDeepSeekModel && curEffort !== "none" && curEffort !== "")
+    || (isGlm53 && curEffort !== "none")
+  );
   const effortChoices = isGlm53
     ? [
         ["", "🧠 思考:默认(max)"],
@@ -536,8 +680,8 @@ function renderApiActionDock(dock, sess) {
         ["max", "🧠 思考:max(深度)"],
       ]
     : [
-        ["", "🧠 思考:默认"],
-        ["none", "🧠 思考:关(none)"],
+        ["", isDeepSeekModel ? "🧠 思考:默认(按模型)" : "🧠 思考:默认"],
+        ["none", "🧠 思考:关(none · 省钱)"],
         ["low", "🧠 思考:low(快)"],
         ["medium", "🧠 思考:medium"],
         ["high", "🧠 思考:high"],
@@ -648,6 +792,7 @@ function renderApiActionDock(dock, sess) {
                 <span class="api-tune-lbl">🧠 思考深度</span>
                 <select style="width:100%;padding:4px 7px;font-size:12px;" onchange="setApiReasoningEffort(this.value)">${effortOpts}</select>
               </div>
+              ${(isDeepSeekModel || isThinkingLikelyOn) ? `<div class="api-tune-tip" style="color:var(--gold);">💡 提示：思考模式按输出 Token 计费，日常对话选 <b>关(none)</b> 更省钱更快${/reasoner/i.test(modelNameStr) ? "（deepseek-reasoner 可切 deepseek-chat 或选关）" : ""}</div>` : ""}
               <div class="api-tune-tip">✨ 仅微调本轮参数，绝不破坏前缀缓存</div>
             </div>
           </div>
@@ -692,6 +837,8 @@ function renderStreamingBubblesHtml(sess) {
   const checkBadge = chk
     ? `<span class="tag ${esc(chk.color || "gold")}">🎲 ${esc(chk.emoji || "")}${esc(chk.label)} (${chk.total}/${chk.difficulty} · ${esc(chk.stat_name)})</span>`
     : "";
+  const dirHtml = _renderDirectorStatusHtml(st.directorStatus);
+  const dirWrapHtml = `<div id="apiDirectorStatus" style="display:${dirHtml ? "block" : "none"};margin-bottom:6px;">${dirHtml}</div>`;
   const hasThink = Boolean(st.thinking);
   const thinkHtml = `
     <details id="apiThinkDetails" style="display:${hasThink ? "block" : "none"};margin-bottom:8px;padding:6px 10px;border-radius:8px;background:rgba(155,135,245,0.08);border:1px dashed var(--border);font-size:12px;color:var(--text-muted);">
@@ -716,12 +863,29 @@ function renderStreamingBubblesHtml(sess) {
         </div>
       </div>
       <div class="msg-body" id="apiStreamingBody">
+        ${dirWrapHtml}
         ${thinkHtml}
         <div id="apiProseText">${proseHtml}</div>
       </div>
       <div id="apiStreamingChoices">${liveChoicesHtml}</div>
     </article>
   `;
+}
+
+function _renderDirectorStatusHtml(ds) {
+  if (!ds || !ds.status) return "";
+  if (ds.status === "planning") {
+    return `<span class="tag accent" style="font-size:11.5px;">🎬 导演构思节拍中…</span>`;
+  }
+  if (ds.status === "done") {
+    const charsTxt = ds.outline_chars ? `（${Number(ds.outline_chars)} 字）` : "";
+    return `<span class="tag green" style="font-size:11.5px;">🎬 导演已规划节拍${charsTxt}</span>`;
+  }
+  if (ds.status === "skipped") {
+    const tip = ds.reason ? ` title="${esc(ds.reason)}"` : "";
+    return `<span class="tag" style="font-size:11.5px;color:var(--text-muted);"${tip}>🎬 导演已跳过（直出正文）</span>`;
+  }
+  return "";
 }
 
 function _renderLiveStreamChoicesHtml(st) {
@@ -786,6 +950,16 @@ function _flushStreamingBubbleDom() {
 function _updateStreamingBubbleDom(kind = "delta") {
   const st = API_STREAM_STATE;
   if (!st) return;
+
+  if (kind === "director") {
+    const dirEl = document.getElementById("apiDirectorStatus");
+    if (dirEl) {
+      const html = _renderDirectorStatusHtml(st.directorStatus);
+      dirEl.innerHTML = html;
+      dirEl.style.display = html ? "block" : "none";
+    }
+    return;
+  }
 
   if (kind === "meta" || kind === "choices" || kind === "flush") {
     if (_API_RAF_ID !== null) {
@@ -880,6 +1054,7 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
     partialChoice: "",
     choicesComplete: false,
     diceCheck: null,
+    directorStatus: null,
     model: useAgyDirect ? (agyInfo.model || "Antigravity") : prof.model,
     engine: useAgyDirect ? "agy_cli" : "api",
     asSwipe: Boolean(asSwipe),
@@ -916,6 +1091,13 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
         if (ev.type === "dice") {
           API_STREAM_STATE.diceCheck = ev.check;
           renderStage();
+        } else if (ev.type === "director_status") {
+          API_STREAM_STATE.directorStatus = {
+            status: String(ev.status || ""),
+            outline_chars: ev.outline_chars != null ? Number(ev.outline_chars) : 0,
+            reason: String(ev.reason || ""),
+          };
+          _updateStreamingBubbleDom("director");
         } else if (ev.type === "thinking") {
           API_STREAM_STATE.thinking += ev.text || "";
           _updateStreamingBubbleDom("thinking");
@@ -962,6 +1144,9 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
             };
           } else {
             API_LAST_CACHE_INFO = null;
+          }
+          if (ev.extracting && ev.extractor_task_id) {
+            watchExtractorTask(ev.extractor_task_id);
           }
         }
       },
@@ -1108,6 +1293,80 @@ function renderApiSettings() {
           </select>
         </div>
       </div>
+
+      ${(() => {
+        const aiRoles = cfg.ai_roles || {};
+        const resolved = cfg.resolved_roles || {};
+        const dirRole = aiRoles.director || { enabled: false, mode: "custom", profile_id: "" };
+        const extRole = aiRoles.extractor || { enabled: true, mode: "follow_writer", profile_id: "" };
+        const copRole = aiRoles.copilot || { enabled: true, mode: "follow_writer", profile_id: "" };
+        const activeProf = getActiveApiProfile();
+        const writerRes = resolved.writer || null;
+        const writerSummary = writerRes && writerRes.effective_model
+          ? `${writerRes.effective_name || "当前激活方案"} (${writerRes.effective_model})`
+          : (activeProf ? `${activeProf.name} (${activeProf.model})` : "未配置主力模型");
+        const roleSelectVal = rc => {
+          const pid = rc && rc.mode !== "follow_writer" ? String(rc.profile_id || "") : "";
+          return profiles.some(p => p.id === pid) ? pid : "";
+        };
+        const renderRoleOptions = selId => `
+          <option value="" ${!selId ? "selected" : ""}>🔗 跟随写手</option>
+          ${profiles.map(p => `<option value="${esc(p.id)}" ${selId === p.id ? "selected" : ""}>${esc(p.name)} (${esc(p.model)})</option>`).join("")}
+        `;
+        return `
+          <details class="panel-box multi-ai-panel" ${MULTI_AI_PANEL_OPEN ? "open" : ""} ontoggle="MULTI_AI_PANEL_OPEN=this.open" style="border-color:rgba(155,135,245,0.38);">
+            <summary style="cursor:pointer;font-size:14px;font-weight:700;user-select:none;display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">
+              <span>⚙️ 进阶多 AI 分工（可选）</span>
+              <span style="font-size:11.5px;font-weight:400;color:var(--text-muted);">开箱仅需 1 个主力 Key · 进阶可独立指派导演 / 场记 / 管家模型</span>
+            </summary>
+            <div style="display:flex;flex-direction:column;gap:10px;margin-top:12px;padding-top:10px;border-top:1px dashed var(--border);">
+              <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">
+                <div style="flex:1 1 280px;min-width:0;">
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600;cursor:pointer;">
+                    <input type="checkbox" ${dirRole.enabled ? "checked" : ""} onchange="saveAiRolesPatch({director:{enabled:this.checked}})" />
+                    <span>🎬 导演 AI (director)</span>
+                  </label>
+                  <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">控场节拍大纲，可选（开启后先规划剧情节拍再交由写手飙戏）</div>
+                </div>
+                <select style="min-width:220px;max-width:300px;padding:6px 10px;font-size:12.5px;" onchange="saveAiRolesPatch({director:{mode:this.value?'custom':'follow_writer',profile_id:this.value}})">
+                  ${renderRoleOptions(roleSelectVal(dirRole))}
+                </select>
+              </div>
+
+              <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;padding-top:8px;border-top:1px dashed var(--border);">
+                <div style="flex:1 1 280px;min-width:0;">
+                  <div style="font-size:13px;font-weight:600;">✍️ 写手 AI (writer)</div>
+                  <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">纯正文飙戏（跟随当前激活的主力 API 方案）</div>
+                </div>
+                <div class="tag green" style="font-size:12px;padding:4px 10px;">⚡ ${esc(writerSummary)}</div>
+              </div>
+
+              <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;padding-top:8px;border-top:1px dashed var(--border);">
+                <div style="flex:1 1 280px;min-width:0;">
+                  <label style="display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:600;cursor:pointer;">
+                    <input type="checkbox" ${extRole.enabled !== false ? "checked" : ""} onchange="saveAiRolesPatch({extractor:{enabled:this.checked}})" />
+                    <span>📋 状态 / 世界线提取 AI (extractor)</span>
+                  </label>
+                  <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">低温后台记账、预蒸馏与世界线（推荐使用轻量低价模型）</div>
+                </div>
+                <select style="min-width:220px;max-width:300px;padding:6px 10px;font-size:12.5px;" onchange="saveAiRolesPatch({extractor:{mode:this.value?'custom':'follow_writer',profile_id:this.value}})">
+                  ${renderRoleOptions(roleSelectVal(extRole))}
+                </select>
+              </div>
+
+              <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;padding-top:8px;border-top:1px dashed var(--border);">
+                <div style="flex:1 1 280px;min-width:0;">
+                  <div style="font-size:13px;font-weight:600;">🤖 助手 AI (copilot)</div>
+                  <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">侧边栏 AI 管家工具调用（支持独立指定擅长工具调用的模型）</div>
+                </div>
+                <select style="min-width:220px;max-width:300px;padding:6px 10px;font-size:12.5px;" onchange="saveAiRolesPatch({copilot:{mode:this.value?'custom':'follow_writer',profile_id:this.value}})">
+                  ${renderRoleOptions(roleSelectVal(copRole))}
+                </select>
+              </div>
+            </div>
+          </details>
+        `;
+      })()}
 
       <div>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
