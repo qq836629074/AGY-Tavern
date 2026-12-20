@@ -589,7 +589,18 @@ def _merge_progress_into_db(conn: sqlite3.Connection, raw: bytes) -> int:
             continue
         merged = merge_progress_record(local_map.get(bid), rrow)
         if merged and merged != local_map.get(bid):
-            _upsert_row(conn, "books", merged, ("book_id",))
+            if bid in local_map:
+                set_cols = [c for c in merged.keys() if c != "book_id"]
+                set_sql = ", ".join(f"{c} = ?" for c in set_cols)
+                conn.execute(
+                    f"UPDATE books SET {set_sql} WHERE book_id = ?",
+                    [merged[c] for c in set_cols] + [bid],
+                )
+            else:
+                insert_row = dict(merged)
+                insert_row.setdefault("name", "")
+                insert_row.setdefault("created_at", int(insert_row.get("updated_at") or now_ms()))
+                _upsert_row(conn, "books", insert_row, ("book_id",))
             merged_count += 1
     return merged_count
 
@@ -683,7 +694,7 @@ def sync_with_webdav(
     target_domains = tuple(d for d in (domains or ALL_DOMAINS) if d in ALL_DOMAINS)
     backup_path = _create_sync_backup(root_path, db, ts) if not dry_run else ""
 
-    with db._connect() as conn:  # noqa: SLF001
+    with db.transaction() as conn:
         local_bundles = export_bundles(
             conn,
             root_path,
@@ -720,24 +731,23 @@ def sync_with_webdav(
                 downloaded_bundles.append(domain)
 
     if downloaded_data and not dry_run:
-        with db._connect() as conn:  # noqa: SLF001
-            conn.execute("BEGIN")
-            try:
-                for domain, blob in downloaded_data.items():
-                    if domain == "progress":
-                        merged_counts[domain] = _merge_progress_into_db(conn, blob)
-                    elif domain == "shelf_rules":
-                        merged_counts[domain] = _merge_shelf_rules_into_db(conn, blob)
-                    elif domain == "sources":
-                        merged_counts[domain] = _merge_sources_into_db(conn, blob)
-                    elif domain == "ai_chapters":
-                        merged_counts[domain] = _merge_ai_chapters_into_db(conn, root_path, blob)
-                conn.commit()
-            except Exception:
-                conn.rollback()
-                raise
+        merge_order = ("shelf_rules", "progress", "sources", "ai_chapters")
+        ordered_domains = [d for d in merge_order if d in downloaded_data] + [
+            d for d in downloaded_data if d not in merge_order
+        ]
+        with db.transaction() as conn:
+            for domain in ordered_domains:
+                blob = downloaded_data[domain]
+                if domain == "progress":
+                    merged_counts[domain] = _merge_progress_into_db(conn, blob)
+                elif domain == "shelf_rules":
+                    merged_counts[domain] = _merge_shelf_rules_into_db(conn, blob)
+                elif domain == "sources":
+                    merged_counts[domain] = _merge_sources_into_db(conn, blob)
+                elif domain == "ai_chapters":
+                    merged_counts[domain] = _merge_ai_chapters_into_db(conn, root_path, blob)
 
-        with db._connect() as conn:  # noqa: SLF001
+        with db.transaction() as conn:
             refreshed = export_bundles(
                 conn,
                 root_path,
