@@ -2787,7 +2787,7 @@ class TavernStore:
         self.save_session(session)
         if act_clear_snapshot is not None and isinstance(session.get("scenario"), dict):
             _sc_pf = session["scenario"]
-            if _sc_pf.get("source_novel_id") or _sc_pf.get("source_novel"):
+            if _sc_pf.get("direct_read_mode") and (_sc_pf.get("source_novel_id") or _sc_pf.get("source_novel")):
                 try:
                     from .direct_read import trigger_act_prefetch
 

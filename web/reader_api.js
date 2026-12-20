@@ -300,7 +300,18 @@
   function isDirectReadSession(sess) {
     if (!sess || typeof sess !== "object") return false;
     const sc = sess.scenario;
-    return Boolean(sc && Array.isArray(sc.acts) && sc.acts.length && (sc.direct_read_mode || sess.chapter_grounding_novel));
+    return Boolean(sc && Array.isArray(sc.acts) && sc.acts.length && sc.direct_read_mode);
+  }
+
+  function _isAllFutureActsDistilled(sess) {
+    if (!isDirectReadSession(sess)) return false;
+    const sc = sess.scenario;
+    if (sc.has_more_acts) return false;
+    const acts = sc.acts;
+    let curIdx = acts.findIndex((a) => a && a.status === "active");
+    if (curIdx < 0) curIdx = 0;
+    const later = acts.slice(curIdx + 1).filter((a) => a && typeof a === "object");
+    return later.every((a) => Boolean(a.micro_distilled));
   }
 
   function stopPoll() {
@@ -338,8 +349,11 @@
         text = items.length ? "⚡ 下幕待预蒸" : "⚡ 下幕已就绪"; stateCls = items.length ? "pf-idle" : "pf-ready";
       }
     }
+    const applicable = !(statusObj && statusObj.applicable === false);
+    const allDistilled = Boolean(statusObj && statusObj.all_distilled);
+    const hidden = !applicable || allDistilled;
     const title = ["后台预蒸馏：" + text, cacheSummary + "｜配置：" + cfgSummary, extraNote, "点击打开预蒸馏开关与设置"].filter(Boolean).join("\n");
-    return { text, stateCls, title, running, enabled, cachedCount, totalActs, cfg };
+    return { text, stateCls, title, running, enabled, applicable, allDistilled, hidden, cachedCount, totalActs, cfg };
   }
 
   function renderBar(ctx) {
@@ -349,12 +363,15 @@
     if (!bar || !pill) return;
     const live = ctx.getLive ? ctx.getLive() : null;
     const sess = live && live.active_session;
-    if (ctx.getView() !== "theater" || !isDirectReadSession(sess)) {
+    if (ctx.getView() !== "theater" || !isDirectReadSession(sess) || _isAllFutureActsDistilled(sess)) {
+      bar.classList.add("hidden"); stopPoll(); return;
+    }
+    const info = computeSummary(_PF.sessionId === sess.id ? _PF.status : null, _pfCfg(live));
+    if (info.hidden) {
       bar.classList.add("hidden"); stopPoll(); return;
     }
     const activeAct = (sess.scenario.acts || []).find((a) => a && a.status === "active");
     if (actEl) actEl.textContent = activeAct ? ("📖 " + (activeAct.title || "当前幕")) : "📖 小说直读";
-    const info = computeSummary(_PF.sessionId === sess.id ? _PF.status : null, _pfCfg(live));
     pill.textContent = info.text; pill.title = info.title;
     pill.classList.remove("pf-off", "pf-running", "pf-ready", "pf-failed", "pf-idle");
     pill.classList.add(info.stateCls);
@@ -379,7 +396,7 @@
       renderBar(ctx);
       const info = computeSummary(data, _pfCfg(live));
       stopPoll();
-      if (info.running && ctx.getView() === "theater" && _PF.sessionId === sid) {
+      if (!info.hidden && info.running && ctx.getView() === "theater" && _PF.sessionId === sid) {
         _PF.pollTimer = setTimeout(() => { syncStatus(ctx, sid, true).catch(() => {}); }, 3500);
       }
       return data;

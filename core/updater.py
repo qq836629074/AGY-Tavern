@@ -52,6 +52,7 @@ PROTECTED_EXACT_FILES: frozenset[str] = frozenset(
         "data/agy_cli_cache.json",
         "data/reader_progress.json",
         "data/reader_bookshelf_meta.json",
+        "data/webdav_config.json",
         ".env",
     }
 )
@@ -61,6 +62,7 @@ PROTECTED_DIR_PREFIXES: tuple[str, ...] = (
     "data/avatars/",
     "data/backgrounds/",
     "data/novels/",
+    "data/reader/",
     "data/reader_covers/",
     "data/workshop_cover_cache/",
     "data/agy_cli_sandbox/",

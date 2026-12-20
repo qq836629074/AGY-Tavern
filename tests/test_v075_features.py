@@ -696,9 +696,99 @@ class TestV075Features(unittest.TestCase):
         sid = created["session_id"]
         st = get_act_prefetch_status(reloaded, session_id=sid)
         self.assertFalse(st["enabled"])
+        self.assertTrue(st["applicable"])
+        self.assertFalse(st["all_distilled"])
         pf = trigger_act_prefetch(reloaded, sid)
         self.assertFalse(pf["enabled"])
+        self.assertTrue(pf["applicable"])
         self.assertEqual(pf["items"], [])
+
+    def test_qa9_prefetch_direct_read_guard_and_all_distilled(self) -> None:
+        """QA9: Full-distilled scenarios (no direct_read_mode) return applicable=False and never trigger; all-distilled direct-read scenarios return all_distilled=True."""
+        from core.direct_read import get_act_prefetch_status
+
+        novel_id = f"nv_qa9_{id(self)}"
+        _create_two_act_novel(self.root, novel_id)
+        _configure_primary_api_profile(self.store)
+        _seed_basic_character(self.store, char_id="qa9_hero", name="全量测试角色")
+
+        # 1) Traditional full-distilled scenario: has source_novel, NO direct_read_mode, NO micro_distilled
+        full_sc = {
+            "id": "sc_full_distilled_qa9",
+            "name": "传统全量蒸馏剧本",
+            "source_novel": novel_id,
+            "recommended_char": "qa9_hero",
+            "acts": [
+                {"id": "act_1", "title": "第一幕", "status": "active", "source_chapters": [1]},
+                {"id": "act_2", "title": "第二幕", "status": "pending", "source_chapters": [2]},
+            ],
+        }
+        self.store.save_scenario(full_sc)
+        full_sess = self.store.start_session(char_id="qa9_hero", scenario_id=full_sc["id"])
+        full_sid = full_sess["id"]
+
+        with mock.patch(
+            "core.llm_api.stream_llm_completion",
+            side_effect=AssertionError("full-distilled scenario must never invoke LLM prefetch"),
+        ):
+            st_full = get_act_prefetch_status(self.store, session_id=full_sid)
+            self.assertTrue(st_full["ok"])
+            self.assertFalse(st_full["applicable"])
+            self.assertFalse(st_full["all_distilled"])
+            self.assertEqual(st_full["items"], [])
+
+            pf_full = trigger_act_prefetch(self.store, full_sid)
+            self.assertTrue(pf_full["ok"])
+            self.assertFalse(pf_full["applicable"])
+            self.assertEqual(pf_full["items"], [])
+
+        # 2) Direct-read scenario: Act 2 not yet micro_distilled -> applicable=True, all_distilled=False
+        created = create_direct_read_world(
+            self.store,
+            novel_id=novel_id,
+            target_chars_per_act=4000,
+            use_light_llm=False,
+            auto_start=True,
+        )
+        dr_sid = created["session_id"]
+        st_dr = get_act_prefetch_status(self.store, session_id=dr_sid)
+        self.assertTrue(st_dr["applicable"])
+        self.assertFalse(st_dr["all_distilled"])
+
+        # 3) Direct-read scenario where all remaining acts are micro_distilled=True -> all_distilled=True
+        sess = self.store.get_session(dr_sid)
+        assert isinstance(sess, dict)
+        sess["scenario"]["acts"][1]["micro_distilled"] = True
+        sess["scenario"]["has_more_acts"] = False
+        self.store.save_session(sess)
+
+        st_done = get_act_prefetch_status(self.store, session_id=dr_sid)
+        self.assertTrue(st_done["applicable"])
+        self.assertTrue(st_done["all_distilled"])
+        with mock.patch(
+            "core.llm_api.stream_llm_completion",
+            side_effect=AssertionError("all-distilled acts must not call LLM"),
+        ):
+            pf_done = trigger_act_prefetch(self.store, dr_sid)
+            self.assertTrue(pf_done["applicable"])
+            self.assertTrue(pf_done["all_distilled"])
+
+        # 4) Ultra-long direct-read scenario with has_more_acts=True -> NOT all_distilled yet
+        sess["scenario"]["has_more_acts"] = True
+        self.store.save_session(sess)
+        st_more = get_act_prefetch_status(self.store, session_id=dr_sid)
+        self.assertTrue(st_more["applicable"])
+        self.assertFalse(st_more["all_distilled"])
+
+        # 5) Frontend pill guard contracts
+        novel_api_js = (ROOT / "web" / "novel_api.js").read_text(encoding="utf-8")
+        reader_api_js = (ROOT / "web" / "reader_api.js").read_text(encoding="utf-8")
+        self.assertIn("statusObj.applicable === false", novel_api_js)
+        self.assertIn("statusObj.all_distilled", novel_api_js)
+        self.assertIn("_isSessionAllFutureActsDistilled", novel_api_js)
+        self.assertIn("statusObj.applicable === false", reader_api_js)
+        self.assertIn("statusObj.all_distilled", reader_api_js)
+        self.assertIn("_isAllFutureActsDistilled", reader_api_js)
 
 
 if __name__ == "__main__":

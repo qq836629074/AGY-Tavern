@@ -1,0 +1,828 @@
+from __future__ import annotations
+
+import ast
+import codecs
+import html
+import ipaddress
+import json
+import os
+import re
+import socket
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zlib
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Callable
+
+try:
+    from core.reader_db import ReaderDB
+except ImportError:  # pragma: no cover - allow standalone import in isolated tests
+    ReaderDB = Any  # type: ignore[misc,assignment]
+
+_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_MAX_REDIRECTS = 5
+_DEFAULT_MAX_CONCURRENCY = 4 if (os.environ.get("ANDROID_ARGUMENT") or os.environ.get("CHAQUOPY")) else 6
+_GLOBAL_SEMAPHORE = threading.BoundedSemaphore(_DEFAULT_MAX_CONCURRENCY)
+
+_CHARSET_META_RE = re.compile(
+    rb"<meta[^>]+charset\s*=\s*['\"]?\s*([A-Za-z0-9._-]+)",
+    re.IGNORECASE,
+)
+_CONTENT_TYPE_CHARSET_RE = re.compile(
+    r"charset\s*=\s*['\"]?\s*([A-Za-z0-9._-]+)",
+    re.IGNORECASE,
+)
+_TEMPLATE_EXPR_RE = re.compile(r"\{\{(.*?)\}\}", re.DOTALL)
+_BRANCH_RE = re.compile(r"<([^<>]*),([^<>]*)>")
+
+
+class SSRFError(ValueError):
+    """Raised when a URL or resolved IP violates public-network SSRF policy."""
+
+
+class NetworkFetchError(RuntimeError):
+    """Raised when fetching a remote resource fails."""
+
+
+def is_blocked_ip(ip_str: str, *, allow_fake_ip: bool = False) -> bool:
+    """Return True if *ip_str* is not a globally routable public IP address."""
+    try:
+        ip = ipaddress.ip_address(ip_str.strip())
+    except ValueError:
+        return True
+
+    if allow_fake_ip and ip.version == 4 and ip in _FAKE_IP_NET:
+        return False
+
+    return not ip.is_global
+
+
+def validate_public_url(url: str, *, allow_fake_ip: bool = False) -> str:
+    """Validate that *url* uses http/https and resolves strictly to public IPs."""
+    raw = (url or "").strip()
+    if not raw:
+        raise SSRFError("URL is empty")
+
+    parsed = urllib.parse.urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise SSRFError(f"Disallowed URL scheme: {scheme or '<empty>'}")
+
+    if parsed.username is not None or parsed.password is not None:
+        raise SSRFError("URL must not contain userinfo credentials")
+
+    host = parsed.hostname
+    if not host:
+        raise SSRFError("URL host is empty")
+
+    port = parsed.port or (443 if scheme == "https" else 80)
+
+    # Check literal IP directly before DNS lookup
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        try:
+            addr_info = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            raise SSRFError(f"DNS resolution failed for host '{host}': {exc}") from exc
+        if not addr_info:
+            raise SSRFError(f"DNS resolution returned no addresses for host '{host}'")
+        for info in addr_info:
+            sockaddr = info[4]
+            if not sockaddr:
+                continue
+            resolved_ip = sockaddr[0]
+            if is_blocked_ip(resolved_ip, allow_fake_ip=allow_fake_ip):
+                raise SSRFError(f"Blocked non-public IP '{resolved_ip}' for host '{host}'")
+    else:
+        if is_blocked_ip(host, allow_fake_ip=allow_fake_ip):
+            raise SSRFError(f"Blocked non-public IP literal '{host}'")
+
+    return raw
+
+
+class SourceCookieJar:
+    """Per-(source_url, domain) isolated cookie jar with optional ReaderDB persistence."""
+
+    def __init__(self, db: ReaderDB | None = None, source_url: str = "") -> None:
+        self._db = db
+        self._source_url = source_url or ""
+        self._lock = threading.RLock()
+        self._store: dict[tuple[str, str], dict[str, str]] = {}
+        if self._db is not None:
+            self._load_from_db()
+
+    @staticmethod
+    def _extract_domain(url: str) -> str:
+        parsed = urllib.parse.urlsplit(url)
+        return (parsed.hostname or "").lower()
+
+    def _load_from_db(self) -> None:
+        if self._db is None:
+            return
+        try:
+            conn = self._db._get_conn()
+            if self._source_url:
+                rows = conn.execute(
+                    "SELECT domain, source_url, cookies_json FROM source_cookies "
+                    "WHERE source_url = ? AND deleted_at IS NULL",
+                    (self._source_url,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT domain, source_url, cookies_json FROM source_cookies "
+                    "WHERE deleted_at IS NULL"
+                ).fetchall()
+            for row in rows:
+                raw_dom = (row[0] or "").lower()
+                src = row[1] or ""
+                domain = raw_dom.split("|", 1)[1] if (src and "|" in raw_dom) else raw_dom
+                cookies_json = row[2] or "{}"
+                try:
+                    data = json.loads(cookies_json)
+                except (TypeError, ValueError):
+                    data = {}
+                if isinstance(data, dict):
+                    self._store[(src, domain)] = {str(k): str(v) for k, v in data.items()}
+        except Exception:
+            # Keep memory jar operational even if DB table isn't initialized yet
+            return
+
+    def _persist_domain(self, source_url: str, domain: str) -> None:
+        if self._db is None or not domain:
+            return
+        cookies = self._store.get((source_url, domain), {})
+        now_ms = int(time.time() * 1000)
+        payload = json.dumps(cookies, ensure_ascii=False)
+        db_domain_key = f"{source_url.lower()}|{domain}" if source_url else domain
+        try:
+            with self._db.transaction() as conn:
+                conn.execute(
+                    "INSERT INTO source_cookies (domain, source_url, cookies_json, updated_at, deleted_at) "
+                    "VALUES (?, ?, ?, ?, NULL) "
+                    "ON CONFLICT(domain) DO UPDATE SET "
+                    "source_url = excluded.source_url, cookies_json = excluded.cookies_json, "
+                    "updated_at = excluded.updated_at, deleted_at = NULL",
+                    (db_domain_key, source_url, payload, now_ms),
+                )
+        except Exception:
+            return
+
+    def set_cookies_from_headers(self, url: str, headers: Any, *, source_url: str | None = None) -> None:
+        src = self._source_url if source_url is None else source_url
+        domain = self._extract_domain(url)
+        if not domain or headers is None:
+            return
+        set_cookies: list[str] = []
+        if hasattr(headers, "get_all"):
+            set_cookies = list(headers.get_all("Set-Cookie") or [])
+        elif isinstance(headers, dict):
+            for k, v in headers.items():
+                if k.lower() == "set-cookie":
+                    if isinstance(v, (list, tuple)):
+                        set_cookies.extend(str(item) for item in v)
+                    else:
+                        set_cookies.append(str(v))
+        if not set_cookies:
+            return
+        with self._lock:
+            bucket = self._store.setdefault((src, domain), {})
+            changed = False
+            for line in set_cookies:
+                first_part = line.split(";", 1)[0].strip()
+                if "=" not in first_part:
+                    continue
+                name, val = first_part.split("=", 1)
+                name = name.strip()
+                if not name:
+                    continue
+                bucket[name] = val.strip()
+                changed = True
+            if changed:
+                self._persist_domain(src, domain)
+
+    def set_cookie_string(self, url: str, cookie_str: str, *, source_url: str | None = None) -> None:
+        src = self._source_url if source_url is None else source_url
+        domain = self._extract_domain(url)
+        if not domain:
+            return
+        with self._lock:
+            bucket = self._store.setdefault((src, domain), {})
+            for part in (cookie_str or "").split(";"):
+                part = part.strip()
+                if not part or "=" not in part:
+                    continue
+                name, val = part.split("=", 1)
+                name = name.strip()
+                if not name:
+                    continue
+                if name.lower() in {"path", "domain", "expires", "max-age", "samesite", "secure", "httponly"}:
+                    continue
+                bucket[name] = val.strip()
+            self._persist_domain(src, domain)
+
+    def remove_cookie(self, url: str, *, source_url: str | None = None) -> None:
+        src = self._source_url if source_url is None else source_url
+        domain = self._extract_domain(url)
+        if not domain:
+            return
+        with self._lock:
+            self._store.pop((src, domain), None)
+            if self._db is not None:
+                try:
+                    now_ms = int(time.time() * 1000)
+                    db_domain_key = f"{src.lower()}|{domain}" if src else domain
+                    with self._db.transaction() as conn:
+                        conn.execute(
+                            "UPDATE source_cookies SET deleted_at = ?, updated_at = ? "
+                            "WHERE domain IN (?, ?) AND source_url = ?",
+                            (now_ms, now_ms, db_domain_key, domain, src),
+                        )
+                except Exception:
+                    pass
+
+    def get_cookie_header(self, url: str, *, source_url: str | None = None) -> str:
+        src = self._source_url if source_url is None else source_url
+        domain = self._extract_domain(url)
+        if not domain:
+            return ""
+        with self._lock:
+            bucket = self._store.get((src, domain), {})
+            if not bucket:
+                return ""
+            return "; ".join(f"{k}={v}" for k, v in bucket.items())
+
+    def export_dict(self) -> dict[str, dict[str, str]]:
+        with self._lock:
+            result: dict[str, dict[str, str]] = {}
+            for (src, domain), cookies in self._store.items():
+                key = f"{src}|{domain}" if src else domain
+                result[key] = dict(cookies)
+            return result
+
+
+class _SourceRateLimiter:
+    """Thread-safe sliding window rate limiter for Legado concurrentRate strings."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._history: dict[str, list[float]] = {}
+
+    @staticmethod
+    def parse_rate(concurrent_rate: str | None) -> tuple[int, float]:
+        if not concurrent_rate:
+            return (0, 0.0)
+        text = str(concurrent_rate).strip()
+        if not text:
+            return (0, 0.0)
+        if "/" in text:
+            count_s, window_s = text.split("/", 1)
+            try:
+                count = max(1, int(count_s.strip()))
+                window_ms = max(0.0, float(window_s.strip()))
+                return (count, window_ms / 1000.0)
+            except ValueError:
+                return (0, 0.0)
+        try:
+            window_ms = max(0.0, float(text))
+            return (1, window_ms / 1000.0)
+        except ValueError:
+            return (0, 0.0)
+
+    def acquire(self, source_url: str, concurrent_rate: str | None) -> None:
+        max_calls, window_sec = self.parse_rate(concurrent_rate)
+        if max_calls <= 0 or window_sec <= 0.0:
+            return
+        key = source_url or "__default__"
+        while True:
+            with self._lock:
+                now = time.monotonic()
+                timestamps = [t for t in self._history.get(key, []) if now - t < window_sec]
+                if len(timestamps) < max_calls:
+                    timestamps.append(now)
+                    self._history[key] = timestamps
+                    return
+                sleep_for = window_sec - (now - timestamps[0])
+            if sleep_for > 0:
+                time.sleep(min(sleep_for, 1.0))
+
+
+_RATE_LIMITER = _SourceRateLimiter()
+
+
+def _parse_relaxed_json_option(raw: str) -> dict[str, Any]:
+    """Parse Legado relaxed JSON option objects (single quotes, bare keys)."""
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    if not (text.startswith("{") and text.endswith("}")):
+        return {}
+    # Fast path: valid JSON
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        pass
+
+    # Normalize bare keys and single-quoted strings
+    normalized = re.sub(r"([{,]\s*)([A-Za-z_][A-Za-z0-9_]*)\s*:", r'\1"\2":', text)
+    # Replace single-quoted string literals safely
+    def _replace_single_quoted(match: re.Match[str]) -> str:
+        inner = match.group(1).replace('\\"', '"').replace('"', '\\"')
+        return f'"{inner}"'
+
+    normalized = re.sub(r"'((?:\\.|[^'\\])*)'", _replace_single_quoted, normalized)
+    normalized = re.sub(r",\s*([}\]])", r"\1", normalized)
+    try:
+        parsed = json.loads(normalized)
+        return parsed if isinstance(parsed, dict) else {}
+    except json.JSONDecodeError:
+        pass
+
+    # Final fallback: Python literal_eval for dict-like expressions
+    try:
+        py_text = re.sub(r"\btrue\b", "True", normalized)
+        py_text = re.sub(r"\bfalse\b", "False", py_text)
+        py_text = re.sub(r"\bnull\b", "None", py_text)
+        parsed = ast.literal_eval(py_text)
+        return parsed if isinstance(parsed, dict) else {}
+    except Exception:
+        return {}
+
+
+_SAFE_AST_BINOPS: dict[type[ast.operator], Callable[[Any, Any], Any]] = {
+    ast.Add: lambda a, b: a + b,
+    ast.Sub: lambda a, b: a - b,
+    ast.Mult: lambda a, b: a * b,
+    ast.FloorDiv: lambda a, b: a // b,
+    ast.Mod: lambda a, b: a % b,
+}
+
+
+def _safe_eval_arithmetic(expr: str, env: dict[str, Any]) -> tuple[bool, Any]:
+    """Evaluate simple safe AST arithmetic expressions and variable lookups."""
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return (False, None)
+
+    def _eval(node: ast.AST) -> Any:
+        if isinstance(node, ast.Expression):
+            return _eval(node.body)
+        if isinstance(node, ast.Constant) and isinstance(node.value, (int, float, str)):
+            return node.value
+        if isinstance(node, ast.Name) and node.id in env:
+            return env[node.id]
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            return -_eval(node.operand)
+        if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_AST_BINOPS:
+            left = _eval(node.left)
+            right = _eval(node.right)
+            return _SAFE_AST_BINOPS[type(node.op)](left, right)
+        raise ValueError(f"Unsupported AST node: {type(node).__name__}")
+
+    try:
+        return (True, _eval(tree))
+    except Exception:
+        return (False, None)
+
+
+def _split_url_and_option(url_template: str) -> tuple[str, str]:
+    """Split `<url_template>,<option_json>` while ignoring commas inside `<...>` or `{{...}}`."""
+    s = (url_template or "").strip()
+    if not s:
+        return ("", "")
+    depth_angle = 0
+    depth_brace = 0
+    i = 0
+    n = len(s)
+    while i < n:
+        ch = s[i]
+        if s.startswith("{{", i):
+            depth_brace += 1
+            i += 2
+            continue
+        if s.startswith("}}", i) and depth_brace > 0:
+            depth_brace -= 1
+            i += 2
+            continue
+        if ch == "<" and depth_brace == 0:
+            depth_angle += 1
+        elif ch == ">" and depth_brace == 0 and depth_angle > 0:
+            depth_angle -= 1
+        elif ch == "," and depth_angle == 0 and depth_brace == 0:
+            rest = s[i + 1 :].strip()
+            if rest.startswith("{"):
+                return (s[:i].strip(), rest)
+        i += 1
+    return (s, "")
+
+
+@dataclass
+class AnalyzeUrl:
+    """Legado URL template parser supporting options, branches, interpolation, and charset encoding."""
+
+    raw_url: str
+    base_url: str = ""
+    key: str = ""
+    page: int = 1
+    variables: dict[str, Any] = field(default_factory=dict)
+    js_eval: Callable[[str], Any] | None = None
+
+    url: str = field(init=False)
+    method: str = field(init=False, default="GET")
+    headers: dict[str, str] = field(init=False, default_factory=dict)
+    body: str | None = field(init=False, default=None)
+    body_bytes: bytes | None = field(init=False, default=None)
+    charset: str | None = field(init=False, default=None)
+    use_webview: bool = field(init=False, default=False)
+    web_js: str = field(init=False, default="")
+    source_regex: str = field(init=False, default="")
+    options: dict[str, Any] = field(init=False, default_factory=dict)
+
+    def __post_init__(self) -> None:
+        url_part, opt_part = _split_url_and_option(self.raw_url)
+        opts = _parse_relaxed_json_option(opt_part) if opt_part else {}
+        self.options = opts
+
+        self.method = str(opts.get("method", "GET")).upper() or "GET"
+        raw_headers = opts.get("headers") or {}
+        if isinstance(raw_headers, str):
+            raw_headers = _parse_relaxed_json_option(raw_headers)
+        if isinstance(raw_headers, dict):
+            self.headers = {str(k): str(v) for k, v in raw_headers.items()}
+        else:
+            self.headers = {}
+
+        charset = opts.get("charset")
+        self.charset = str(charset).strip() if charset else None
+        self.use_webview = bool(opts.get("webView") or opts.get("webview") or False)
+        self.web_js = str(opts.get("webJs") or "")
+        self.source_regex = str(opts.get("sourceRegex") or "")
+
+        # Resolve page branches: <first,second>
+        def _pick_branch(match: re.Match[str]) -> str:
+            first, second = match.group(1), match.group(2)
+            return first if self.page <= 1 else second
+
+        resolved_url = _BRANCH_RE.sub(_pick_branch, url_part)
+        enc = self.charset or "utf-8"
+
+        env = dict(self.variables)
+        env["page"] = self.page
+        env["key"] = self.key
+
+        def _interpolate(text: str, *, quote_key: bool) -> str:
+            def _sub(match: re.Match[str]) -> str:
+                expr = match.group(1).strip()
+                if expr == "key":
+                    return urllib.parse.quote(self.key, encoding=enc, safe="") if quote_key else self.key
+                ok, val = _safe_eval_arithmetic(expr, env)
+                if ok:
+                    return str(val)
+                if self.js_eval is not None:
+                    return str(self.js_eval(expr))
+                return ""
+
+            return _TEMPLATE_EXPR_RE.sub(_sub, text)
+
+        final_url = _interpolate(resolved_url, quote_key=True)
+        if self.base_url and not urllib.parse.urlsplit(final_url).scheme:
+            final_url = urllib.parse.urljoin(self.base_url, final_url)
+        self.url = final_url
+
+        raw_body = opts.get("body")
+        if raw_body is not None:
+            body_str = str(raw_body)
+            content_type = ""
+            for hk, hv in self.headers.items():
+                if hk.lower() == "content-type":
+                    content_type = hv.lower()
+                    break
+            stripped = body_str.lstrip()
+            is_json = "application/json" in content_type or stripped.startswith("{") or stripped.startswith("[")
+            if is_json:
+                self.body = _interpolate(body_str, quote_key=False)
+                self.body_bytes = self.body.encode(enc, errors="replace")
+                if not content_type:
+                    self.headers["Content-Type"] = f"application/json; charset={enc}"
+            else:
+                self.body = _interpolate(body_str, quote_key=True)
+                self.body_bytes = self.body.encode(enc, errors="replace")
+                if not content_type:
+                    self.headers["Content-Type"] = f"application/x-www-form-urlencoded; charset={enc}"
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Redirect handler enforcing max hops, SSRF re-validation, and Set-Cookie capture."""
+
+    def __init__(
+        self,
+        *,
+        cookie_jar: SourceCookieJar,
+        source_url: str,
+        allow_fake_ip: bool = False,
+        max_redirects: int = _MAX_REDIRECTS,
+    ) -> None:
+        super().__init__()
+        self._cookie_jar = cookie_jar
+        self._source_url = source_url
+        self._allow_fake_ip = allow_fake_ip
+        self._max_redirects = max_redirects
+        self._redirect_count = 0
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        self._redirect_count += 1
+        if self._redirect_count > self._max_redirects:
+            raise NetworkFetchError(f"Exceeded maximum redirects ({self._max_redirects})")
+        self._cookie_jar.set_cookies_from_headers(req.full_url, headers, source_url=self._source_url)
+        validated = validate_public_url(newurl, allow_fake_ip=self._allow_fake_ip)
+        new_req = super().redirect_request(req, fp, code, msg, headers, validated)
+        if new_req is not None:
+            cookie_hdr = self._cookie_jar.get_cookie_header(validated, source_url=self._source_url)
+            if cookie_hdr:
+                new_req.add_header("Cookie", cookie_hdr)
+        return new_req
+
+
+@dataclass
+class FetchResult:
+    url: str
+    status: int
+    headers: dict[str, str]
+    raw_bytes: bytes
+    text: str
+    encoding: str
+    from_webview: bool = False
+
+
+def _read_bounded_stream(
+    resp: Any,
+    *,
+    content_encoding: str,
+    max_bytes: int,
+    max_decompressed_bytes: int,
+) -> bytes:
+    enc = (content_encoding or "").lower().strip()
+    decompressor = None
+    if "gzip" in enc:
+        decompressor = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif "deflate" in enc:
+        decompressor = zlib.decompressobj()
+
+    compressed_total = 0
+    output_total = 0
+    chunks: list[bytes] = []
+
+    while True:
+        chunk = resp.read(65536)
+        if not chunk:
+            break
+        compressed_total += len(chunk)
+        if compressed_total > max_bytes:
+            raise NetworkFetchError(f"Response exceeded max_bytes limit ({max_bytes})")
+        if decompressor is not None:
+            out = decompressor.decompress(chunk, max_decompressed_bytes - output_total + 1)
+            output_total += len(out)
+            if output_total > max_decompressed_bytes:
+                raise NetworkFetchError(
+                    f"Decompressed response exceeded max_decompressed_bytes ({max_decompressed_bytes})"
+                )
+            chunks.append(out)
+        else:
+            output_total += len(chunk)
+            if output_total > max_decompressed_bytes:
+                raise NetworkFetchError(
+                    f"Response exceeded max_decompressed_bytes ({max_decompressed_bytes})"
+                )
+            chunks.append(chunk)
+
+    if decompressor is not None:
+        tail = decompressor.flush()
+        output_total += len(tail)
+        if output_total > max_decompressed_bytes:
+            raise NetworkFetchError(
+                f"Decompressed response exceeded max_decompressed_bytes ({max_decompressed_bytes})"
+            )
+        chunks.append(tail)
+
+    return b"".join(chunks)
+
+
+def _normalize_charset(name: str | None) -> str | None:
+    if not name:
+        return None
+    cleaned = name.strip().strip("\"'").lower()
+    if cleaned in {"gb2312", "gbk"}:
+        return "gb18030"
+    try:
+        codecs.lookup(cleaned)
+        return cleaned
+    except LookupError:
+        return None
+
+
+def _decode_bytes(raw: bytes, headers: dict[str, str], hint_charset: str | None = None) -> tuple[str, str]:
+    candidates: list[str] = []
+    norm_hint = _normalize_charset(hint_charset)
+    if norm_hint:
+        candidates.append(norm_hint)
+
+    content_type = ""
+    for k, v in headers.items():
+        if k.lower() == "content-type":
+            content_type = v
+            break
+    if content_type:
+        m = _CONTENT_TYPE_CHARSET_RE.search(content_type)
+        if m:
+            norm_ct = _normalize_charset(m.group(1))
+            if norm_ct and norm_ct not in candidates:
+                candidates.append(norm_ct)
+
+    m_meta = _CHARSET_META_RE.search(raw[:4096])
+    if m_meta:
+        norm_meta = _normalize_charset(m_meta.group(1).decode("ascii", errors="ignore"))
+        if norm_meta and norm_meta not in candidates:
+            candidates.append(norm_meta)
+
+    for enc in candidates:
+        try:
+            return (raw.decode(enc), enc)
+        except UnicodeDecodeError:
+            continue
+
+    for fallback in ("utf-8", "gb18030"):
+        try:
+            return (raw.decode(fallback), fallback)
+        except UnicodeDecodeError:
+            continue
+
+    return (raw.decode("utf-8", errors="replace"), "utf-8")
+
+
+def fetch_url(
+    analyzed: AnalyzeUrl | str,
+    *,
+    source_url: str = "",
+    db: ReaderDB | None = None,
+    timeout: float = 15.0,
+    max_bytes: int = 5 * 1024 * 1024,
+    max_decompressed_bytes: int = 10 * 1024 * 1024,
+    webview_bridge: Any = None,
+    concurrent_rate: str | None = None,
+    allow_fake_ip: bool = False,
+) -> FetchResult:
+    """Safely fetch a URL with SSRF validation, isolated CookieJar, rate limiting, and decoding."""
+    req_obj = analyzed if isinstance(analyzed, AnalyzeUrl) else AnalyzeUrl(analyzed)
+    target_url = validate_public_url(req_obj.url, allow_fake_ip=allow_fake_ip)
+    jar = SourceCookieJar(db=db, source_url=source_url)
+
+    _RATE_LIMITER.acquire(source_url, concurrent_rate)
+
+    if req_obj.use_webview and webview_bridge is not None:
+        wv_res = webview_bridge.fetch(
+            target_url,
+            headers=req_obj.headers,
+            web_js=req_obj.web_js,
+            source_regex=req_obj.source_regex,
+            timeout_sec=min(timeout, 30.0),
+            cookie_jar=jar,
+            source_url=source_url,
+        )
+        raw_html = wv_res.html.encode("utf-8", errors="replace")
+        return FetchResult(
+            url=wv_res.url or target_url,
+            status=200,
+            headers={"Content-Type": "text/html; charset=utf-8"},
+            raw_bytes=raw_html,
+            text=wv_res.html,
+            encoding="utf-8",
+            from_webview=True,
+        )
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept-Encoding": "gzip, deflate",
+    }
+    headers.update(req_obj.headers)
+    cookie_hdr = jar.get_cookie_header(target_url, source_url=source_url)
+    if cookie_hdr and "Cookie" not in headers and "cookie" not in headers:
+        headers["Cookie"] = cookie_hdr
+
+    request = urllib.request.Request(
+        target_url,
+        data=req_obj.body_bytes if req_obj.method != "GET" else None,
+        headers=headers,
+        method=req_obj.method,
+    )
+    redirect_handler = _SafeRedirectHandler(
+        cookie_jar=jar,
+        source_url=source_url,
+        allow_fake_ip=allow_fake_ip,
+    )
+    opener = urllib.request.build_opener(redirect_handler)
+
+    with _GLOBAL_SEMAPHORE:
+        try:
+            with opener.open(request, timeout=timeout) as resp:
+                final_url = resp.geturl() or target_url
+                status = getattr(resp, "status", resp.getcode())
+                resp_headers = dict(resp.headers.items())
+                jar.set_cookies_from_headers(final_url, resp.headers, source_url=source_url)
+                raw_bytes = _read_bounded_stream(
+                    resp,
+                    content_encoding=resp.headers.get("Content-Encoding", ""),
+                    max_bytes=max_bytes,
+                    max_decompressed_bytes=max_decompressed_bytes,
+                )
+        except SSRFError:
+            raise
+        except urllib.error.HTTPError as exc:
+            final_url = exc.geturl() or target_url
+            resp_headers = dict(exc.headers.items()) if exc.headers else {}
+            if exc.headers:
+                jar.set_cookies_from_headers(final_url, exc.headers, source_url=source_url)
+            raw_bytes = exc.read(min(max_bytes, 256 * 1024)) if hasattr(exc, "read") else b""
+            text, encoding = _decode_bytes(raw_bytes, resp_headers, req_obj.charset)
+            return FetchResult(
+                url=final_url,
+                status=int(exc.code),
+                headers=resp_headers,
+                raw_bytes=raw_bytes,
+                text=text,
+                encoding=encoding,
+            )
+        except Exception as exc:
+            raise NetworkFetchError(f"Failed to fetch '{target_url}': {exc}") from exc
+
+    text, encoding = _decode_bytes(raw_bytes, resp_headers, req_obj.charset)
+    return FetchResult(
+        url=final_url,
+        status=int(status),
+        headers=resp_headers,
+        raw_bytes=raw_bytes,
+        text=text,
+        encoding=encoding,
+    )
+
+
+def fetch_image_proxy(
+    image_url: str,
+    *,
+    referer: str = "",
+    source_url: str = "",
+    db: ReaderDB | None = None,
+    max_bytes: int = 8 * 1024 * 1024,
+    timeout: float = 15.0,
+    allow_fake_ip: bool = False,
+) -> tuple[bytes, str]:
+    """Fetch an image safely with SSRF validation, Referer passthrough, and Content-Type checks."""
+    target_url = validate_public_url(image_url, allow_fake_ip=allow_fake_ip)
+    jar = SourceCookieJar(db=db, source_url=source_url)
+
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+        ),
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
+    if referer:
+        headers["Referer"] = referer
+    cookie_hdr = jar.get_cookie_header(target_url, source_url=source_url)
+    if cookie_hdr:
+        headers["Cookie"] = cookie_hdr
+
+    request = urllib.request.Request(target_url, headers=headers, method="GET")
+    redirect_handler = _SafeRedirectHandler(
+        cookie_jar=jar,
+        source_url=source_url,
+        allow_fake_ip=allow_fake_ip,
+    )
+    opener = urllib.request.build_opener(redirect_handler)
+
+    with _GLOBAL_SEMAPHORE:
+        try:
+            with opener.open(request, timeout=timeout) as resp:
+                content_type = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if content_type and not content_type.startswith("image/"):
+                    raise NetworkFetchError(f"Unexpected image Content-Type: {content_type}")
+                raw_bytes = _read_bounded_stream(
+                    resp,
+                    content_encoding=resp.headers.get("Content-Encoding", ""),
+                    max_bytes=max_bytes,
+                    max_decompressed_bytes=max_bytes,
+                )
+                return (raw_bytes, content_type or "application/octet-stream")
+        except (SSRFError, NetworkFetchError):
+            raise
+        except Exception as exc:
+            raise NetworkFetchError(f"Failed to fetch image '{target_url}': {exc}") from exc

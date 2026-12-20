@@ -4,6 +4,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import sqlite3
+import tempfile
 import zipfile
 from datetime import datetime
 from pathlib import Path
@@ -23,6 +25,7 @@ BACKUP_DIRS: tuple[str, ...] = (
     "scenarios",
     "avatars",
     "backgrounds",
+    "reader",
 )
 
 BACKUP_CONFIG_FILES: tuple[str, ...] = (
@@ -37,6 +40,7 @@ SECRET_CONFIG_FILES: frozenset[str] = frozenset(
         "api_config.json",
         "image_api_config.json",
         "ext_engines.json",
+        "webdav_config.json",
     }
 )
 
@@ -63,6 +67,47 @@ def export_full_backup_zip(
                     if not p.is_file():
                         continue
                     rel = p.relative_to(data_dir).as_posix()
+                    if dname == "reader":
+                        if (
+                            rel.startswith("reader/chapters_cache/")
+                            or p.name.endswith("reader.db-wal")
+                            or p.name.endswith("reader.db-shm")
+                            or p.name.endswith("reader.db-journal")
+                        ):
+                            continue
+                        if p.name == "reader.db":
+                            tmp_fd, tmp_snap_path = tempfile.mkstemp(suffix=".sqlite")
+                            os.close(tmp_fd)
+                            src_conn: sqlite3.Connection | None = None
+                            dst_conn: sqlite3.Connection | None = None
+                            try:
+                                src_conn = sqlite3.connect(str(p))
+                                dst_conn = sqlite3.connect(tmp_snap_path)
+                                src_conn.backup(dst_conn)
+                                dst_conn.close()
+                                dst_conn = None
+                                src_conn.close()
+                                src_conn = None
+                                zf.write(tmp_snap_path, f"data/{rel}")
+                            finally:
+                                if dst_conn is not None:
+                                    try:
+                                        dst_conn.close()
+                                    except Exception:
+                                        pass
+                                if src_conn is not None:
+                                    try:
+                                        src_conn.close()
+                                    except Exception:
+                                        pass
+                                try:
+                                    if os.path.exists(tmp_snap_path):
+                                        os.unlink(tmp_snap_path)
+                                except OSError:
+                                    pass
+                            counts[dname] += 1
+                            total_files += 1
+                            continue
                     zf.write(p, f"data/{rel}")
                     counts[dname] += 1
                     total_files += 1
@@ -108,7 +153,14 @@ def _is_safe_restore_relpath(raw_name: str, *, include_secrets: bool = True) -> 
         allowed_files = set(BACKUP_CONFIG_FILES) | (set(SECRET_CONFIG_FILES) if include_secrets else set())
         return rel if top in allowed_files else None
     if top in BACKUP_DIRS:
-        return "/".join(parts)
+        norm_rel = "/".join(parts)
+        if (
+            norm_rel.endswith("reader.db-wal")
+            or norm_rel.endswith("reader.db-shm")
+            or norm_rel.endswith("reader.db-journal")
+        ):
+            return None
+        return norm_rel
     return None
 
 
@@ -182,7 +234,27 @@ def restore_full_backup_zip(
             raise ValueError("未在压缩包内发现有效的 AGY-Tavern `data/` 备份内容")
 
         total_extracted = 0
+        has_reader_db = any(
+            target.name == "reader.db" and bucket == "reader"
+            for _, target, bucket in plan
+        )
         with store._store_lock():
+            if has_reader_db:
+                try:
+                    from core.reader_db import close_reader_db
+
+                    close_reader_db()
+                except Exception:
+                    pass
+                for _, target, bucket in plan:
+                    if bucket == "reader" and target.name == "reader.db":
+                        for suffix in ("-wal", "-shm"):
+                            wal_path = target.with_name(f"{target.name}{suffix}")
+                            try:
+                                if wal_path.exists():
+                                    wal_path.unlink()
+                            except OSError:
+                                pass
             for info, target, bucket in plan:
                 target.parent.mkdir(parents=True, exist_ok=True)
                 tmp = target.with_name(f".{target.name}.bak_tmp")

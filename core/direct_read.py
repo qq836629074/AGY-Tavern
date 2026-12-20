@@ -2025,17 +2025,35 @@ def trigger_act_prefetch(
 
     sid = store.resolve_session_id(session_id=session_id)
     if not sid:
-        return {"ok": False, "enabled": False, "lookahead_steps": 0, "novel_id": "", "current_act_idx": -1, "items": [], "error": "当前没有激活的会话"}
+        return {"ok": False, "applicable": False, "all_distilled": False, "enabled": False, "lookahead_steps": 0, "novel_id": "", "current_act_idx": -1, "items": [], "error": "当前没有激活的会话"}
     session = store.get_session(sid)
     if not isinstance(session, dict):
-        return {"ok": False, "enabled": False, "lookahead_steps": 0, "novel_id": "", "current_act_idx": -1, "items": [], "error": "会话不存在"}
+        return {"ok": False, "applicable": False, "all_distilled": False, "enabled": False, "lookahead_steps": 0, "novel_id": "", "current_act_idx": -1, "items": [], "error": "会话不存在"}
     sc = session.get("scenario")
     if not isinstance(sc, dict) or not isinstance(sc.get("acts"), list) or not sc["acts"]:
-        return {"ok": True, "enabled": False, "lookahead_steps": 0, "novel_id": "", "current_act_idx": -1, "items": []}
+        return {"ok": True, "applicable": False, "all_distilled": False, "enabled": False, "lookahead_steps": 0, "novel_id": "", "current_act_idx": -1, "items": []}
 
     cfg = get_distill_prefetch_config(store, session)
     acts = sc["acts"]
     cur_idx = next((i for i, a in enumerate(acts) if isinstance(a, dict) and a.get("status") == "active"), 0)
+    if not sc.get("direct_read_mode"):
+        return {
+            "ok": True,
+            "applicable": False,
+            "all_distilled": False,
+            "enabled": bool(cfg["enabled"]),
+            "lookahead_steps": int(cfg["lookahead_steps"]),
+            "config": cfg,
+            "cached_count": 0,
+            "total_acts": len(acts),
+            "novel_id": "",
+            "current_act_idx": cur_idx,
+            "items": [],
+        }
+
+    later_acts = [a for a in acts[cur_idx + 1 :] if isinstance(a, dict)]
+    all_distilled = (not bool(sc.get("has_more_acts"))) and all(bool(a.get("micro_distilled")) for a in later_acts)
+
     sc_id = str(session.get("scenario_id") or sc.get("id") or "").strip()
     novel_id = str(sc.get("source_novel_id") or sc.get("source_novel") or "").strip()
     if not novel_id:
@@ -2044,8 +2062,13 @@ def trigger_act_prefetch(
     if not novel_id or not cfg["enabled"]:
         return {
             "ok": True,
+            "applicable": bool(novel_id),
+            "all_distilled": all_distilled if novel_id else False,
             "enabled": bool(cfg["enabled"]),
             "lookahead_steps": int(cfg["lookahead_steps"]),
+            "config": cfg,
+            "cached_count": 0,
+            "total_acts": len(acts),
             "novel_id": novel_id,
             "current_act_idx": cur_idx,
             "items": [],
@@ -2059,8 +2082,13 @@ def trigger_act_prefetch(
         if steps <= 0:
             return {
                 "ok": True,
+                "applicable": True,
+                "all_distilled": all_distilled,
                 "enabled": True,
                 "lookahead_steps": 0,
+                "config": cfg,
+                "cached_count": 0,
+                "total_acts": len(acts),
                 "novel_id": novel_id,
                 "current_act_idx": cur_idx,
                 "items": [],
@@ -2164,6 +2192,8 @@ def trigger_act_prefetch(
 
     return {
         "ok": True,
+        "applicable": bool(novel_id),
+        "all_distilled": all_distilled if novel_id else False,
         "enabled": bool(cfg["enabled"]),
         "lookahead_steps": int(cfg["lookahead_steps"]),
         "config": cfg,
@@ -2185,6 +2215,8 @@ def get_act_prefetch_status(store: Any, session_id: str | None = None) -> dict[s
     if not sid:
         return {
             "ok": True,
+            "applicable": False,
+            "all_distilled": False,
             "enabled": False,
             "lookahead_steps": 0,
             "novel_id": "",
@@ -2195,6 +2227,8 @@ def get_act_prefetch_status(store: Any, session_id: str | None = None) -> dict[s
     if not isinstance(session, dict):
         return {
             "ok": True,
+            "applicable": False,
+            "all_distilled": False,
             "enabled": False,
             "lookahead_steps": 0,
             "novel_id": "",
@@ -2206,8 +2240,13 @@ def get_act_prefetch_status(store: Any, session_id: str | None = None) -> dict[s
     if not isinstance(sc, dict) or not isinstance(sc.get("acts"), list) or not sc["acts"]:
         return {
             "ok": True,
+            "applicable": False,
+            "all_distilled": False,
             "enabled": bool(cfg["enabled"]),
             "lookahead_steps": int(cfg["lookahead_steps"]),
+            "config": cfg,
+            "cached_count": 0,
+            "total_acts": 0,
             "novel_id": "",
             "current_act_idx": -1,
             "items": [],
@@ -2215,6 +2254,24 @@ def get_act_prefetch_status(store: Any, session_id: str | None = None) -> dict[s
 
     acts = sc["acts"]
     cur_idx = next((i for i, a in enumerate(acts) if isinstance(a, dict) and a.get("status") == "active"), 0)
+    if not sc.get("direct_read_mode"):
+        return {
+            "ok": True,
+            "applicable": False,
+            "all_distilled": False,
+            "enabled": bool(cfg["enabled"]),
+            "lookahead_steps": int(cfg["lookahead_steps"]),
+            "config": cfg,
+            "cached_count": 0,
+            "total_acts": len(acts),
+            "novel_id": "",
+            "current_act_idx": cur_idx,
+            "items": [],
+        }
+
+    later_acts = [a for a in acts[cur_idx + 1 :] if isinstance(a, dict)]
+    all_distilled = (not bool(sc.get("has_more_acts"))) and all(bool(a.get("micro_distilled")) for a in later_acts)
+
     sc_id = str(session.get("scenario_id") or sc.get("id") or "").strip()
     novel_id = str(sc.get("source_novel_id") or sc.get("source_novel") or "").strip()
     if not novel_id:
@@ -2280,6 +2337,8 @@ def get_act_prefetch_status(store: Any, session_id: str | None = None) -> dict[s
 
     return {
         "ok": True,
+        "applicable": bool(novel_id),
+        "all_distilled": all_distilled if novel_id else False,
         "enabled": bool(cfg["enabled"]),
         "lookahead_steps": int(cfg["lookahead_steps"]),
         "config": cfg,
