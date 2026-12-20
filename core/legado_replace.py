@@ -801,11 +801,12 @@ def re_split_local_book_toc(
         db.conn.execute(
             """
             UPDATE books
-            SET dur_chapter_index = ?, dur_chapter_title = ?, dur_char_offset = ?,
+            SET total_chapters = ?, toc_rule_id = ?,
+                dur_chapter_index = ?, dur_chapter_title = ?, dur_char_offset = ?,
                 dur_text_fingerprint = ?, updated_at = ?
             WHERE book_id = ?
             """,
-            (new_idx, new_title, new_local, new_fp, ts, book_id),
+            (len(new_chapters), rule_id, new_idx, new_title, new_local, new_fp, ts, book_id),
         )
         book_updated = True
 
@@ -858,6 +859,7 @@ def re_split_local_book_toc(
         "book_id": book_id,
         "rule_id": rule_id,
         "chapter_count": len(new_chapters),
+        "total_chapters": len(new_chapters),
         "book_progress_remapped": book_updated,
         "bookmarks_remapped": bookmarks_remapped,
         "virtual_anchors_remapped": anchors_remapped,

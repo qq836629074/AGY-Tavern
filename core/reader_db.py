@@ -235,6 +235,10 @@ class ReaderDB:
     def now_ms(self) -> int:
         return now_ms()
 
+    @property
+    def conn(self) -> sqlite3.Connection:
+        return self._get_conn()
+
     def execute(self, sql: str, params: Any = ()) -> sqlite3.Cursor:
         with self._write_lock:
             return self._get_conn().execute(sql, params)
