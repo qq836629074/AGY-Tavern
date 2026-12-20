@@ -1,0 +1,126 @@
+/* AGY-Tavern v0.8.0 Mobile Reader Design Tokens */
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  padding: 0;
+  height: 100%;
+  background: var(--bg-page);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+  overflow: hidden;
+}
+
+:root {
+  --reader-font-size: 18px;
+  --reader-line-height: 1.8;
+  --reader-font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  --reader-paragraph-spacing: 0.65em;
+  --reader-dim-opacity: 0;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 18px;
+  --nav-height: 56px;
+  --topbar-height: 50px;
+}
+
+/* 1. 羊皮纸 (parchment) - 默认 */
+[data-theme="parchment"] {
+  --bg-page: #f5efe2;
+  --bg-surface: #ece3cf;
+  --bg-elevated: #fdfaf2;
+  --bg-menu: rgba(245, 239, 226, 0.96);
+  --text-primary: #2c241b;
+  --text-secondary: #5c4f3d;
+  --text-muted: #8a7b66;
+  --accent: #9a5b2c;
+  --accent-soft: rgba(154, 91, 44, 0.14);
+  --border: rgba(44, 36, 27, 0.12);
+  --danger: #c0392b;
+  --ok: #2e7d32;
+  --warn: #b7791f;
+  --shadow: 0 8px 24px rgba(44, 36, 27, 0.14);
+}
+
+/* 2. 午夜 (midnight) */
+[data-theme="midnight"] {
+  --bg-page: #0f131a;
+  --bg-surface: #171c26;
+  --bg-elevated: #1f2633;
+  --bg-menu: rgba(20, 25, 35, 0.96);
+  --text-primary: #d8dee9;
+  --text-secondary: #a3b1c6;
+  --text-muted: #6c7a8f;
+  --accent: #6ea8fe;
+  --accent-soft: rgba(110, 168, 254, 0.16);
+  --border: rgba(216, 222, 233, 0.1);
+  --danger: #ef6b73;
+  --ok: #66bb6a;
+  --warn: #f0b429;
+  --shadow: 0 10px 28px rgba(0, 0, 0, 0.52);
+}
+
+/* 3. 暮色 (dusk) */
+[data-theme="dusk"] {
+  --bg-page: #1e1b24;
+  --bg-surface: #282330;
+  --bg-elevated: #322c3c;
+  --bg-menu: rgba(36, 31, 44, 0.96);
+  --text-primary: #e6dce8;
+  --text-secondary: #b7a8bc;
+  --text-muted: #84748a;
+  --accent: #d48c70;
+  --accent-soft: rgba(212, 140, 112, 0.16);
+  --border: rgba(230, 220, 232, 0.1);
+  --danger: #e57373;
+  --ok: #81c784;
+  --warn: #e0a96d;
+  --shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+}
+
+/* 4. 日光 (daylight) */
+[data-theme="daylight"] {
+  --bg-page: #fafafa;
+  --bg-surface: #f0f2f5;
+  --bg-elevated: #ffffff;
+  --bg-menu: rgba(255, 255, 255, 0.96);
+  --text-primary: #1c2026;
+  --text-secondary: #4e5969;
+  --text-muted: #86909c;
+  --accent: #1d6fe2;
+  --accent-soft: rgba(29, 111, 226, 0.12);
+  --border: rgba(28, 32, 38, 0.1);
+  --danger: #d93025;
+  --ok: #1e8e3e;
+  --warn: #c58400;
+  --shadow: 0 8px 24px rgba(0, 0, 0, 0.1);
+}
+
+/* 5. 抹茶 (matcha) */
+[data-theme="matcha"] {
+  --bg-page: #e8f0e4;
+  --bg-surface: #dbe6d5;
+  --bg-elevated: #f3f8f0;
+  --bg-menu: rgba(232, 240, 228, 0.96);
+  --text-primary: #223020;
+  --text-secondary: #455943;
+  --text-muted: #6e836b;
+  --accent: #3b7a57;
+  --accent-soft: rgba(59, 122, 87, 0.14);
+  --border: rgba(34, 48, 32, 0.12);
+  --danger: #c0392b;
+  --ok: #2e7d32;
+  --warn: #b7791f;
+  --shadow: 0 8px 24px rgba(34, 48, 32, 0.14);
+}

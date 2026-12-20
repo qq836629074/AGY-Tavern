@@ -1,0 +1,268 @@
+/* AGY-Tavern v0.8.0 Mobile Reader Styles */
+
+.reader-root {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  inset: 0;
+  background: var(--bg-page);
+  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  z-index: 60;
+  user-select: text;
+}
+
+/* 顶/底自定义状态栏 */
+.reader-status-top {
+  padding-top: env(safe-area-inset-top);
+  padding-left: 16px;
+  padding-right: 16px;
+  height: calc(28px + env(safe-area-inset-top));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  z-index: 5;
+}
+
+.reader-status-bottom {
+  padding-left: 16px;
+  padding-right: 16px;
+  padding-bottom: calc(10px + env(safe-area-inset-bottom));
+  min-height: calc(28px + env(safe-area-inset-bottom));
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+  z-index: 5;
+}
+
+/* 逐行锁定分页排版 */
+.page-stage {
+  position: relative;
+  flex: 1;
+  overflow: hidden;
+}
+
+.page-viewport {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+}
+
+.page-card {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  inset: 0;
+  padding: 6px 18px;
+  background: var(--bg-page);
+  color: var(--text-primary);
+  font-family: var(--reader-font-family);
+  font-size: var(--reader-font-size);
+  line-height: var(--reader-line-height);
+  transform: translate3d(0, 0, 0);
+  will-change: transform;
+  box-shadow: 4px 0 18px rgba(0, 0, 0, 0.14);
+  overflow: hidden;
+}
+
+.page-line {
+  white-space: pre;
+  line-height: var(--reader-line-height);
+  min-height: 1em;
+}
+
+.page-line.justify {
+  text-align-last: justify;
+}
+
+/* 上下滚屏模式 */
+.reader-scroll-stage {
+  flex: 1;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 12px 18px 40px;
+  font-family: var(--reader-font-family);
+  font-size: var(--reader-font-size);
+  line-height: var(--reader-line-height);
+  content-visibility: auto;
+}
+
+.reader-scroll-stage p {
+  margin: 0 0 var(--reader-paragraph-spacing);
+  text-align: justify;
+  word-break: break-word;
+}
+
+/* 呼出菜单 */
+.reader-menu-top {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  padding-top: env(safe-area-inset-top);
+  padding-left: 12px;
+  padding-right: 12px;
+  min-height: calc(52px + env(safe-area-inset-top));
+  background: var(--bg-menu);
+  border-bottom: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  z-index: 90;
+}
+
+.reader-menu-bottom {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  padding-top: 10px;
+  padding-left: 14px;
+  padding-right: 14px;
+  padding-bottom: calc(10px + env(safe-area-inset-bottom));
+  background: var(--bg-menu);
+  border-top: 1px solid var(--border);
+  box-shadow: var(--shadow);
+  z-index: 90;
+}
+
+/* 亮度压暗遮罩 */
+.reader-dim-mask {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  inset: 0;
+  background: #000;
+  opacity: var(--reader-dim-opacity, 0);
+  pointer-events: none;
+  z-index: 150;
+}
+
+/* 二阶折叠划词浮条 */
+.selection-bar {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(88px + env(safe-area-inset-bottom));
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  box-shadow: var(--shadow);
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  z-index: 110;
+  max-width: 94vw;
+  overflow-x: auto;
+}
+
+/* 插图全屏 Lightbox */
+.lightbox-mask {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.92);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 220;
+  padding: 16px;
+}
+
+.lightbox-mask img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+/* 听书悬浮条 */
+.tts-dock {
+  position: fixed;
+  left: 12px;
+  right: 12px;
+  bottom: calc(14px + env(safe-area-inset-bottom));
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow);
+  padding: 10px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  z-index: 100;
+}
+
+/* 脱离跟随胶囊 */
+.tts-return-pill {
+  position: fixed;
+  right: 14px;
+  bottom: calc(76px + env(safe-area-inset-bottom));
+  background: var(--accent);
+  color: #fff;
+  border: none;
+  border-radius: 999px;
+  padding: 7px 14px;
+  font-size: 12px;
+  font-weight: 600;
+  box-shadow: var(--shadow);
+  z-index: 102;
+  cursor: pointer;
+}
+
+/* 断更末章 AI 续写灰底卡片 */
+.ai-continue-card {
+  margin: 24px 0 12px;
+  padding: 14px 16px;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px dashed var(--border);
+  color: var(--text-secondary);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* 互动剧场 */
+.theater-stage {
+  flex: 1;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 12px 14px 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.theater-dock {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding-top: 8px;
+  padding-left: 12px;
+  padding-right: 12px;
+  padding-bottom: calc(10px + env(safe-area-inset-bottom));
+  background: var(--bg-elevated);
+  border-top: 1px solid var(--border);
+  flex-shrink: 0;
+}

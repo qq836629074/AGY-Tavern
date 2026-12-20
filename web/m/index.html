@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="parchment">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="theme-color" content="#f5efe2">
+  <title>AGY-Tavern 阅读器</title>
+  <script>
+    (function () {
+      var VALID_THEMES = ['midnight', 'dusk', 'parchment', 'daylight', 'matcha'];
+      try {
+        var savedTheme = localStorage.getItem('agy_tavern_theme_v1') || 'parchment';
+        if (VALID_THEMES.indexOf(savedTheme) === -1) savedTheme = 'parchment';
+        document.documentElement.dataset.theme = savedTheme;
+
+        var rawPrefs = localStorage.getItem('agy_m_prefs_v8');
+        if (rawPrefs) {
+          var prefs = JSON.parse(rawPrefs);
+          if (prefs && typeof prefs === 'object') {
+            if (prefs.theme && VALID_THEMES.indexOf(prefs.theme) !== -1) {
+              document.documentElement.dataset.theme = prefs.theme;
+            }
+            var fs = Number(prefs.fontSize);
+            if (!isNaN(fs) && fs >= 14 && fs <= 36) {
+              document.documentElement.style.setProperty('--reader-font-size', fs + 'px');
+            }
+            var lh = Number(prefs.lineHeight);
+            if (!isNaN(lh) && lh >= 1.4 && lh <= 2.4) {
+              document.documentElement.style.setProperty('--reader-line-height', String(lh));
+            }
+            var dim = Number(prefs.brightnessDim);
+            if (!isNaN(dim) && dim >= 0 && dim <= 0.65) {
+              document.documentElement.style.setProperty('--reader-dim-opacity', String(dim));
+            }
+          }
+        }
+      } catch (e) {
+        document.documentElement.dataset.theme = 'parchment';
+      }
+    })();
+  </script>
+  <link rel="stylesheet" href="/m/styles/tokens.css?v=1">
+  <link rel="stylesheet" href="/m/styles/layout.css?v=1">
+  <link rel="stylesheet" href="/m/styles/reader.css?v=1">
+</head>
+<body>
+  <div id="app"></div>
+  <script src="/vendor/vue.global.prod.js?v=1"></script>
+  <script type="module" src="/m/app.js?v=1"></script>
+</body>
+</html>
