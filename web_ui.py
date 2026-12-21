@@ -667,7 +667,9 @@ def compute_data_etag(store: TavernStore) -> str:
         store.data_dir / "api_config.json",
         store.data_dir / "agy_cli_config.json",
     ]
-    h.update(f"companion:{int(_is_companion_active())}:{COMPANION.get_status(include_secrets=False).get('port', 0)}|agygen:{get_agy_cache_generation()}|".encode("utf-8"))
+    with _ACTIVE_GENERATING_LOCK:
+        _gen_seq = _GENERATING_STATE_SEQ
+    h.update(f"companion:{int(_is_companion_active())}:{COMPANION.get_status(include_secrets=False).get('port', 0)}|agygen:{get_agy_cache_generation()}|bg_gen:{_gen_seq}|".encode("utf-8"))
     watched_files.extend(_get_watched_transcript_paths(store))
     for folder in (
         store.chars_dir,
@@ -728,6 +730,76 @@ _LIVE_PAYLOAD_CACHE_LOCK = threading.Lock()
 _LAST_PROMPT_INSPECT_LOCK = threading.Lock()
 _LAST_PROMPT_INSPECT: dict[str, dict[str, Any]] = {}
 _LIVE_PAYLOAD_CACHE: dict[str, Any] = {"root": None, "etag": None, "payload": None}
+
+# In-memory registry of sessions currently generating in background (survives SSE client disconnect)
+_ACTIVE_GENERATING_LOCK = threading.Lock()
+_ACTIVE_GENERATING_SESSIONS: dict[str, dict[str, Any]] = {}
+_GENERATING_STATE_SEQ = 0
+
+
+class _UserCancelledGeneration(Exception):
+    """Raised only when the user explicitly requests cancellation/stop."""
+
+
+def _mark_session_generating(session_id: str, engine: str = "llm", task_id: str = "") -> threading.Event:
+    global _GENERATING_STATE_SEQ
+    sid = str(session_id or "").strip()
+    ev = threading.Event()
+    if sid:
+        with _ACTIVE_GENERATING_LOCK:
+            _ACTIVE_GENERATING_SESSIONS[sid] = {
+                "started_at": time.time(),
+                "engine": str(engine or "llm"),
+                "task_id": str(task_id or ""),
+                "cancel_event": ev,
+            }
+            _GENERATING_STATE_SEQ += 1
+        _invalidate_live_cache()
+    return ev
+
+
+def _clear_session_generating(session_id: str, cancel_event: threading.Event | None = None) -> None:
+    global _GENERATING_STATE_SEQ
+    sid = str(session_id or "").strip()
+    if not sid:
+        return
+    changed = False
+    with _ACTIVE_GENERATING_LOCK:
+        cur = _ACTIVE_GENERATING_SESSIONS.get(sid)
+        if cur is not None and (cancel_event is None or cur.get("cancel_event") is cancel_event):
+            _ACTIVE_GENERATING_SESSIONS.pop(sid, None)
+            _GENERATING_STATE_SEQ += 1
+            changed = True
+    if changed:
+        _invalidate_live_cache()
+
+
+def _cancel_session_generation(session_id: str) -> bool:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _ACTIVE_GENERATING_LOCK:
+        cur = _ACTIVE_GENERATING_SESSIONS.get(sid)
+        if not cur:
+            return False
+        ev = cur.get("cancel_event")
+        if isinstance(ev, threading.Event):
+            ev.set()
+            return True
+    return False
+
+
+def _is_session_generating(session_id: str) -> bool:
+    sid = str(session_id or "").strip()
+    if not sid:
+        return False
+    with _ACTIVE_GENERATING_LOCK:
+        return sid in _ACTIVE_GENERATING_SESSIONS
+
+
+def _get_generating_session_ids() -> list[str]:
+    with _ACTIVE_GENERATING_LOCK:
+        return list(_ACTIVE_GENERATING_SESSIONS.keys())
 
 
 def _invalidate_live_cache() -> None:
@@ -1333,6 +1405,7 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                 "worldline_memoirs_count": wl_memoirs_count,
                 "latest_choices": head.get("choices") or [],
                 "tree_nodes": tree_nodes,
+                "generating": _is_session_generating(s["id"]),
                 "updated_at": s.get("updated_at", ""),
             }
         except Exception:
@@ -1370,6 +1443,8 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
         "presets": presets,
         "sessions": sessions,
         "active_session": active_session_data,
+        "generating": bool(active_session_data and active_session_data.get("generating")),
+        "generating_session_ids": _get_generating_session_ids(),
         "tavern_cli_path": str((store.root / "tavern.py").resolve()),
     }
     with _LIVE_PAYLOAD_CACHE_LOCK:
@@ -1564,10 +1639,11 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
             qs_pair = parse_qs(parsed.query)
             code_val = str((qs_pair.get("code") or [""])[0]).strip()
             if COMPANION.verify_pair_code(code_val):
+                from core.companion import make_lan_auth_cookie
                 tok = COMPANION.auth_token or LAN_AUTH_TOKEN
                 self.send_response(302)
                 self.send_header("Location", "/m")
-                self.send_header("Set-Cookie", f"agy_lan_token={tok}; Path=/; HttpOnly; SameSite=Lax")
+                self.send_header("Set-Cookie", make_lan_auth_cookie(tok))
                 self.end_headers()
             else:
                 self._send_bytes(
@@ -2000,6 +2076,27 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(chunk)
         self.wfile.flush()
 
+    def _make_safe_sse_sender(self) -> Any:
+        """Return an SSE emitter that tolerates client disconnects without aborting generation."""
+        client_alive = True
+
+        def _safe_send(payload: dict[str, Any]) -> None:
+            nonlocal client_alive
+            if not client_alive:
+                return
+            try:
+                self._send_sse_event(payload)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                client_alive = False
+
+        return _safe_send
+
+    def _is_generation_cancelled(self, cancel_ev: threading.Event) -> bool:
+        if cancel_ev.is_set():
+            return True
+        ctx = getattr(self, "_task_ctx", None)
+        return bool(ctx is not None and getattr(ctx, "cancelled", False))
+
     @staticmethod
     def _should_auto_roll(user_input: str) -> bool:
         """Only trigger automatic d100 check when the player attempts a risky/contested/skill action."""
@@ -2138,20 +2235,24 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
 
+        safe_sse = self._make_safe_sse_sender()
+        cancel_ev = _mark_session_generating(sess["id"], engine="llm", task_id=str(getattr(self, "_task_id", "") or ""))
         full_chunks: list[str] = []
         try:
-            self._send_sse_event({"type": "start", "model": writer_profile.get("model"), "as_swipe": as_swipe})
+            safe_sse({"type": "start", "model": writer_profile.get("model"), "as_swipe": as_swipe})
             if dice_check:
-                self._send_sse_event({"type": "dice", "check": dice_check})
+                safe_sse({"type": "dice", "check": dice_check})
 
             director_outline = ""
             if mgr.is_role_enabled("director"):
-                self._send_sse_event({"type": "director_status", "status": "planning"})
+                safe_sse({"type": "director_status", "status": "planning"})
                 director_profile = mgr.resolve_role_client("director", fallback_profile=writer_profile)
                 try:
                     outline, dir_usage, dir_err = generate_director_beat(director_profile, prep, user_input)
                 except Exception as dir_exc:
                     outline, dir_usage, dir_err = "", {}, str(dir_exc)[:200]
+                if self._is_generation_cancelled(cancel_ev):
+                    raise _UserCancelledGeneration()
                 if outline:
                     director_outline = outline
                     try:
@@ -2164,13 +2265,13 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                         )
                     except Exception:
                         pass
-                    self._send_sse_event({
+                    safe_sse({
                         "type": "director_status",
                         "status": "done",
                         "outline_chars": len(outline),
                     })
                 else:
-                    self._send_sse_event({
+                    safe_sse({
                         "type": "director_status",
                         "status": "skipped",
                         "reason": dir_err or "empty",
@@ -2219,7 +2320,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 if sig == last_choices_sig:
                     return
                 last_choices_sig = sig
-                self._send_sse_event({
+                safe_sse({
                     "type": "choices",
                     "choices": done_ch,
                     "partial": part_ch,
@@ -2228,9 +2329,11 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
 
             usage_out: dict[str, Any] = {}
             for kind, delta in stream_llm_events(writer_profile, system_prompt, messages, usage_out=usage_out):
+                if self._is_generation_cancelled(cancel_ev):
+                    raise _UserCancelledGeneration()
                 if kind == "thinking":
                     thinking_chars += len(delta)
-                    self._send_sse_event({"type": "thinking", "text": delta})
+                    safe_sse({"type": "thinking", "text": delta})
                     continue
                 full_chunks.append(delta)
                 if in_meta:
@@ -2242,11 +2345,11 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 if tag_idx >= 0:
                     visible = hold_buf[:tag_idx]
                     if visible:
-                        self._send_sse_event({"type": "delta", "text": visible})
+                        safe_sse({"type": "delta", "text": visible})
                     in_meta = True
                     meta_buf = hold_buf[tag_idx + tag_len :]
                     hold_buf = ""
-                    self._send_sse_event({"type": "meta_syncing"})
+                    safe_sse({"type": "meta_syncing"})
                     _try_emit_early_choices()
                 else:
                     keep = 0
@@ -2259,10 +2362,13 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     visible = hold_buf[:-keep] if keep else hold_buf
                     hold_buf = hold_buf[-keep:] if keep else ""
                     if visible:
-                        self._send_sse_event({"type": "delta", "text": visible})
+                        safe_sse({"type": "delta", "text": visible})
 
             if not in_meta and hold_buf:
-                self._send_sse_event({"type": "delta", "text": hold_buf})
+                safe_sse({"type": "delta", "text": hold_buf})
+
+            if self._is_generation_cancelled(cancel_ev):
+                raise _UserCancelledGeneration()
 
             raw_full = "".join(full_chunks)
             prose, meta = parse_tavern_meta(raw_full)
@@ -2345,7 +2451,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     writer_profile=writer_profile,
                     extractor_profile=extractor_profile,
                 )
-                self._send_sse_event({
+                safe_sse({
                     "type": "done",
                     "result": commit_res,
                     "prose": prose,
@@ -2452,7 +2558,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                         node_id=str(commit_res.get("node_id") or "") or None,
                         swipe_idx=int(commit_res.get("swipe_idx", commit_res.get("swipe_index", 0))),
                     )
-                self._send_sse_event({
+                safe_sse({
                     "type": "done",
                     "result": commit_res,
                     "prose": prose,
@@ -2539,8 +2645,8 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                         pass
 
                 threading.Thread(target=_bg_summarize_overflow, daemon=True).start()
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            # Client cancelled generation cleanly
+        except _UserCancelledGeneration:
+            # Explicit user stop/cancel: abort generation without committing partial reply
             return
         except Exception as exc:
             draft_info = _rescue_turn_error(
@@ -2550,14 +2656,13 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 raw_partial="".join(full_chunks),
                 exc=exc,
             )
-            try:
-                err_ev: dict[str, Any] = {"type": "error", "error": _sanitize_error_msg(exc)}
-                if draft_info.get("draft_text"):
-                    err_ev["draft_text"] = draft_info["draft_text"]
-                    err_ev["draft_file"] = draft_info.get("draft_file", "")
-                self._send_sse_event(err_ev)
-            except OSError:
-                pass
+            err_ev: dict[str, Any] = {"type": "error", "error": _sanitize_error_msg(exc)}
+            if draft_info.get("draft_text"):
+                err_ev["draft_text"] = draft_info["draft_text"]
+                err_ev["draft_file"] = draft_info.get("draft_file", "")
+            safe_sse(err_ev)
+        finally:
+            _clear_session_generating(sess["id"], cancel_ev)
 
     def _handle_agy_cli_chat_stream(self, body: dict[str, Any]) -> None:
         store = self.store
@@ -2648,9 +2753,11 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
         resume_conv_id = str(existing_thread["conv_id"]) if (can_resume and existing_thread) else ""
 
         self._begin_sse_response()
+        safe_sse = self._make_safe_sse_sender()
+        cancel_ev = _mark_session_generating(sess["id"], engine="agy_cli", task_id=str(getattr(self, "_task_id", "") or ""))
         full_chunks: list[str] = []
         try:
-            self._send_sse_event({
+            safe_sse({
                 "type": "start",
                 "model": req_model or "antigravity",
                 "effort": req_effort,
@@ -2659,7 +2766,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 "engine": "agy_cli",
             })
             if dice_check:
-                self._send_sse_event({"type": "dice", "check": dice_check})
+                safe_sse({"type": "dice", "check": dice_check})
 
             thinking_chars = 0
             in_meta = False
@@ -2677,7 +2784,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 if sig == last_choices_sig:
                     return
                 last_choices_sig = sig
-                self._send_sse_event({
+                safe_sse({
                     "type": "choices",
                     "choices": done_ch,
                     "partial": part_ch,
@@ -2707,9 +2814,11 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     usage_out=usage_out,
                     meta_out=cli_meta_out,
                 ):
+                    if self._is_generation_cancelled(cancel_ev):
+                        raise _UserCancelledGeneration()
                     if kind == "thinking":
                         thinking_chars += len(delta)
-                        self._send_sse_event({"type": "thinking", "text": delta})
+                        safe_sse({"type": "thinking", "text": delta})
                         continue
                     full_chunks.append(delta)
                     if in_meta:
@@ -2721,11 +2830,11 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     if tag_idx >= 0:
                         visible = hold_buf[:tag_idx]
                         if visible:
-                            self._send_sse_event({"type": "delta", "text": visible})
+                            safe_sse({"type": "delta", "text": visible})
                         in_meta = True
                         meta_buf = hold_buf[tag_idx + tag_len :]
                         hold_buf = ""
-                        self._send_sse_event({"type": "meta_syncing"})
+                        safe_sse({"type": "meta_syncing"})
                         _try_emit_early_choices()
                     else:
                         keep = 0
@@ -2738,10 +2847,12 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                         visible = hold_buf[:-keep] if keep else hold_buf
                         hold_buf = hold_buf[-keep:] if keep else ""
                         if visible:
-                            self._send_sse_event({"type": "delta", "text": visible})
+                            safe_sse({"type": "delta", "text": visible})
 
             try:
                 _run_stream(resume_conv_id)
+            except _UserCancelledGeneration:
+                raise
             except Exception:
                 # If resuming an older CLI conversation failed before any text arrived, retry once with a fresh thread
                 if resume_conv_id and not full_chunks:
@@ -2753,7 +2864,10 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     raise
 
             if not in_meta and hold_buf:
-                self._send_sse_event({"type": "delta", "text": hold_buf})
+                safe_sse({"type": "delta", "text": hold_buf})
+
+            if self._is_generation_cancelled(cancel_ev):
+                raise _UserCancelledGeneration()
 
             raw_full = "".join(full_chunks)
             prose, meta = parse_tavern_meta(raw_full)
@@ -2864,7 +2978,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 except Exception:
                     pass
 
-            self._send_sse_event({
+            safe_sse({
                 "type": "done",
                 "result": commit_res,
                 "prose": prose,
@@ -2872,7 +2986,8 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 "usage": usage_out,
                 "conversation_id": new_conv_id,
             })
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        except _UserCancelledGeneration:
+            # Explicit user stop/cancel: abort generation without committing partial reply
             return
         except Exception as exc:
             draft_info = _rescue_turn_error(
@@ -2882,14 +2997,13 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 raw_partial="".join(full_chunks),
                 exc=exc,
             )
-            try:
-                err_ev: dict[str, Any] = {"type": "error", "error": _sanitize_error_msg(exc)}
-                if draft_info.get("draft_text"):
-                    err_ev["draft_text"] = draft_info["draft_text"]
-                    err_ev["draft_file"] = draft_info.get("draft_file", "")
-                self._send_sse_event(err_ev)
-            except OSError:
-                pass
+            err_ev: dict[str, Any] = {"type": "error", "error": _sanitize_error_msg(exc)}
+            if draft_info.get("draft_text"):
+                err_ev["draft_text"] = draft_info["draft_text"]
+                err_ev["draft_file"] = draft_info.get("draft_file", "")
+            safe_sse(err_ev)
+        finally:
+            _clear_session_generating(sess["id"], cancel_ev)
 
     def _begin_sse_response(self) -> None:
         self.send_response(HTTPStatus.OK)
@@ -4365,6 +4479,9 @@ def run_server(
         lan_mode=LAN_MODE_ENABLED,
         lan_pin=LAN_PIN_CODE,
     )
+    if LAN_MODE_ENABLED:
+        LAN_PIN_CODE = COMPANION.pin_code
+        LAN_AUTH_TOKEN = COMPANION.auth_token
     print("==================================================", flush=True)
     print(f"  AGY-Tavern v{APP_VERSION} Web UI running at {url}", flush=True)
     if LAN_MODE_ENABLED:

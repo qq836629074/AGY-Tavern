@@ -214,7 +214,7 @@ async function archiveEarlyFloorsDossier() {
   const total = (sess.messages || []).length;
   const keepDefault = total > 80 ? 40 : 24;
   const rawKeep = prompt(
-    `当前会话共 ${total} 楼。\n将把早期未归档楼层浓缩沉淀为「📜 活存档回忆录」卷宗词条（原楼层 100% 保留不删除）。\n\n请输入希望在下方保持直显的最近楼层数：`,
+    `🗜️ 压缩旧剧情（当前会话共 ${total} 楼）\n将旧对话提炼进长期记忆以省 Token，不删除原记录。\n\n请输入希望在下方保持直显的最近楼层数（点「取消」不会做任何改动）：`,
     String(keepDefault)
   );
   if (rawKeep === null) return;
@@ -224,10 +224,10 @@ async function archiveEarlyFloorsDossier() {
       session_id: sess.id,
       keep_recent: keepRecent,
     });
-    toast(`📚 已归档 ${res.label}（共 ${res.archived_count} 楼）进活存档回忆录世界书，长对话更省流更流畅！`, 4800);
+    toast(`🗜️ 已压缩 ${res.label}（共 ${res.archived_count} 楼）进长期记忆回忆录，省 Token 且保留原记录！`, 4800);
     if (typeof refresh === "function") await refresh(true);
   } catch (err) {
-    toast(`归档提示：${err.message || err}`);
+    toast(`压缩旧剧情提示：${err.message || err}`);
   }
 }
 

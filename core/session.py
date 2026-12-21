@@ -1633,7 +1633,7 @@ class TavernStore:
                 entry["content"], char["name"], persona["name"], entry_state
             )
 
-        # Build static preloaded lorebook list (up to 24,000 chars) for API Prefix Caching.
+        # Build static preloaded lorebook list (up to 64,000 chars) for API Prefix Caching.
         # Respect SillyTavern delay/probability gates unconditionally; by default only `constant=True`
         # entries are preloaded so keyword/selective/delayed entries never spoil future plot beats.
         # Users can opt into `preload_all_lore=True` (session or config) for aggressive all-lore caching.
@@ -1646,7 +1646,8 @@ class TavernStore:
         is_direct_read = bool(
             isinstance(session.get("scenario"), dict) and session["scenario"].get("direct_read_mode")
         )
-        preload_all_lore = False if is_direct_read else bool(session.get("preload_all_lore", cfg_preload))
+        sess_pl = session.get("preload_all_lore")
+        preload_all_lore = False if is_direct_read else (cfg_preload if sess_pl is None else bool(sess_pl))
 
         raw_static_candidates: list[tuple[tuple[int, int, str, str], str, dict[str, Any]]] = []
         seen_static_keys: set[str] = set()
@@ -1999,6 +2000,7 @@ class TavernStore:
             ),
             "author_note_depth": session.get("author_note_depth", 2),
             "lore_diagnostics": lore_diag,
+            "preload_all_lore": preload_all_lore,
             "triggered_lore": triggered,
             "static_lore": static_lore,
             "overflow_dyn_lore": overflow_dyn_lore,
@@ -2745,7 +2747,18 @@ class TavernStore:
             )
             session["chapters"] = chapters[-25:]
 
-        triggered_names = [e["comment"] for e in prep["triggered_lore"]]
+        triggered_names: list[str] = []
+        _seen_lore_names: set[str] = set()
+        for _e in (prep.get("triggered_lore") or []):
+            _cname = str(_e.get("comment") or "").strip() if isinstance(_e, dict) else ""
+            if _cname and _cname not in _seen_lore_names:
+                _seen_lore_names.add(_cname)
+                triggered_names.append(_cname)
+        for _e in (prep.get("static_lore") or []):
+            _cname = str(_e.get("comment") or "").strip() if isinstance(_e, dict) else ""
+            if _cname and _cname not in _seen_lore_names:
+                _seen_lore_names.add(_cname)
+                triggered_names.append(_cname)
         recalled_floors = [f"F{m['floor']}" for m in prep.get("recalled_memories", [])]
 
         fresh_keys = [e["entry_key"] for e in prep.get("fresh_lore", [])]

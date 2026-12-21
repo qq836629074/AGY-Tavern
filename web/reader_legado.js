@@ -19,7 +19,7 @@
     searching: false,
     searchRunToken: 0,
     searchPaused: false,
-    trialBookId: "",
+    tempOnlineBookId: "",
     infiniteScrollBusy: false,
     appendedChapterIdx: -1,
     exploreSourceUrl: "",
@@ -1525,11 +1525,212 @@
 
   /* ── Discover Tab (Aggregate Search / Explore Categories / Book Detail / Add) ─ */
 
-  function isBookInShelf(origin, bookUrl, name) {
-    return L.shelfBooks.some((b) => {
+  function findShelfBook(origin, bookUrl, name) {
+    return L.shelfBooks.find((b) => {
       if (bookUrl && b.book_url && b.book_url === bookUrl && (!origin || b.origin === origin)) return true;
       return origin && b.origin === origin && name && b.name === name;
+    }) || null;
+  }
+
+  function isBookInShelf(origin, bookUrl, name) {
+    return Boolean(findShelfBook(origin, bookUrl, name));
+  }
+
+  async function promoteTempBookToShelf(bookId, bookName) {
+    if (!bookId) return false;
+    await apiPost("/api/reader/shelf/update", { book_id: bookId, promote_to_shelf: true });
+    if (L.tempOnlineBookId === bookId) L.tempOnlineBookId = "";
+    await refreshShelfBooks();
+    injectOnlineBooksIntoShelf(true);
+    if (L.discoverActive) renderDiscoverPane();
+    showToast("已将《" + (bookName || "书籍") + "》加入书架");
+    return true;
+  }
+
+  function pauseBackgroundSearch() {
+    if (L.searching) {
+      L.searchRunToken++;
+      L.searching = false;
+      L.searchPaused = true;
+    }
+  }
+
+  async function startOnlineReadWithFallback(bookMeta, candidateSources, opts) {
+    pauseBackgroundSearch();
+    const options = opts || {};
+    const name = String(bookMeta.name || bookMeta.title || "未命名").trim();
+    const author = String(bookMeta.author || "").trim();
+    const kind = String(bookMeta.kind || "").trim();
+    const intro = String(bookMeta.intro || "").trim();
+
+    // Deduplicate candidate sources while preserving user-selected source first
+    const seen = new Set();
+    const candidates = [];
+    (Array.isArray(candidateSources) ? candidateSources : []).forEach((s) => {
+      if (!s) return;
+      const su = String(s.source_url || s.origin || "").trim();
+      const bu = String(s.book_url || s.bookUrl || "").trim();
+      if (!su || !bu) return;
+      const key = su + "::" + bu;
+      if (seen.has(key)) return;
+      seen.add(key);
+      candidates.push({
+        source_url: su,
+        source_name: String(s.source_name || s.originName || s.origin_name || su).trim(),
+        book_url: bu,
+        toc_url: String(s.toc_url || s.tocUrl || "").trim(),
+        cover_url: String(s.cover_url || s.coverUrl || bookMeta.cover_url || bookMeta.coverUrl || "").trim(),
+        rawIdx: s.rawIdx,
+      });
     });
+
+    if (!candidates.length) {
+      showToast("缺少可用书源信息，无法在线阅读", 3000);
+      return false;
+    }
+
+    // If the user's first selected source is already in shelf, open it directly at saved progress
+    const firstExisting = findShelfBook(candidates[0].source_url, candidates[0].book_url, name);
+    if (firstExisting && firstExisting.book_id) {
+      await openOnlineBook(firstExisting.book_id, Number(firstExisting.dur_chapter_index || 0), { preloadedBook: firstExisting });
+      return true;
+    }
+
+    const maxTry = Math.min(candidates.length, 8);
+    const triedErrors = [];
+
+    for (let i = 0; i < maxTry; i++) {
+      const cand = candidates[i];
+      if (i === 0) {
+        showToast("正在连接「" + cand.source_name + "」进入在线阅读…", 2200);
+      } else {
+        showToast("前一个书源不可用，自动尝试备用源（" + (i + 1) + "/" + maxTry + "）：" + cand.source_name, 2600);
+      }
+
+      // If this fallback candidate is already on shelf, open it directly
+      const existing = findShelfBook(cand.source_url, cand.book_url, name);
+      if (existing && existing.book_id) {
+        try {
+          const ch = await fetchOnlineChapterCached(existing.book_id, Number(existing.dur_chapter_index || 0), {
+            includeToc: true,
+            refresh: false,
+            prefetch: true,
+          });
+          if (ch && ch.ok !== false && String(ch.content || "").trim()) {
+            if (typeof options.onSourcePicked === "function") options.onSourcePicked(cand);
+            await openOnlineBook(existing.book_id, Number(ch.index || 0), { preloadedBook: existing, silent: true });
+            return true;
+          }
+          triedErrors.push(cand.source_name + "：章节正文为空");
+        } catch (err) {
+          triedErrors.push(cand.source_name + "：" + (err.message || "章节加载失败"));
+        }
+        continue;
+      }
+
+      let tempBookId = "";
+      try {
+        // Create a temporary online-read record (temp_online=true) that NEVER appears on the bookshelf
+        const addRes = await apiPost("/api/reader/shelf/add", {
+          name,
+          author,
+          origin: cand.source_url,
+          origin_name: cand.source_name,
+          book_url: cand.book_url,
+          toc_url: cand.toc_url,
+          cover_url: cand.cover_url,
+          kind,
+          intro,
+          group_name: "默认",
+          fetch_toc: true,
+          temp_online: true,
+          fast_start: true,
+        });
+        const saved = normBook(addRes.book || cand);
+        tempBookId = saved.book_id || "";
+        const tocCount = Number(addRes.toc_count || saved.total_chapters || 0);
+        if (!tempBookId || tocCount <= 0) {
+          triedErrors.push(cand.source_name + "：未解析到章节目录");
+          if (tempBookId && addRes.temp_online !== false) {
+            await apiPost("/api/reader/shelf/delete", { book_id: tempBookId }).catch(() => {});
+          }
+          continue;
+        }
+        const ch = await fetchOnlineChapterCached(tempBookId, 0, {
+          includeToc: true,
+          refresh: false,
+          prefetch: true,
+        });
+        if (!ch || ch.ok === false || !String(ch.content || "").trim()) {
+          triedErrors.push(cand.source_name + "：首章正文为空");
+          clearBookMemCache(tempBookId);
+          if (addRes.temp_online !== false) {
+            await apiPost("/api/reader/shelf/delete", { book_id: tempBookId }).catch(() => {});
+          }
+          continue;
+        }
+        if (addRes.temp_online !== false) {
+          L.tempOnlineBookId = tempBookId;
+        }
+        if (typeof options.onSourcePicked === "function") options.onSourcePicked(cand);
+        if (i > 0) {
+          showToast("已自动切换至可用书源「" + cand.source_name + "」开始在线阅读", 2800);
+        }
+        await openOnlineBook(tempBookId, Number(ch.index || 0), { preloadedBook: saved, silent: true });
+        return true;
+      } catch (err) {
+        triedErrors.push(cand.source_name + "：" + (err.message || "加载失败"));
+        if (tempBookId) {
+          clearBookMemCache(tempBookId);
+          await apiPost("/api/reader/shelf/delete", { book_id: tempBookId }).catch(() => {});
+        }
+      }
+    }
+
+    // All candidate sources failed — bookshelf stays completely clean!
+    showToast("当前候选书源均不可用，未加入书架", 3400);
+    openSheet("⚠️ 暂无法直接在线阅读 · " + name, (body) => {
+      body.append(
+        h("div", { cls: "legado-callout warn" }, "已自动尝试 " + maxTry + " 个候选书源，均未能成功拉取目录或首章正文（放心，本书未加入你的书架）。"),
+        h("div", { cls: "entity-sub", style: { marginTop: "8px", whiteSpace: "pre-line" } }, triedErrors.slice(0, 6).join("\n")),
+        h("div", { cls: "legado-row-inline", style: { marginTop: "12px", flexWrap: "wrap", gap: "8px" } },
+          h("button", {
+            cls: "legado-btn-sm primary",
+            type: "button",
+            on: {
+              click: async () => {
+                try {
+                  const seed = candidates[0];
+                  const seedRes = await apiPost("/api/reader/shelf/add", {
+                    name,
+                    author,
+                    origin: seed.source_url,
+                    origin_name: seed.source_name,
+                    book_url: seed.book_url,
+                    toc_url: seed.toc_url,
+                    cover_url: seed.cover_url,
+                    kind,
+                    intro,
+                    group_name: "默认",
+                    fetch_toc: false,
+                    temp_online: true,
+                  });
+                  const tmpBk = normBook(seedRes.book || seed);
+                  if (seedRes.temp_online !== false && tmpBk.book_id) {
+                    L.tempOnlineBookId = tmpBk.book_id;
+                  }
+                  openSwitchSourceSheet(tmpBk, { autoOpenAfterSwitch: true });
+                } catch (e2) {
+                  showToast("打开全库换源失败：" + e2.message, 3000);
+                }
+              },
+            },
+          }, "🔄 搜索其他可用书源在线阅读"),
+          h("button", { cls: "legado-btn-sm", type: "button", on: { click: () => closeSheet() } }, "关闭")
+        )
+      );
+    });
+    return false;
   }
 
   async function addBookToShelf(item, opts) {
@@ -1635,16 +1836,15 @@
           click: async () => {
             readNowBtn.disabled = true;
             try {
-              const saved = await addBookToShelf(merged, { fetchToc: true });
-              closeSheet();
-              if (saved && saved.book_id) openOnlineBook(saved.book_id, saved.dur_chapter_index || 0);
-            } catch (err) {
+              const candList = Array.isArray(item.sources) && item.sources.length ? item.sources : [merged];
+              const ok = await startOnlineReadWithFallback(merged, candList);
+              if (ok) closeSheet();
+            } finally {
               readNowBtn.disabled = false;
-              showToast("打开阅读失败：" + err.message, 3200);
             }
           },
         },
-      }, "📖 加入并立即阅读");
+      }, "📖 在线阅读");
 
       body.append(
         h("div", { cls: "legado-detail-head" },
@@ -1770,36 +1970,46 @@
           book_url: selectedSrc.book_url,
           source_url: selectedSrc.source_url,
           source_name: selectedSrc.source_name,
+          sources: isAggregated ? [selectedSrc, ...book.sources.filter((s) => s !== selectedSrc)] : [selectedSrc],
         }, selectedSrc.source_url, selectedSrc.source_name),
       },
     }, "详情预览");
 
-    const trialBtn = !inShelf ? h("button", {
+    const onlineReadBtn = h("button", {
       cls: "legado-btn-sm",
       type: "button",
       on: {
         click: async () => {
-          trialBtn.disabled = true;
+          onlineReadBtn.disabled = true;
+          const prevLabel = onlineReadBtn.textContent;
+          onlineReadBtn.textContent = "加载中…";
           try {
-            const saved = await addBookToShelf({
-              name, author, kind: book.kind || "", intro,
-              cover_url: selectedSrc.cover_url || book.cover_url || "",
-              book_url: selectedSrc.book_url,
-              source_url: selectedSrc.source_url,
-              source_name: selectedSrc.source_name,
-            }, { fetchToc: true, silentToast: true });
-            if (saved && saved.book_id) {
-              L.trialBookId = saved.book_id;
-              openOnlineBook(saved.book_id, 0);
-            }
-          } catch (err) {
-            showToast("试读失败：" + err.message, 3200);
+            const orderedSources = isAggregated
+              ? [selectedSrc, ...book.sources.filter((s) => s !== selectedSrc)]
+              : [selectedSrc];
+            await startOnlineReadWithFallback(
+              { name, author, kind: book.kind || "", intro, cover_url: selectedSrc.cover_url || book.cover_url || "" },
+              orderedSources,
+              {
+                onSourcePicked: (picked) => {
+                  if (!isAggregated || !picked) return;
+                  const matchIdx = book.sources.findIndex(
+                    (s) => String(s.source_url || "") === picked.source_url && String(s.book_url || "") === picked.book_url
+                  );
+                  if (matchIdx >= 0) {
+                    selectedSrc = book.sources[matchIdx];
+                    if (srcSelect) srcSelect.value = String(matchIdx);
+                  }
+                },
+              }
+            );
           } finally {
-            trialBtn.disabled = false;
+            onlineReadBtn.disabled = false;
+            onlineReadBtn.textContent = prevLabel;
           }
         },
       },
-    }, "👁️ 试读") : null;
+    }, "📖 在线阅读");
 
     return h("div", { cls: "legado-book-item" },
       coverWrap,
@@ -1814,7 +2024,7 @@
         ),
         intro ? h("div", { cls: "legado-book-intro" }, intro) : null,
         srcSelect,
-        h("div", { cls: "legado-book-actions" }, trialBtn, detailBtn, addBtn)
+        h("div", { cls: "legado-book-actions" }, onlineReadBtn, detailBtn, addBtn)
       )
     );
   }
@@ -1841,7 +2051,17 @@
     renderDiscoverPane();
     try {
       while (runToken === L.searchRunToken && L.discoverActive && !L.searchPaused) {
-        const payload = { keyword: q, aggregate: true, page: 1, source_offset: offset, max_sources: 80 };
+        const isFirstBatch = offset === 0;
+        const payload = {
+          keyword: q,
+          aggregate: true,
+          page: 1,
+          source_offset: offset,
+          max_sources: isFirstBatch ? 28 : 80,
+          max_workers: isFirstBatch ? 28 : 32,
+          timeout_sec: isFirstBatch ? 4.5 : 6.5,
+          per_source_timeout: isFirstBatch ? 3.0 : 3.5,
+        };
         if (L.searchGroup) payload.group = L.searchGroup;
         const res = await apiPost("/api/legado/search", payload);
         if (runToken !== L.searchRunToken || !L.discoverActive) break;
@@ -2173,6 +2393,7 @@
   function setOnlineMenuVisible(flag) {
     if (!isOnlineReading()) return;
     L.onlineMenuVisible = Boolean(flag);
+    window.__agyOnlineMenuVisible = L.onlineMenuVisible;
     if (!L.onlineMenuVisible) closeOnlineMore();
     ["readerTopBar", "readerBottomBar"].forEach((id) => {
       const el = $(id);
@@ -2181,6 +2402,7 @@
         el.setAttribute("aria-hidden", String(!L.onlineMenuVisible));
       }
     });
+    if (typeof window.__agySyncNativeBars === "function") window.__agySyncNativeBars();
     if (L.onlineMenuVisible) renderOnlineBottomBar();
   }
 
@@ -2444,6 +2666,27 @@
       if (paras.length > 1 && paras[0].replace(/\s+/g, "") === normTitle) paras.shift();
       if (!paras.length) article.append(h("p", { cls: "novel-para" }, "（本章暂无正文内容，可尝试点击右上角 🔄 切换书源）"));
       else paras.forEach((line) => article.append(h("p", { cls: "novel-para" }, line)));
+      const isTempOnline = Boolean(L.tempOnlineBookId && bk.book_id === L.tempOnlineBookId);
+      const makePromoteBtn = () => {
+        if (!isTempOnline) return null;
+        const btn = h("button", {
+          cls: "btn-outline",
+          type: "button",
+          on: {
+            click: async () => {
+              btn.disabled = true;
+              try {
+                await promoteTempBookToShelf(bk.book_id, bk.name);
+                btn.textContent = "✓ 已加入书架";
+              } catch (err) {
+                btn.disabled = false;
+                showToast("加入书架失败：" + err.message, 3000);
+              }
+            },
+          },
+        }, "+ 加入书架");
+        return btn;
+      };
       article.append(
         h("div", { cls: "paged-chapter-end-cta", data: { chapterEndCta: "1" } },
           h("div", { cls: "paged-cta-hint" }, "— 本章完 · " + title + " —"),
@@ -2453,6 +2696,7 @@
               type: "button",
               data: { toolsAction: "open-isekai-setup", chapterIndex: String(Number(ch.index || 0)), chapterTitle: title },
             }, "✨ 从本章一键穿团"),
+            makePromoteBtn(),
             h("button", {
               cls: "btn-outline",
               type: "button",
@@ -2468,6 +2712,23 @@
       clearEl(nav);
       const hasPrev = ch.prev_index !== null && ch.prev_index !== undefined;
       const hasNext = ch.next_index !== null && ch.next_index !== undefined;
+      const isTempOnlineNav = Boolean(L.tempOnlineBookId && bk.book_id === L.tempOnlineBookId);
+      const promoteNavBtn = isTempOnlineNav ? h("button", {
+        cls: "btn-outline",
+        type: "button",
+        on: {
+          click: async () => {
+            promoteNavBtn.disabled = true;
+            try {
+              await promoteTempBookToShelf(bk.book_id, bk.name);
+              promoteNavBtn.textContent = "✓ 已加入书架";
+            } catch (err) {
+              promoteNavBtn.disabled = false;
+              showToast("加入书架失败：" + err.message, 3000);
+            }
+          },
+        },
+      }, "+ 将本书加入书架") : null;
       nav.append(
         h("div", { cls: "novel-pager-row" },
           h("button", { cls: "btn-outline", type: "button", disabled: !hasPrev, on: { click: () => { if (hasPrev) openOnlineBook(bk.book_id, ch.prev_index); } } }, "← 上一章"),
@@ -2478,6 +2739,7 @@
           type: "button",
           data: { toolsAction: "open-isekai-setup", chapterIndex: String(Number(ch.index || 0)), chapterTitle: title },
         }, "✨ 从本章一键穿团"),
+        promoteNavBtn,
         h("button", { cls: "btn-outline", type: "button", data: { legadoAction: "open-switch-source" } }, "🔄 切换书源（当前：" + bk.origin_name + "）")
       );
       nav.classList.remove("hidden");
@@ -2486,6 +2748,7 @@
   }
 
   async function openOnlineBook(bookId, chapterIndex, opts) {
+    pauseBackgroundSearch();
     const options = opts || {};
     if (!bookId) return;
     if (isOnlineReading() && L.onlineBook && L.onlineBook.book_id === bookId && L.onlineChapter) {
@@ -2493,7 +2756,7 @@
     }
     if (window.ReaderTTS && !options.autoContinueTts) window.ReaderTTS.stop(false);
     const seq = ++L.onlineReqSeq;
-    let bk = L.shelfBooks.find((x) => x.book_id === bookId);
+    let bk = options.preloadedBook || L.shelfBooks.find((x) => x.book_id === bookId);
     if (!bk) {
       try {
         const bRes = await apiGet("/api/reader/book?book_id=" + encodeURIComponent(bookId));
@@ -2557,6 +2820,7 @@
         rv.dataset.legadoOnline = "1";
         rv.classList.remove("hidden");
       }
+      if (typeof window.__agySyncNativeBars === "function") window.__agySyncNativeBars();
       if ($("shelfView")) $("shelfView").classList.add("hidden");
       if ($("theaterDock")) $("theaterDock").classList.add("hidden");
       if ($("theaterPrefetchBar")) $("theaterPrefetchBar").classList.add("hidden");
@@ -2619,25 +2883,39 @@
               type: "button",
               on: { click: () => { closeSheet(); openOnlineBook(bk.book_id, targetIdx, { refresh: true }); } },
             }, "↻ 重试刷新"),
-            h("button", {
-              cls: "legado-btn-sm danger",
-              type: "button",
-              on: {
-                click: async () => {
-                  if (!window.confirm("确定将《" + bk.name + "》移出书架？")) return;
-                  try {
-                    await apiPost("/api/reader/shelf/delete", { book_id: bk.book_id });
-                    closeSheet();
-                    clearBookMemCache(bk.book_id);
-                    await refreshShelfBooks();
-                    injectOnlineBooksIntoShelf(true);
-                    showToast("已移出书架");
-                  } catch (delErr) {
-                    showToast("移出失败：" + delErr.message, 3000);
-                  }
-                },
-              },
-            }, "🗑️ 移出书架")
+            (L.tempOnlineBookId && bk.book_id === L.tempOnlineBookId)
+              ? h("button", {
+                  cls: "legado-btn-sm",
+                  type: "button",
+                  on: {
+                    click: async () => {
+                      const tmpId = bk.book_id;
+                      L.tempOnlineBookId = "";
+                      closeSheet();
+                      clearBookMemCache(tmpId);
+                      await apiPost("/api/reader/shelf/delete", { book_id: tmpId }).catch(() => {});
+                    },
+                  },
+                }, "关闭")
+              : h("button", {
+                  cls: "legado-btn-sm danger",
+                  type: "button",
+                  on: {
+                    click: async () => {
+                      if (!window.confirm("确定将《" + bk.name + "》移出书架？")) return;
+                      try {
+                        await apiPost("/api/reader/shelf/delete", { book_id: bk.book_id });
+                        closeSheet();
+                        clearBookMemCache(bk.book_id);
+                        await refreshShelfBooks();
+                        injectOnlineBooksIntoShelf(true);
+                        showToast("已移出书架");
+                      } catch (delErr) {
+                        showToast("移出失败：" + delErr.message, 3000);
+                      }
+                    },
+                  },
+                }, "🗑️ 移出书架")
           )
         );
       });
@@ -2716,10 +2994,15 @@
     if (window.ReaderTTS) window.ReaderTTS.stop(true);
     if (window.ReaderPager) window.ReaderPager.setActive(false);
     await saveOnlineProgressNow();
-    if (exitingBook && L.trialBookId && exitingBook.book_id === L.trialBookId) {
-      const keep = window.confirm("试读结束：是否将《" + exitingBook.name + "》保留在书架？\n（点击取消将自动移出，不弄脏书架）");
-      L.trialBookId = "";
-      if (!keep) {
+    if (exitingBook && L.tempOnlineBookId && exitingBook.book_id === L.tempOnlineBookId) {
+      const keep = window.confirm("是否将《" + exitingBook.name + "》加入书架，以便下次继续阅读？\n（点击取消则不加入书架）");
+      L.tempOnlineBookId = "";
+      if (keep) {
+        try {
+          await apiPost("/api/reader/shelf/update", { book_id: exitingBook.book_id, promote_to_shelf: true });
+          showToast("已将《" + exitingBook.name + "》加入书架");
+        } catch (_) {}
+      } else {
         try { await apiPost("/api/reader/shelf/delete", { book_id: exitingBook.book_id }); } catch (_) {}
       }
     }
@@ -2734,6 +3017,8 @@
       rv.classList.add("hidden", "paged-active");
       rv.classList.remove("paged-active");
     }
+    window.__agyOnlineMenuVisible = false;
+    if (typeof window.__agySyncNativeBars === "function") window.__agySyncNativeBars();
     if ($("topSwitchSourceBtn")) $("topSwitchSourceBtn").classList.add("hidden");
     if ($("topSearchBtn")) $("topSearchBtn").classList.remove("hidden");
     if ($("shelfView")) $("shelfView").classList.remove("hidden");

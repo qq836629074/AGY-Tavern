@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from core.legado_net import validate_public_url
+from core.win_subproc import hidden_subprocess_kwargs
 
 
 class WebViewUnavailableError(RuntimeError):
@@ -255,7 +256,12 @@ class WebViewBridge:
                 "--no-default-browser-check",
                 "about:blank",
             ]
-            proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **hidden_subprocess_kwargs(),
+            )
 
             ws_url = ""
             while time.monotonic() < deadline:

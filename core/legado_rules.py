@@ -646,9 +646,11 @@ def _split_regex_replace(rule: str) -> Tuple[str, Optional[str], str, bool]:
         return rule, None, "", False
     if "##" not in rule:
         return rule, None, "", False
-    # If combinators appear AFTER the first ##, let per-branch evaluation handle each branch's ##
+    # If TOP-LEVEL combinators appear AFTER the first ##, let per-branch evaluation handle each branch's ##.
+    # Parenthesized regex groups like ##(getBrief||getDetail) are NOT top-level combinators.
     first_hh = rule.find("##")
-    if any(comb in rule[first_hh + 2 :] for comb in ("||", "&&", "%%")):
+    tail_after_hh = rule[first_hh + 2 :]
+    if any(len(_split_top_level(tail_after_hh, comb)) > 1 for comb in ("||", "&&", "%%")):
         return rule, None, "", False
     parts = rule.split("##")
     if len(parts) < 2:
@@ -1042,6 +1044,15 @@ class AnalyzeRule:
             expr = m.group(1).strip()
             if expr in self.variables:
                 return str(self.variables[expr])
+            # Fast-path common book.* template expressions without spawning JS VM
+            if expr.startswith("book.") and isinstance(self.book_ctx, dict):
+                bkey = expr[5:].strip()
+                if bkey and re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", bkey):
+                    if bkey in self.book_ctx and self.book_ctx[bkey] is not None:
+                        return str(self.book_ctx[bkey])
+                    snake_key = re.sub(r"([A-Z])", r"_\1", bkey).lower()
+                    if snake_key in self.book_ctx and self.book_ctx[snake_key] is not None:
+                        return str(self.book_ctx[snake_key])
             if expr.startswith("$.") or expr.startswith("@") or expr.startswith("//"):
                 return self.get_string(expr)
             try:
@@ -1291,6 +1302,10 @@ class AnalyzeRule:
             res = [parsed] if parsed is not None else [current]
         elif "@js:" in r or re.search(r"<js>.*?</js>", r, flags=re.DOTALL | re.IGNORECASE):
             res, _ = self._eval_js_segments(r, current)
+        elif r.startswith(("http://", "https://")) and not any(
+            tok in r for tok in ("@css:", "@json:", "@xpath:")
+        ):
+            res = [r]
         elif r.lower().startswith("@json:") or r.startswith("$.") or r.startswith("$["):
             data = _try_parse_json(current)
             res = _eval_jsonpath(data, r)
@@ -1413,7 +1428,14 @@ class AnalyzeRule:
         for item in items:
             if item is None:
                 continue
-            s = _node_text(item) if _is_dom_node(item) else str(item).strip()
+            if isinstance(item, list):
+                s = "\n".join(
+                    (_node_text(x) if _is_dom_node(x) else str(x).strip())
+                    for x in item
+                    if x is not None
+                ).strip()
+            else:
+                s = _node_text(item) if _is_dom_node(item) else str(item).strip()
             s = _apply_regex_replace(s, pat, rep, first_only).strip()
             if not s:
                 continue

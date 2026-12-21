@@ -218,6 +218,9 @@ function renderAll(opts = {}) {
   if (window.AgyCliUI && typeof window.AgyCliUI.syncCompanionSidebarBadge === "function") {
     window.AgyCliUI.syncCompanionSidebarBadge(DATA.companion);
   }
+  if (activeSess && activeSess.generating && !(typeof API_STREAMING !== "undefined" && API_STREAMING)) {
+    if (typeof startBgGenerationSyncPoll === "function") startBgGenerationSyncPoll();
+  }
 
   const modeOn = activeSess ? Boolean(activeSess.tavern_mode) : Boolean(DATA.config.tavern_mode);
   const sw = document.getElementById("modeSwitch");
@@ -305,12 +308,18 @@ function renderTopbar() {
     const personaOpts = (DATA.personas || [])
       .map(p => `<option value="${esc(p.id)}" ${p.id === sess.persona_id ? "selected" : ""}>👤 ${esc(p.name)}${p.world ? ` · ${esc(p.world)}` : ""}</option>`)
       .join("");
+    const actPillHtml = _renderTopbarActPillHtml(sess);
+    const bgGenBadge = (sess.generating && !(typeof API_STREAMING !== "undefined" && API_STREAMING))
+      ? `<span class="pill topbar-gen-pill" title="后台正在继续生成本轮剧情，完成后将自动同步">⏳ 后台生成中</span>`
+      : "";
     bar.innerHTML = `
       <div class="topbar-row">
         <div class="topbar-title-group">
           <button type="button" class="btn sm layout-toggle-btn desktop-left-toggle" data-layout-toggle="left" title="收起 / 展开左侧菜单栏" onclick="window.LayoutUI && window.LayoutUI.toggleLeft()">◧</button>
           <strong class="topbar-title" title="${esc(sess.character_name)}">✦ ${esc(sess.character_name)}</strong>
           <span class="pill" style="flex-shrink:0;">F${sess.current_floor}</span>
+          ${actPillHtml}
+          ${bgGenBadge}
         </div>
         <div class="topbar-actions-group">
           <select class="topbar-sel branch-sel" title="切换时间线分支" onchange="checkoutBranch(this.value)">${branchOpts}</select>
@@ -389,6 +398,198 @@ function renderTopbar() {
   if (window.LayoutUI && typeof window.LayoutUI.syncToggleButtons === "function") {
     window.LayoutUI.syncToggleButtons();
   }
+  if (typeof _syncTopbarActPopoverIfOpen === "function") {
+    _syncTopbarActPopoverIfOpen();
+  }
+}
+
+/* ---- Topbar Act Pill & Popover (Current Act Progress + Direct Next Act) ---- */
+let TOPBAR_ACT_POPOVER_OPEN = false;
+
+function _getScenarioActSummary(sess) {
+  const sc = sess && sess.scenario;
+  const acts = (sc && Array.isArray(sc.acts)) ? sc.acts.filter(Boolean) : [];
+  if (!sc || !acts.length) return null;
+  const activeIdx = acts.findIndex(a => a.status === "active");
+  const doneCount = acts.filter(a => a.status === "done").length;
+  const displayIdx = activeIdx >= 0 ? activeIdx : (doneCount >= acts.length ? acts.length - 1 : 0);
+  const activeAct = activeIdx >= 0 ? acts[activeIdx] : (acts[displayIdx] || acts[0]);
+  const nextPending = activeIdx >= 0
+    ? acts.slice(activeIdx + 1).find(a => a.status !== "done") || null
+    : acts.find(a => a.status === "pending") || null;
+  const allDone = acts.every(a => a.status === "done");
+  const pct = Math.max(0, Math.min(100, Math.round((doneCount / Math.max(1, acts.length)) * 100)));
+  return { sc, acts, activeIdx, displayNum: displayIdx + 1, totalActs: acts.length, doneCount, activeAct, nextPending, allDone, pct };
+}
+
+function _renderTopbarActPillHtml(sess) {
+  const info = _getScenarioActSummary(sess);
+  if (!info) return "";
+  const titleHint = info.activeAct && info.activeAct.title ? `${info.activeAct.title} · 点击查看本幕目标与换幕` : "点击查看本幕目标与进入下一幕";
+  const label = info.allDone
+    ? `✅ 共 ${info.totalActs} 幕 ▾`
+    : `🎬 第 ${info.displayNum} 幕${info.totalActs > 1 ? `<span class="topbar-act-total">/${info.totalActs}</span>` : ""} ▾`;
+  return `<button type="button" id="topbarActPill" class="pill topbar-act-pill${TOPBAR_ACT_POPOVER_OPEN ? " open" : ""}" title="${esc(titleHint)}" onclick="toggleTopbarActPopover(event)">${label}</button>`;
+}
+
+function _buildTopbarActPopoverInnerHtml(sess) {
+  const info = _getScenarioActSummary(sess);
+  if (!info) return "";
+  const { sc, activeAct, nextPending, displayNum, totalActs, doneCount, allDone, pct } = info;
+  const goal = String((activeAct && activeAct.goal) || "").trim();
+  const beats = (activeAct && Array.isArray(activeAct.key_beats)) ? activeAct.key_beats.filter(Boolean) : [];
+  const clk = sc.clock && sc.clock.label ? sc.clock : null;
+  const cov = sess.scenario_coverage || null;
+  const covReady = cov ? Number(cov.ready_chapters || 0) : 0;
+  const covTotal = cov ? Number(cov.total_chapters || covReady || 0) : 0;
+  const isMicro = Boolean(activeAct && activeAct.micro_distilled);
+  const isAiCont = Boolean(activeAct && (activeAct.free_continue || activeAct.source === "ai_continue"));
+  const nextBtnLabel = nextPending ? "进入下一幕 ▶" : "续建并进入下一幕 ▶";
+  return `
+    <div class="topbar-act-pop-head">
+      <div class="topbar-act-pop-sc" title="${esc(sc.name || "")}">📜 ${esc(sc.name || "当前剧本")}</div>
+      <span class="topbar-act-pop-count">${allDone ? `已全清 ${totalActs}/${totalActs} 幕` : `已完成 ${doneCount}/${totalActs} 幕`}</span>
+    </div>
+    <div class="topbar-act-pop-bar"><div class="topbar-act-pop-bar-fill" style="width:${pct}%;"></div></div>
+    <div class="topbar-act-pop-cur">
+      <div class="topbar-act-pop-cur-title">
+        <span>${allDone ? "✅" : "▶"} 第 ${displayNum} 幕 · ${esc((activeAct && activeAct.title) || "当前幕")}</span>
+        ${isAiCont ? `<span class="tag accent" style="font-size:10px;padding:1px 5px;">✦AI续写</span>` : ""}
+        ${isMicro ? `<span class="tag green" style="font-size:10px;padding:1px 5px;">✨已微蒸</span>` : ""}
+      </div>
+      ${goal ? `<div class="topbar-act-pop-goal"><strong>🎯 本幕目标：</strong>${esc(goal)}</div>` : `<div class="topbar-act-pop-goal muted">🎯 本幕自由推进中（暂未设定具体目标）</div>`}
+      ${beats.length ? `<div class="topbar-act-pop-beats">📌 节拍：${esc(beats.slice(0, 3).join(" → "))}</div>` : ""}
+      ${clk ? `<div class="topbar-act-pop-meta">⏳ ${esc(clk.label)}：<strong>${esc(clk.current)} / ${esc(clk.max)} ${esc(clk.unit || "")}</strong></div>` : ""}
+      ${cov && (covReady > 0 || covTotal > 0) ? `<div class="topbar-act-pop-meta">📚 原著就绪：<strong>${covReady}</strong> / ${covTotal} 章 · 覆盖至第 ${Number(cov.act_count || totalActs)} 幕</div>` : ""}
+    </div>
+    ${nextPending ? `<div class="topbar-act-pop-next"><span>下一幕预告：</span>${esc(nextPending.title || "")}</div>` : `<div class="topbar-act-pop-next"><span>下一幕：</span>将自动续切后续章节或由 AI 自由续写</div>`}
+    <div class="topbar-act-pop-foot">
+      <button type="button" id="topbarNextActBtn" class="btn sm primary" style="flex:1;justify-content:center;" onclick="advanceToNextActFromTopbar(this)">${nextBtnLabel}</button>
+      <button type="button" class="btn sm" onclick="closeTopbarActPopover(); if(window.innerWidth<=768 && window.MobileNav){ window.MobileNav.toggle('right'); } else if(window.LayoutUI && document.getElementById('appShell')?.classList.contains('right-collapsed')){ window.LayoutUI.toggleRight(); }">📋 全部幕</button>
+    </div>
+  `;
+}
+
+function _ensureTopbarActPopoverEl() {
+  let el = document.getElementById("topbarActPopover");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "topbarActPopover";
+    el.className = "topbar-act-popover";
+    document.body.appendChild(el);
+  }
+  return el;
+}
+
+function _positionTopbarActPopover(el) {
+  const pill = document.getElementById("topbarActPill");
+  if (!pill || !el) return;
+  const r = pill.getBoundingClientRect();
+  const vw = window.innerWidth || 390;
+  const popW = Math.min(340, vw - 24);
+  el.style.width = `${popW}px`;
+  let left = r.left;
+  if (left + popW > vw - 12) left = vw - popW - 12;
+  if (left < 12) left = 12;
+  const top = Math.min(Math.max(r.bottom + 8, 48), (window.innerHeight || 800) - 220);
+  el.style.left = `${Math.round(left)}px`;
+  el.style.top = `${Math.round(top)}px`;
+}
+
+function _syncTopbarActPopoverIfOpen() {
+  const el = document.getElementById("topbarActPopover");
+  if (!TOPBAR_ACT_POPOVER_OPEN) {
+    if (el) el.classList.remove("open");
+    return;
+  }
+  const sess = DATA && DATA.active_session;
+  if (ACTIVE_TAB !== "stage" || !sess || !_getScenarioActSummary(sess)) {
+    closeTopbarActPopover();
+    return;
+  }
+  const pop = _ensureTopbarActPopoverEl();
+  pop.innerHTML = _buildTopbarActPopoverInnerHtml(sess);
+  _positionTopbarActPopover(pop);
+  pop.classList.add("open");
+}
+
+function toggleTopbarActPopover(ev) {
+  if (ev) ev.stopPropagation();
+  const sess = DATA && DATA.active_session;
+  if (!sess || !_getScenarioActSummary(sess)) return;
+  TOPBAR_ACT_POPOVER_OPEN = !TOPBAR_ACT_POPOVER_OPEN;
+  const pill = document.getElementById("topbarActPill");
+  if (pill) pill.classList.toggle("open", TOPBAR_ACT_POPOVER_OPEN);
+  const pop = _ensureTopbarActPopoverEl();
+  if (TOPBAR_ACT_POPOVER_OPEN) {
+    pop.innerHTML = _buildTopbarActPopoverInnerHtml(sess);
+    _positionTopbarActPopover(pop);
+    pop.classList.add("open");
+  } else {
+    pop.classList.remove("open");
+  }
+}
+
+function closeTopbarActPopover() {
+  if (!TOPBAR_ACT_POPOVER_OPEN) return;
+  TOPBAR_ACT_POPOVER_OPEN = false;
+  const pill = document.getElementById("topbarActPill");
+  if (pill) pill.classList.remove("open");
+  const pop = document.getElementById("topbarActPopover");
+  if (pop) pop.classList.remove("open");
+}
+
+async function advanceToNextActFromTopbar(btnEl = null) {
+  const sess = DATA && DATA.active_session;
+  const sid = sess ? sess.id : "";
+  if (!sid) return toast("当前未进入剧本会话");
+  const prevText = btnEl ? btnEl.textContent : "";
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = "⏳ 正在进入下一幕…";
+  }
+  try {
+    const res = await api("/api/session/next_act", {
+      session_id: sid,
+      use_llm: true,
+    });
+    if (res && res.ok) {
+      toast(res.message || `▶ 已进入下一幕：${(res.active_act && res.active_act.title) || ""}`);
+      if (res.warning) toast(`⚠️ ${res.warning}`);
+      await refresh(true);
+      if (typeof syncPrefetchStatusForSession === "function") {
+        syncPrefetchStatusForSession(sid);
+      }
+      _syncTopbarActPopoverIfOpen();
+    } else {
+      toast(`⚠️ ${(res && (res.error || res.warning)) || "进入下一幕失败"}`);
+    }
+  } catch (err) {
+    toast(`进入下一幕失败：${err.message || err}`);
+  } finally {
+    if (btnEl && btnEl.isConnected) {
+      btnEl.disabled = false;
+      btnEl.textContent = prevText;
+    }
+  }
+}
+
+if (!window._TOPBAR_ACT_POP_BOUND) {
+  window._TOPBAR_ACT_POP_BOUND = true;
+  document.addEventListener("click", e => {
+    if (!TOPBAR_ACT_POPOVER_OPEN) return;
+    if (e.target && e.target.closest && (e.target.closest("#topbarActPill") || e.target.closest("#topbarActPopover"))) return;
+    closeTopbarActPopover();
+  });
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && TOPBAR_ACT_POPOVER_OPEN) closeTopbarActPopover();
+  });
+  window.addEventListener("resize", () => {
+    if (TOPBAR_ACT_POPOVER_OPEN) {
+      const pop = document.getElementById("topbarActPopover");
+      if (pop) _positionTopbarActPopover(pop);
+    }
+  });
 }
 
 function ensureWorldlineStageStyles() {
@@ -773,7 +974,7 @@ function renderStage(opts = {}) {
   const dossiers = Array.isArray(sess.archived_dossiers) ? sess.archived_dossiers : [];
   const archivedCount = allMsgs.filter(m => Boolean(m.archived_dossier_id)).length;
   const dossierBtnHtml = allMsgs.length > 26
-    ? `<button class="btn sm" title="将早期旧楼层一键浓缩为回忆录世界书卷宗（原楼层100%保留不删除）" onclick="if(typeof archiveEarlyFloorsDossier==='function') archiveEarlyFloorsDossier()">📚 早期楼层卷宗归档${dossiers.length ? `（已归 ${dossiers.length} 卷）` : ""}</button>`
+    ? `<button class="btn sm" title="将旧对话提炼进长期记忆以省 Token，不删除原记录" onclick="if(typeof archiveEarlyFloorsDossier==='function') archiveEarlyFloorsDossier()">🗜️ 压缩旧剧情${dossiers.length ? `（已压 ${dossiers.length} 卷）` : ""}</button>`
     : "";
   const expandBar = hiddenCount > 0
     ? `<div style="display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
@@ -912,7 +1113,7 @@ function renderStage(opts = {}) {
               <div class="msg-actions">
                 ${swipeCtrl}
                 ${m.role === "assistant" && window.ExtCenterUI && typeof window.ExtCenterUI.isImageEnabled === "function" && window.ExtCenterUI.isImageEnabled() ? `<button class="btn sm" title="使用外部图像引擎为本楼绘制 16:9 剧情 CG" onclick="triggerFloorCgFromStage(${Number(m.floor)})">🖼️ CG</button>` : ""}
-                ${m.role === "assistant" && typeof speakFloor === "function" ? `<button class="btn sm ${typeof TTS_SPEAKING_FLOOR !== "undefined" && TTS_SPEAKING_FLOOR === m.floor ? "primary" : ""}" data-tts-floor="${m.floor}" title="使用浏览器原生语音分句朗读本楼剧情" onclick="speakFloor(${m.floor})">${typeof TTS_SPEAKING_FLOOR !== "undefined" && TTS_SPEAKING_FLOOR === m.floor ? "⏹ 停止" : "🔊 朗读"}</button>` : ""}
+                ${m.role === "assistant" && typeof speakFloor === "function" ? `<button class="btn sm ${typeof TTS_SPEAKING_FLOOR !== "undefined" && TTS_SPEAKING_FLOOR === m.floor ? "primary" : ""}" data-tts-floor="${m.floor}" title="分句朗读本楼剧情（优先 Edge 高清语音，手机端可用）" onclick="speakFloor(${m.floor})">${typeof TTS_SPEAKING_FLOOR !== "undefined" && TTS_SPEAKING_FLOOR === m.floor ? "⏹ 停止" : "🔊 朗读"}</button>` : ""}
                 <button class="btn sm" onclick="startEditFloor(${m.floor})">✏️ 编辑</button>
                 <button class="btn sm" onclick="forkFromFloor(${m.floor})">🌿 分支</button>
                 <button class="btn sm" onclick="rewindToFloor(${m.floor})">⏪ 回溯</button>
@@ -1516,9 +1717,12 @@ function renderInspector(opts = {}) {
       const mCnt = (sess.messages || []).length;
       const dList = Array.isArray(sess.archived_dossiers) ? sess.archived_dossiers : [];
       return `
-        <div style="margin-top:9px;padding-top:8px;border-top:1px dashed var(--border);display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
-          <span style="font-size:11.5px;color:var(--text-muted);">📚 长团卷宗 · 当前 ${mCnt} 楼${dList.length ? ` · 已归 ${dList.length} 卷` : ""}</span>
-          <button class="btn sm ${mCnt > 26 ? "primary" : ""}" style="font-size:11.5px;" title="将早期旧楼层一键浓缩为回忆录世界书卷宗（原楼层100%保留不删除）" onclick="if(typeof archiveEarlyFloorsDossier==='function') archiveEarlyFloorsDossier()">📚 卷宗归档</button>
+        <div style="margin-top:9px;padding-top:8px;border-top:1px dashed var(--border);display:flex;flex-direction:column;gap:4px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">
+            <span style="font-size:11.5px;color:var(--text-muted);">🗜️ 旧剧情压缩 · 当前 ${mCnt} 楼${dList.length ? ` · 已压 ${dList.length} 卷` : ""}</span>
+            <button class="btn sm ${mCnt > 26 ? "primary" : ""}" style="font-size:11.5px;" title="将旧对话提炼进长期记忆以省 Token，不删除原记录" onclick="if(typeof archiveEarlyFloorsDossier==='function') archiveEarlyFloorsDossier()">🗜️ 压缩旧剧情</button>
+          </div>
+          <div style="font-size:10.5px;color:var(--text-muted);line-height:1.4;">将旧对话提炼进长期记忆以省 Token，不删除原记录</div>
         </div>
       `;
     })()}
@@ -2539,7 +2743,9 @@ function renderLorebooks() {
   const cfgPreload = Boolean(DATA.config && DATA.config.preload_all_lore);
   const sess = DATA.active_session;
   const sessPreload = sess ? sess.preload_all_lore : null;
-  const effectivePreload = (sessPreload === true || sessPreload === false) ? sessPreload : cfgPreload;
+  const isDirectRead = Boolean(sess && sess.scenario && sess.scenario.direct_read_mode);
+  const rawEffectivePreload = (sessPreload === true || sessPreload === false) ? sessPreload : cfgPreload;
+  const effectivePreload = isDirectRead ? false : rawEffectivePreload;
   const sessSelVal = sessPreload === true ? "true" : (sessPreload === false ? "false" : "inherit");
 
   body.innerHTML = `
@@ -2547,7 +2753,9 @@ function renderLorebooks() {
       <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:10px;">
         <h3 style="margin:0;"><span>🧠 世界书加载策略（全局默认）</span></h3>
         <span class="tag ${effectivePreload ? "gold" : "green"}">
-          当前生效：${effectivePreload ? "⚡ 全量预载 · 极限省流" : "🛡️ 精准触发 · 防剧透"}${sess && (sessPreload === true || sessPreload === false) ? "（本局单独覆写）" : ""}
+          ${isDirectRead
+            ? "🛡️ 当前生效：精准触发（直读模式不启用全量预载）"
+            : `当前生效：${effectivePreload ? "⚡ 全量预载 · 极限省流" : "🛡️ 精准触发 · 防剧透"}${sess && (sessPreload === true || sessPreload === false) ? "（本局单独覆写）" : ""}`}
         </span>
       </div>
       <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
@@ -2563,17 +2771,19 @@ function renderLorebooks() {
             <strong style="font-size:13px;">⚡ 全量预载 · 极限省流</strong>
             ${cfgPreload ? `<span class="tag gold">已启用</span>` : `<span class="tag">点击切换</span>`}
           </div>
-          <div style="font-size:11.5px;color:var(--text-muted);line-height:1.55;">将 24,000 字内已解锁的词条提前装入系统静态缓存，追求 95%+ 前缀缓存命中率且无漏触发风险；适合纯世界观百科、不涉及隐藏剧透的大长篇。</div>
+          <div style="font-size:11.5px;color:var(--text-muted);line-height:1.55;">将 64,000 字内已解锁的词条提前装入系统静态缓存，追求 95%+ 前缀缓存命中率且无漏触发风险；适合纯世界观百科、不涉及隐藏剧透的大长篇。</div>
         </div>
       </div>
       ${sess ? `
         <div style="margin-top:10px;padding-top:10px;border-top:1px dashed var(--border);display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:12px;">
-          <span style="color:var(--text-muted);">当前存档「<strong style="color:var(--text);">${esc(sess.character_name || sess.id)}</strong>」单独覆写（不影响其他存档）：</span>
-          <select onchange="setLorePreloadMode(this.value === 'inherit' ? null : (this.value === 'true'), 'session')" style="max-width:240px;">
+          <span style="color:var(--text-muted);">当前存档「<strong style="color:var(--text);">${esc(sess.character_name || sess.id)}</strong>」${isDirectRead ? `<span class="tag" style="margin-left:6px;">📖 直读模式不启用全量预载</span>` : "单独覆写（不影响其他存档）："}</span>
+          ${isDirectRead
+            ? `<span style="font-size:11.5px;color:var(--text-muted);">小说直读存档已强制使用精准触发防后续剧透；全局开关仅对非直读跑团存档生效。</span>`
+            : `<select onchange="setLorePreloadMode(this.value === 'inherit' ? null : (this.value === 'true'), 'session')" style="max-width:240px;">
             <option value="inherit" ${sessSelVal === "inherit" ? "selected" : ""}>跟随全局（当前为${cfgPreload ? "全量预载" : "精准防剧透"}）</option>
             <option value="false" ${sessSelVal === "false" ? "selected" : ""}>🛡️ 仅本局：精准触发 · 防剧透</option>
             <option value="true" ${sessSelVal === "true" ? "selected" : ""}>⚡ 仅本局：全量预载 · 极限省流</option>
-          </select>
+          </select>`}
         </div>
       ` : ""}
     </div>
@@ -3472,8 +3682,73 @@ dz.addEventListener("drop", e => {
   handleFileUpload(e.dataTransfer.files[0]);
 });
 
+let _BG_GEN_POLL_TIMER = null;
+let _BG_GEN_NOTIFIED = false;
+
+function stopBgGenerationSyncPoll() {
+  if (_BG_GEN_POLL_TIMER) {
+    clearTimeout(_BG_GEN_POLL_TIMER);
+    _BG_GEN_POLL_TIMER = null;
+  }
+  _BG_GEN_NOTIFIED = false;
+}
+
+function startBgGenerationSyncPoll() {
+  if (_BG_GEN_POLL_TIMER) return;
+  const tick = async () => {
+    _BG_GEN_POLL_TIMER = null;
+    if (document.visibilityState === "hidden") return;
+    if (typeof API_STREAMING !== "undefined" && API_STREAMING) {
+      stopBgGenerationSyncPoll();
+      return;
+    }
+    await syncAfterForegroundReturn({ fromPoll: true });
+  };
+  _BG_GEN_POLL_TIMER = setTimeout(tick, 2000);
+}
+
+async function syncAfterForegroundReturn(opts = {}) {
+  if (typeof API_STREAMING !== "undefined" && API_STREAMING) return;
+  const pending = window._agyBgGenPending || null;
+  await refresh(true);
+  const sess = DATA && DATA.active_session;
+  const isGenerating = Boolean((sess && sess.generating) || (DATA && DATA.generating));
+
+  if (isGenerating) {
+    if (!_BG_GEN_NOTIFIED) {
+      _BG_GEN_NOTIFIED = true;
+      toast("⏳ 后台正在继续生成，稍后自动同步");
+    }
+    startBgGenerationSyncPoll();
+    return;
+  }
+
+  stopBgGenerationSyncPoll();
+  if (pending) {
+    const sameSess = sess && String(sess.id || "") === String(pending.sessionId || "");
+    const committed = Boolean(sameSess && Number(sess.current_floor || 0) > Number(pending.floorBefore || 0));
+    window._agyBgGenPending = null;
+    if (committed) {
+      if (window._agyDraft && pending.sessionId) window._agyDraft.clear(pending.sessionId);
+      if (typeof API_FAILED_DRAFT !== "undefined") API_FAILED_DRAFT = "";
+      toast("✅ 后台生成已完成并自动同步");
+    } else if (pending.draft && !pending.asSwipe && !opts.fromDisconnect) {
+      // Server finished without advancing floor -> keep user's draft intact in the input box
+      if (typeof API_FAILED_DRAFT !== "undefined") API_FAILED_DRAFT = pending.draft;
+      const inp = document.getElementById("apiChatInput");
+      if (inp && !inp.value.trim()) inp.value = pending.draft;
+    }
+  }
+}
+
+window.syncAfterForegroundReturn = syncAfterForegroundReturn;
+window.startBgGenerationSyncPoll = startBgGenerationSyncPoll;
+window.stopBgGenerationSyncPoll = stopBgGenerationSyncPoll;
+
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") refresh(false);
+  if (document.visibilityState === "visible") {
+    syncAfterForegroundReturn({ fromVisibility: true });
+  }
 });
 
 if (window.ExtCenterUI && typeof window.ExtCenterUI.setHooks === "function") {

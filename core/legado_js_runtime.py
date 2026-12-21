@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import atexit
 import base64
 import hashlib
 import http.server
@@ -15,6 +16,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 
+from core.win_subproc import hidden_subprocess_kwargs
+
 try:
     import quickjs  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover
@@ -23,6 +26,115 @@ except ImportError:  # pragma: no cover
 _NODE_BIN: str | None = shutil.which("node")
 _JS_CACHE_LOCK = threading.Lock()
 _JS_CACHE_STORE: dict[str, tuple[Any, float]] = {}
+
+_NODE_POOL_LOCK = threading.Lock()
+_NODE_IDLE_WORKERS: list[subprocess.Popen[bytes]] = []
+_NODE_POOL_MAX_IDLE = 2
+
+
+def _shutdown_node_pool() -> None:
+    with _NODE_POOL_LOCK:
+        workers = list(_NODE_IDLE_WORKERS)
+        _NODE_IDLE_WORKERS.clear()
+    for p in workers:
+        try:
+            if p.stdin:
+                p.stdin.close()
+        except Exception:
+            pass
+        try:
+            p.terminate()
+            p.wait(timeout=1.0)
+        except Exception:
+            try:
+                p.kill()
+            except Exception:
+                pass
+
+
+atexit.register(_shutdown_node_pool)
+
+
+def _eval_via_persistent_node(runner_src: str, payload: dict[str, Any], timeout_s: float) -> str:
+    """Execute a pure (bridge-free) JS snippet on a pooled persistent Node worker (~0.2ms/call)."""
+    import os
+
+    proc: subprocess.Popen[bytes] | None = None
+    with _NODE_POOL_LOCK:
+        while _NODE_IDLE_WORKERS:
+            cand = _NODE_IDLE_WORKERS.pop()
+            if cand.poll() is None:
+                proc = cand
+                break
+    if proc is None:
+        env = dict(os.environ)
+        env["AGY_NODE_DAEMON"] = "1"
+        proc = subprocess.Popen(
+            [_NODE_BIN, "-e", runner_src],  # type: ignore[list-item]
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            **hidden_subprocess_kwargs(),
+        )
+
+    assert proc.stdin is not None and proc.stdout is not None
+    req_line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+    timed_out = False
+
+    def _on_timeout() -> None:
+        nonlocal timed_out
+        timed_out = True
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+    timer = threading.Timer(max(1.0, float(timeout_s)), _on_timeout)
+    timer.daemon = True
+    timer.start()
+    try:
+        proc.stdin.write(req_line)
+        proc.stdin.flush()
+        raw_line = proc.stdout.readline()
+    except Exception as exc:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        if timed_out:
+            raise JsRuntimeError("JS evaluation timed out") from exc
+        raise JsRuntimeError(f"Persistent Node worker I/O failed: {exc}") from exc
+    finally:
+        timer.cancel()
+
+    if timed_out:
+        raise JsRuntimeError("JS evaluation timed out")
+
+    raw_out = raw_line.decode("utf-8", errors="replace").strip()
+    if not raw_out or proc.poll() is not None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        raise JsRuntimeError("Persistent Node worker exited unexpectedly")
+
+    # Return healthy worker to pool (capped at _NODE_POOL_MAX_IDLE)
+    reused = False
+    with _NODE_POOL_LOCK:
+        if len(_NODE_IDLE_WORKERS) < _NODE_POOL_MAX_IDLE and proc.poll() is None:
+            _NODE_IDLE_WORKERS.append(proc)
+            reused = True
+    if not reused:
+        try:
+            proc.stdin.close()
+        except Exception:
+            pass
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    return raw_out
 
 
 def _cache_put(key: str, val: Any, save_sec: int = 0) -> None:
@@ -294,7 +406,15 @@ class LegadoJsRuntime:
             "book": {
                 "name": str(book_data.get("name") or ""),
                 "author": str(book_data.get("author") or ""),
-                "bookUrl": str(book_data.get("bookUrl") or ""),
+                "bookUrl": str(book_data.get("bookUrl") or book_data.get("book_url") or ""),
+                "tocUrl": str(book_data.get("tocUrl") or book_data.get("toc_url") or ""),
+                "kind": str(book_data.get("kind") or ""),
+                "intro": str(book_data.get("intro") or ""),
+                "coverUrl": str(book_data.get("coverUrl") or book_data.get("cover_url") or ""),
+                "wordCount": str(book_data.get("wordCount") or book_data.get("word_count") or ""),
+                "latestChapterTitle": str(book_data.get("lastChapter") or book_data.get("latestChapterTitle") or book_data.get("latest_chapter_title") or ""),
+                "origin": str(book_data.get("origin") or book_data.get("sourceUrl") or ""),
+                "originName": str(book_data.get("originName") or book_data.get("origin_name") or book_data.get("sourceName") or ""),
                 "variables": book_data.get("variables") if isinstance(book_data.get("variables"), dict) else {},
             },
             "cookies": cookie_map,
@@ -305,8 +425,9 @@ const fs = require('fs');
 const vm = require('vm');
 const crypto = require('crypto');
 const cp = require('child_process');
+const readline = require('readline');
 
-const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+function runOne(input) {
 const vars = Object.assign({}, input.vars || {});
 const cacheMap = Object.assign({}, input.cache || {});
 const cacheOps = [];
@@ -338,15 +459,48 @@ function syncBridgeReq(reqObj) {
       timeout: 7000,
       maxBuffer: 8 * 1024 * 1024,
       encoding: 'utf8',
+      windowsHide: true,
     });
     return JSON.parse(out || '{}');
   } catch (e) {
     return { ok: false, body: '', url: reqObj.url || '', headers: {}, error: String(e && e.message || e) };
   }
 }
+function _parseRespCookies(r) {
+  const out = Object.assign({}, (r && r.cookies && typeof r.cookies === 'object') ? r.cookies : {});
+  const hdrs = (r && r.headers && typeof r.headers === 'object') ? r.headers : {};
+  for (const k of Object.keys(hdrs)) {
+    if (String(k).toLowerCase() === 'set-cookie') {
+      const vals = Array.isArray(hdrs[k]) ? hdrs[k] : [hdrs[k]];
+      for (const v of vals) {
+        const first = String(v || '').split(';')[0].trim();
+        const eq = first.indexOf('=');
+        if (eq > 0) out[first.slice(0, eq).trim()] = first.slice(eq + 1).trim();
+      }
+    }
+  }
+  return out;
+}
+function _findHeaderCI(hdrs, k) {
+  if (!hdrs || typeof hdrs !== 'object') return '';
+  if (hdrs[k] !== undefined) return hdrs[k];
+  const lk = String(k || '').toLowerCase();
+  for (const hk of Object.keys(hdrs)) {
+    if (String(hk).toLowerCase() === lk) return hdrs[hk];
+  }
+  return '';
+}
 function wrapResp(o) {
   const r = o || {};
-  return { body: () => r.body || '', url: () => r.url || '', headers: () => r.headers || {}, header: (k) => (r.headers || {})[k] || '' };
+  return {
+    body: () => r.body || '',
+    url: () => r.url || '',
+    statusCode: () => Number(r.status || 200),
+    headers: () => r.headers || {},
+    header: (k) => _findHeaderCI(r.headers || {}, k) || '',
+    cookies: () => _parseRespCookies(r),
+    cookie: (k) => _parseRespCookies(r)[String(k || '')] || '',
+  };
 }
 
 function getCookie(u, k) {
@@ -536,9 +690,17 @@ sandbox.source = {
   getLoginInfoMap: () => srcObj.loginInfo || {},
 };
 sandbox.book = {
-  name: bookObj.name,
-  author: bookObj.author,
-  bookUrl: bookObj.bookUrl,
+  name: bookObj.name || '',
+  author: bookObj.author || '',
+  bookUrl: bookObj.bookUrl || '',
+  tocUrl: bookObj.tocUrl || '',
+  kind: bookObj.kind || '',
+  intro: bookObj.intro || '',
+  coverUrl: bookObj.coverUrl || '',
+  wordCount: bookObj.wordCount || '',
+  latestChapterTitle: bookObj.latestChapterTitle || '',
+  origin: bookObj.origin || '',
+  originName: bookObj.originName || '',
   getVariable: (k) => (bookVars[String(k)] == null ? '' : String(bookVars[String(k)])),
   putVariable: (k, v) => { bookVars[String(k)] = v == null ? '' : String(v); },
   setReverseToc: () => {},
@@ -554,22 +716,71 @@ try {
   `, ctx);
   const out = vm.runInContext(input.code, ctx, { timeout: input.timeout_ms });
   const finalVal = out === undefined ? sandbox.result : out;
-  process.stdout.write(JSON.stringify({ ok: true, value: finalVal, vars, logs, sourceVar: srcObj.variable, cacheOps }));
+  return { ok: true, value: finalVal, vars, logs, sourceVar: srcObj.variable, cacheOps };
 } catch (err) {
-  process.stdout.write(JSON.stringify({ ok: false, error: String(err && err.message || err) }));
+  return { ok: false, error: String(err && err.message || err) };
+}
+}
+
+if (process.env.AGY_NODE_DAEMON === '1') {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on('line', (line) => {
+    const trimmed = String(line || '').trim();
+    if (!trimmed) return;
+    let res;
+    try {
+      res = runOne(JSON.parse(trimmed));
+    } catch (e) {
+      res = { ok: false, error: String(e && e.message || e) };
+    }
+    process.stdout.write(JSON.stringify(res) + '\n');
+  });
+} else {
+  const input = JSON.parse(fs.readFileSync(0, 'utf8'));
+  process.stdout.write(JSON.stringify(runOne(input)));
 }
 """
+        run_timeout = max(1.5, (self.timeout_ms / 1000.0 + 1.0) if not needs_net_bridge else 12.0)
+        raw_out = ""
         try:
-            proc = subprocess.run(
-                [_NODE_BIN, "-e", runner],
-                input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=max(1.5, (self.timeout_ms / 1000.0 + 1.0) if not needs_net_bridge else 12.0),
-                check=False,
-            )
+            if not needs_bridge:
+                try:
+                    raw_out = _eval_via_persistent_node(runner, payload, run_timeout)
+                except JsRuntimeError as exc:
+                    if "timed out" in str(exc).lower():
+                        raise
+                    # Fallback once to a fresh one-shot process if pooled worker failed transiently
+                    proc = subprocess.run(
+                        [_NODE_BIN, "-e", runner],
+                        input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        timeout=run_timeout,
+                        check=False,
+                        **hidden_subprocess_kwargs(),
+                    )
+                    raw_out = proc.stdout.decode("utf-8", errors="replace").strip()
+                    if not raw_out:
+                        err_txt = proc.stderr.decode("utf-8", errors="replace").strip()
+                        raise JsRuntimeError(f"JS evaluation error: {err_txt or 'empty output'}")
+            else:
+                proc = subprocess.run(
+                    [_NODE_BIN, "-e", runner],
+                    input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=run_timeout,
+                    check=False,
+                    **hidden_subprocess_kwargs(),
+                )
+                raw_out = proc.stdout.decode("utf-8", errors="replace").strip()
+                if not raw_out:
+                    err_txt = proc.stderr.decode("utf-8", errors="replace").strip()
+                    raise JsRuntimeError(f"JS evaluation error: {err_txt or 'empty output'}")
         except subprocess.TimeoutExpired as exc:
             raise JsRuntimeError("JS evaluation timed out") from exc
+        except JsRuntimeError:
+            raise
         except Exception as exc:
             raise JsRuntimeError(f"Node VM execution failed: {exc}") from exc
         finally:
@@ -580,10 +791,6 @@ try {
                 except Exception:
                     pass
 
-        raw_out = proc.stdout.decode("utf-8", errors="replace").strip()
-        if not raw_out:
-            err_txt = proc.stderr.decode("utf-8", errors="replace").strip()
-            raise JsRuntimeError(f"JS evaluation error: {err_txt or 'empty output'}")
         try:
             res_obj = json.loads(raw_out)
         except Exception as exc:
@@ -946,11 +1153,35 @@ try {
         globalThis.src = {json.dumps(src, ensure_ascii=False)};
         function __wrapResp(jsonStr) {{
           var o = JSON.parse(jsonStr || '{{}}');
+          function _parseC() {{
+            var out = Object.assign({{}}, (o.cookies && typeof o.cookies === 'object') ? o.cookies : {{}});
+            var hdrs = o.headers || {{}};
+            for (var k in hdrs) {{
+              if (String(k).toLowerCase() === 'set-cookie') {{
+                var first = String(hdrs[k] || '').split(';')[0].trim();
+                var eq = first.indexOf('=');
+                if (eq > 0) out[first.slice(0, eq).trim()] = first.slice(eq + 1).trim();
+              }}
+            }}
+            return out;
+          }}
+          function _hdrCI(k) {{
+            var hdrs = o.headers || {{}};
+            if (hdrs[k] !== undefined) return hdrs[k];
+            var lk = String(k || '').toLowerCase();
+            for (var hk in hdrs) {{
+              if (String(hk).toLowerCase() === lk) return hdrs[hk];
+            }}
+            return '';
+          }}
           return {{
             body: function() {{ return o.body || ''; }},
             url: function() {{ return o.url || ''; }},
+            statusCode: function() {{ return Number(o.status || 200); }},
             headers: function() {{ return o.headers || {{}}; }},
-            header: function(k) {{ return (o.headers || {{}})[k] || ''; }}
+            header: function(k) {{ return _hdrCI(k) || ''; }},
+            cookies: function() {{ return _parseC(); }},
+            cookie: function(k) {{ return _parseC()[String(k || '')] || ''; }}
           }};
         }}
         globalThis.java = {{
@@ -1015,9 +1246,17 @@ try {
           getLoginInfoMap: function() {{ return JSON.parse(__source_getLoginInfoMap()); }}
         }};
         globalThis.book = {{
-          name: {json.dumps(book_data.get("name", ""), ensure_ascii=False)},
-          author: {json.dumps(book_data.get("author", ""), ensure_ascii=False)},
-          bookUrl: {json.dumps(book_data.get("bookUrl", ""), ensure_ascii=False)},
+          name: {json.dumps(str(book_data.get("name") or ""), ensure_ascii=False)},
+          author: {json.dumps(str(book_data.get("author") or ""), ensure_ascii=False)},
+          bookUrl: {json.dumps(str(book_data.get("bookUrl") or book_data.get("book_url") or ""), ensure_ascii=False)},
+          tocUrl: {json.dumps(str(book_data.get("tocUrl") or book_data.get("toc_url") or ""), ensure_ascii=False)},
+          kind: {json.dumps(str(book_data.get("kind") or ""), ensure_ascii=False)},
+          intro: {json.dumps(str(book_data.get("intro") or ""), ensure_ascii=False)},
+          coverUrl: {json.dumps(str(book_data.get("coverUrl") or book_data.get("cover_url") or ""), ensure_ascii=False)},
+          wordCount: {json.dumps(str(book_data.get("wordCount") or book_data.get("word_count") or ""), ensure_ascii=False)},
+          latestChapterTitle: {json.dumps(str(book_data.get("lastChapter") or book_data.get("latestChapterTitle") or book_data.get("latest_chapter_title") or ""), ensure_ascii=False)},
+          origin: {json.dumps(str(book_data.get("origin") or book_data.get("sourceUrl") or ""), ensure_ascii=False)},
+          originName: {json.dumps(str(book_data.get("originName") or book_data.get("origin_name") or book_data.get("sourceName") or ""), ensure_ascii=False)},
           getVariable: __book_getVariable,
           putVariable: __book_putVariable,
           setReverseToc: __book_setReverseToc

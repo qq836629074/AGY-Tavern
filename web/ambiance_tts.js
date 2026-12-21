@@ -15,11 +15,27 @@ let _AMB_LEDGE_KEY = "";
 let _AMB_SETTLED_PETALS = [];
 let _AMB_CANVAS = null;
 
-let TTS_PREFS = { voiceURI: "", rate: 1.05, autoRead: false };
+let TTS_PREFS = { engine: "auto", edgeVoice: "zh-CN-XiaoxiaoNeural", voiceURI: "", rate: 1.05, autoRead: false };
 let TTS_SPEAKING_FLOOR = null;
 let TTS_QUEUE = [];
 let TTS_STOP_TOKEN = 0;
 let _TTS_LAST_AUTO_KEY = "";
+let _TTS_AUDIO_EL = null;
+let _TTS_AUDIO_UNLOCKED = false;
+let _TTS_ACTIVE_BLOB_URL = "";
+let _TTS_ACTIVE_ABORT = null;
+let _TTS_PREFETCH = new Map();
+let _TTS_EDGE_VOICES = [
+  { name: "zh-CN-XiaoxiaoNeural", label: "晓晓 · 温柔女声" },
+  { name: "zh-CN-YunxiNeural", label: "云希 · 阳光男声" },
+  { name: "zh-CN-XiaoyiNeural", label: "晓伊 · 灵动女声" },
+  { name: "zh-CN-YunyangNeural", label: "云扬 · 播音男声" },
+  { name: "zh-CN-YunjianNeural", label: "云健 · 沉稳旁白" },
+  { name: "zh-CN-XiaohanNeural", label: "晓涵 · 沉稳女声" },
+  { name: "zh-CN-XiaoxuanNeural", label: "晓萱 · 知性女声" },
+];
+let _TTS_EDGE_VOICES_LOADED = false;
+const _TTS_SILENT_WAV_URI = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
 
 function _isLightAmbianceTheme() {
   const t = (document.documentElement.dataset.theme || "midnight").toLowerCase();
@@ -43,7 +59,10 @@ function _loadImmersionPrefs() {
     if (raw) {
       const parsed = JSON.parse(raw);
       if (parsed && typeof parsed === "object") {
+        const eng = ["auto", "edge", "system"].includes(parsed.engine) ? parsed.engine : "auto";
         TTS_PREFS = {
+          engine: eng,
+          edgeVoice: String(parsed.edgeVoice || "zh-CN-XiaoxiaoNeural"),
           voiceURI: String(parsed.voiceURI || ""),
           rate: Math.max(0.7, Math.min(1.8, Number(parsed.rate || 1.05))),
           autoRead: Boolean(parsed.autoRead),
@@ -526,10 +545,144 @@ function setAmbianceMode(mode) {
   toast(`✨ 环境氛围已切换：${labels[mode] || mode}`);
 }
 
-/* ---- Chunked Web Speech API TTS ---- */
+/* ---- Dual-Engine Chunked TTS (Backend Edge-TTS + Web Speech Fallback) ---- */
 
 function isTtsSupported() {
   return typeof window !== "undefined" && "speechSynthesis" in window && typeof SpeechSynthesisUtterance !== "undefined";
+}
+
+function _getTavernTtsAudio() {
+  if (_TTS_AUDIO_EL) {
+    if (document.body && !_TTS_AUDIO_EL.isConnected) {
+      try { document.body.appendChild(_TTS_AUDIO_EL); } catch {}
+    }
+    return _TTS_AUDIO_EL;
+  }
+  const el = document.createElement("audio");
+  el.id = "tavernFloorTtsAudio";
+  el.setAttribute("playsinline", "");
+  el.setAttribute("webkit-playsinline", "");
+  el.playsInline = true;
+  el.preload = "auto";
+  el.style.display = "none";
+  if (document.body) {
+    try { document.body.appendChild(el); } catch {}
+  }
+  _TTS_AUDIO_EL = el;
+  return el;
+}
+
+function _unlockTavernTtsAudio() {
+  const el = _getTavernTtsAudio();
+  if (!el || _TTS_AUDIO_UNLOCKED) return;
+  try {
+    el.dataset.unlocking = "1";
+    el.muted = true;
+    el.src = _TTS_SILENT_WAV_URI;
+    const p = el.play();
+    if (p && typeof p.then === "function") {
+      p.then(() => {
+        _TTS_AUDIO_UNLOCKED = true;
+        if (el.dataset.unlocking === "1") {
+          el.dataset.unlocking = "0";
+          try { el.pause(); } catch {}
+          el.muted = false;
+        }
+      }).catch(() => {
+        el.dataset.unlocking = "0";
+        el.muted = false;
+      });
+    } else {
+      _TTS_AUDIO_UNLOCKED = true;
+      el.dataset.unlocking = "0";
+      el.muted = false;
+    }
+  } catch {
+    el.dataset.unlocking = "0";
+    el.muted = false;
+  }
+}
+
+function _releaseTavernBlobUrl() {
+  if (_TTS_ACTIVE_BLOB_URL) {
+    try { URL.revokeObjectURL(_TTS_ACTIVE_BLOB_URL); } catch {}
+    _TTS_ACTIVE_BLOB_URL = "";
+  }
+}
+
+function _clearTavernTtsPrefetch() {
+  _TTS_PREFETCH.forEach((entry) => {
+    if (entry && entry.ctrl) { try { entry.ctrl.abort(); } catch {} }
+    if (entry && entry.blobUrl) { try { URL.revokeObjectURL(entry.blobUrl); } catch {} }
+  });
+  _TTS_PREFETCH.clear();
+}
+
+function _loadTavernEdgeVoices() {
+  if (_TTS_EDGE_VOICES_LOADED) return Promise.resolve(_TTS_EDGE_VOICES);
+  return fetch("/api/tts/edge/voices", { credentials: "same-origin" })
+    .then(r => (r.ok ? r.json() : null))
+    .then(data => {
+      const list = data && Array.isArray(data.voices) ? data.voices : null;
+      if (list && list.length) {
+        _TTS_EDGE_VOICES = list.map(v => ({
+          name: String(v.name || v.short_name || "zh-CN-XiaoxiaoNeural"),
+          label: String(v.label || v.name || ""),
+        }));
+        _TTS_EDGE_VOICES_LOADED = true;
+        _refreshSettingsTtsVoiceSelect();
+      }
+      return _TTS_EDGE_VOICES;
+    })
+    .catch(() => _TTS_EDGE_VOICES);
+}
+
+async function _fetchTavernEdgeAudio(text, token, signal) {
+  const voice = String(TTS_PREFS.edgeVoice || "zh-CN-XiaoxiaoNeural");
+  const rate = Number(TTS_PREFS.rate || 1.05);
+  let resp = await fetch("/api/tts/edge/speak", {
+    method: "POST",
+    credentials: "same-origin",
+    signal,
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text, voice, rate }),
+  });
+  if (resp.status === 405) {
+    const qs = new URLSearchParams({ text, voice, rate: String(rate) });
+    resp = await fetch("/api/tts/edge/speak?" + qs.toString(), {
+      method: "GET",
+      credentials: "same-origin",
+      signal,
+    });
+  }
+  if (!resp.ok) {
+    let detail = `HTTP ${resp.status}`;
+    try {
+      const errJson = await resp.json();
+      if (errJson && (errJson.error || errJson.detail)) detail = String(errJson.error || errJson.detail);
+    } catch {}
+    const err = new Error(detail);
+    err.status = resp.status;
+    throw err;
+  }
+  const blob = await resp.blob();
+  if (!blob || blob.size <= 0) throw new Error("未收到有效音频流");
+  const blobUrl = URL.createObjectURL(blob);
+  if (token !== TTS_STOP_TOKEN || (signal && signal.aborted)) {
+    try { URL.revokeObjectURL(blobUrl); } catch {}
+    return "";
+  }
+  return blobUrl;
+}
+
+function _formatTavernTtsError(err) {
+  if (!err) return "语音服务异常";
+  const name = String(err.name || "");
+  const msg = String(err.message || err || "");
+  if (name === "NotAllowedError" || /notallowederror|autoplay|user didn't interact/i.test(msg)) {
+    return "浏览器拦截了自动播放，请再次点击「🔊 朗读」";
+  }
+  return msg || "语音服务异常";
 }
 
 function _cleanTextForTts(raw) {
@@ -601,18 +754,172 @@ function stopTts() {
   TTS_STOP_TOKEN += 1;
   TTS_QUEUE = [];
   TTS_SPEAKING_FLOOR = null;
+  if (_TTS_ACTIVE_ABORT) {
+    try { _TTS_ACTIVE_ABORT.abort(); } catch {}
+    _TTS_ACTIVE_ABORT = null;
+  }
+  _clearTavernTtsPrefetch();
+  if (_TTS_AUDIO_EL) {
+    try {
+      _TTS_AUDIO_EL.dataset.unlocking = "0";
+      _TTS_AUDIO_EL.onended = null;
+      _TTS_AUDIO_EL.onerror = null;
+      _TTS_AUDIO_EL.pause();
+      _TTS_AUDIO_EL.muted = false;
+      _TTS_AUDIO_EL.removeAttribute("src");
+      _TTS_AUDIO_EL.load();
+    } catch {}
+  }
+  _releaseTavernBlobUrl();
   if (isTtsSupported()) {
     try { window.speechSynthesis.cancel(); } catch {}
   }
   _refreshTtsButtons();
 }
 
-function speakFloor(floor) {
+function _speakChunksSystem(chunks, token, fallbackPrefix) {
   if (!isTtsSupported()) {
-    toast("当前浏览器不支持原生 Web Speech 语音朗读");
+    TTS_SPEAKING_FLOOR = null;
+    _refreshTtsButtons();
+    toast(fallbackPrefix ? `⚠️ ${fallbackPrefix}` : "⚠️ 当前浏览器不支持系统语音朗读，请切换「⚡ 自动」或「✨ Edge 高清」");
     return;
   }
-  if (TTS_SPEAKING_FLOOR === floor) {
+  const voice = _pickPreferredVoice();
+  const queue = chunks.slice();
+  const speakNext = () => {
+    if (token !== TTS_STOP_TOKEN) return;
+    if (!queue.length) {
+      TTS_SPEAKING_FLOOR = null;
+      _refreshTtsButtons();
+      return;
+    }
+    const seg = queue.shift();
+    const utt = new SpeechSynthesisUtterance(seg);
+    if (voice) utt.voice = voice;
+    utt.lang = (voice && voice.lang) || "zh-CN";
+    utt.rate = TTS_PREFS.rate || 1.05;
+    utt.onend = () => {
+      if (token === TTS_STOP_TOKEN) speakNext();
+    };
+    utt.onerror = (ev) => {
+      const errCode = String((ev && ev.error) || "").toLowerCase();
+      if (errCode === "canceled" || errCode === "interrupted") return;
+      if (token === TTS_STOP_TOKEN) {
+        TTS_SPEAKING_FLOOR = null;
+        _refreshTtsButtons();
+        toast(fallbackPrefix ? `⚠️ ${fallbackPrefix}；系统朗读也失败(${errCode || "error"})` : `⚠️ 系统朗读失败(${errCode || "error"})，建议切换「✨ Edge 高清」`);
+      }
+    };
+    try {
+      window.speechSynthesis.speak(utt);
+    } catch (err) {
+      if (token === TTS_STOP_TOKEN) {
+        TTS_SPEAKING_FLOOR = null;
+        _refreshTtsButtons();
+        toast(`⚠️ 系统朗读启动失败：${(err && err.message) || err}`);
+      }
+    }
+  };
+  speakNext();
+}
+
+function _prefetchTavernChunk(idx, chunks, token) {
+  if (idx < 0 || idx >= chunks.length) return;
+  const key = `${token}:${idx}`;
+  if (_TTS_PREFETCH.has(key)) return;
+  const ctrl = new AbortController();
+  const entry = { ctrl, blobUrl: "", promise: null };
+  entry.promise = _fetchTavernEdgeAudio(chunks[idx], token, ctrl.signal)
+    .then((url) => {
+      entry.blobUrl = url || "";
+      return entry.blobUrl;
+    })
+    .catch((err) => {
+      if (_TTS_PREFETCH.get(key) === entry) _TTS_PREFETCH.delete(key);
+      if (err && err.name === "AbortError") return "";
+      throw err;
+    });
+  entry.promise.catch(() => {});
+  _TTS_PREFETCH.set(key, entry);
+}
+
+async function _speakChunksEdge(chunks, token, allowSystemFallback) {
+  const el = _getTavernTtsAudio();
+  let idx = 0;
+  const playNext = async () => {
+    if (token !== TTS_STOP_TOKEN) return;
+    if (idx >= chunks.length) {
+      TTS_SPEAKING_FLOOR = null;
+      _refreshTtsButtons();
+      return;
+    }
+    const curIdx = idx;
+    const key = `${token}:${curIdx}`;
+    try {
+      let entry = _TTS_PREFETCH.get(key);
+      if (!entry) {
+        _prefetchTavernChunk(curIdx, chunks, token);
+        entry = _TTS_PREFETCH.get(key);
+      }
+      _prefetchTavernChunk(curIdx + 1, chunks, token);
+      _TTS_ACTIVE_ABORT = entry ? entry.ctrl : null;
+      const blobUrl = entry ? await entry.promise : "";
+      if (entry && _TTS_PREFETCH.get(key) === entry) {
+        entry.blobUrl = "";
+        _TTS_PREFETCH.delete(key);
+      }
+      if (token !== TTS_STOP_TOKEN) {
+        if (blobUrl) { try { URL.revokeObjectURL(blobUrl); } catch {} }
+        return;
+      }
+      if (!blobUrl) throw new Error("未获取到 Edge 音频");
+
+      _releaseTavernBlobUrl();
+      _TTS_ACTIVE_BLOB_URL = blobUrl;
+      el.dataset.unlocking = "0";
+      el.muted = false;
+      el.onended = () => {
+        _releaseTavernBlobUrl();
+        if (token !== TTS_STOP_TOKEN) return;
+        idx += 1;
+        playNext();
+      };
+      el.onerror = () => {
+        _releaseTavernBlobUrl();
+        if (token !== TTS_STOP_TOKEN) return;
+        const msg = "Edge 音频解码或播放失败";
+        if (allowSystemFallback && isTtsSupported()) {
+          toast(`⚠️ ${msg}，已临时改用系统朗读`);
+          _speakChunksSystem(chunks.slice(curIdx), token, msg);
+        } else {
+          TTS_SPEAKING_FLOOR = null;
+          _refreshTtsButtons();
+          toast(`⚠️ ${msg}`);
+        }
+      };
+      el.src = blobUrl;
+      el.playbackRate = 1.0;
+      await el.play();
+    } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (token !== TTS_STOP_TOKEN) return;
+      const reason = _formatTavernTtsError(err);
+      const isAutoplay = err && (err.name === "NotAllowedError" || /notallowederror|autoplay/i.test(String(err.message || "")));
+      if (!isAutoplay && allowSystemFallback && isTtsSupported()) {
+        toast(`⚠️ Edge 朗读不可用（${reason}），已临时改用系统朗读`);
+        _speakChunksSystem(chunks.slice(curIdx), token, `Edge 朗读失败：${reason}`);
+        return;
+      }
+      TTS_SPEAKING_FLOOR = null;
+      _refreshTtsButtons();
+      toast(`⚠️ Edge 朗读失败：${reason}`);
+    }
+  };
+  playNext();
+}
+
+function speakFloor(floor) {
+  if (TTS_SPEAKING_FLOOR === Number(floor)) {
     stopTts();
     return;
   }
@@ -623,43 +930,26 @@ function speakFloor(floor) {
   const chunks = _splitTtsChunks(msg.content);
   if (!chunks.length) return toast("本楼没有可朗读的文本");
 
+  const eng = TTS_PREFS.engine || "auto";
+  if (eng !== "system") _unlockTavernTtsAudio();
+
   stopTts();
   const token = TTS_STOP_TOKEN;
   TTS_SPEAKING_FLOOR = Number(floor);
-  TTS_QUEUE = chunks;
+  TTS_QUEUE = chunks.slice();
   _refreshTtsButtons();
 
-  const voice = _pickPreferredVoice();
-  const speakNext = () => {
-    if (token !== TTS_STOP_TOKEN) return;
-    if (!TTS_QUEUE.length) {
-      TTS_SPEAKING_FLOOR = null;
-      _refreshTtsButtons();
-      return;
-    }
-    const seg = TTS_QUEUE.shift();
-    const utt = new SpeechSynthesisUtterance(seg);
-    if (voice) utt.voice = voice;
-    utt.lang = (voice && voice.lang) || "zh-CN";
-    utt.rate = TTS_PREFS.rate || 1.05;
-    utt.onend = () => {
-      if (token === TTS_STOP_TOKEN) speakNext();
-    };
-    utt.onerror = () => {
-      if (token === TTS_STOP_TOKEN) {
-        TTS_SPEAKING_FLOOR = null;
-        _refreshTtsButtons();
-      }
-    };
-    window.speechSynthesis.speak(utt);
-  };
-  speakNext();
+  if (eng === "system") {
+    _speakChunksSystem(chunks, token, "");
+  } else {
+    _speakChunksEdge(chunks, token, eng === "auto");
+  }
 }
 
 let _TTS_LAST_BRANCH_KEY = "";
 
 function maybeAutoReadLatestFloor(sess) {
-  if (!TTS_PREFS.autoRead || !sess || !isTtsSupported()) return;
+  if (!TTS_PREFS.autoRead || !sess) return;
   if (typeof API_STREAMING !== "undefined" && API_STREAMING) return;
   const msgs = sess.messages || [];
   const last = msgs[msgs.length - 1];
@@ -683,8 +973,15 @@ function maybeAutoReadLatestFloor(sess) {
 }
 
 function _buildTtsVoiceOptionsHtml() {
+  const escapeFn = typeof esc === "function" ? esc : (s => String(s || "").replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m])));
+  const eng = TTS_PREFS.engine || "auto";
+  if (eng !== "system") {
+    return _TTS_EDGE_VOICES
+      .map(v => `<option value="${escapeFn(v.name)}" ${v.name === TTS_PREFS.edgeVoice ? "selected" : ""}>✨ ${escapeFn(v.label || v.name)}</option>`)
+      .join("");
+  }
   if (!isTtsSupported()) {
-    return `<option value="">当前浏览器不支持原生 Web Speech 语音</option>`;
+    return `<option value="">当前浏览器不支持系统语音（请切回自动/Edge）</option>`;
   }
   const voices = window.speechSynthesis.getVoices() || [];
   const sorted = [...voices].sort((a, b) => {
@@ -692,7 +989,6 @@ function _buildTtsVoiceOptionsHtml() {
     const bz = /zh|cmn|chinese/i.test(b.lang || "") ? 0 : 1;
     return az - bz || String(a.name).localeCompare(String(b.name));
   });
-  const escapeFn = typeof esc === "function" ? esc : (s => String(s || "").replace(/[&<>"']/g, m => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m])));
   return (
     `<option value="">✨ 自动选择最佳中文音色</option>` +
     sorted
@@ -708,8 +1004,22 @@ function _refreshSettingsTtsVoiceSelect() {
   sel.innerHTML = _buildTtsVoiceOptionsHtml();
 }
 
-function updateTtsVoice(uri) {
-  TTS_PREFS.voiceURI = String(uri || "");
+function updateTtsEngine(eng) {
+  if (!["auto", "edge", "system"].includes(eng)) return;
+  TTS_PREFS.engine = eng;
+  _saveImmersionPrefs();
+  if (eng !== "system") _loadTavernEdgeVoices();
+  _refreshSettingsTtsVoiceSelect();
+  const names = { auto: "⚡ 自动（优先 Edge 高清）", edge: "✨ Edge 高清", system: "🔊 系统朗读" };
+  toast(`🔊 朗读引擎已切换：${names[eng] || eng}`);
+}
+
+function updateTtsVoice(val) {
+  if ((TTS_PREFS.engine || "auto") !== "system") {
+    TTS_PREFS.edgeVoice = String(val || "zh-CN-XiaoxiaoNeural");
+  } else {
+    TTS_PREFS.voiceURI = String(val || "");
+  }
   _saveImmersionPrefs();
   toast("🔊 已切换朗读音色，可点击「试听测试」听效果");
 }
@@ -729,68 +1039,66 @@ function updateTtsAutoRead(checked) {
 }
 
 function testTtsVoice() {
-  if (!isTtsSupported()) {
-    toast("当前浏览器不支持原生 Web Speech 语音朗读");
-    return;
-  }
   if (TTS_SPEAKING_FLOOR === "__test__") {
     stopTts();
     return;
   }
+  const eng = TTS_PREFS.engine || "auto";
+  if (eng !== "system") _unlockTavernTtsAudio();
   stopTts();
   const token = TTS_STOP_TOKEN;
   TTS_SPEAKING_FLOOR = "__test__";
   _refreshTtsButtons();
 
-  const voice = _pickPreferredVoice();
-  const sample = "你好，欢迎回到本机酒馆，当前音色与语速试听正常。";
-  const utt = new SpeechSynthesisUtterance(sample);
-  if (voice) utt.voice = voice;
-  utt.lang = (voice && voice.lang) || "zh-CN";
-  utt.rate = TTS_PREFS.rate || 1.05;
-  const done = () => {
-    if (token === TTS_STOP_TOKEN) {
-      TTS_SPEAKING_FLOOR = null;
-      _refreshTtsButtons();
-    }
-  };
-  utt.onend = done;
-  utt.onerror = done;
-  window.speechSynthesis.speak(utt);
+  const sample = ["你好，欢迎回到本机酒馆，当前音色与语速试听正常。"];
+  if (eng === "system") {
+    _speakChunksSystem(sample, token, "");
+  } else {
+    _speakChunksEdge(sample, token, eng === "auto");
+  }
 }
 
 function renderTtsSettingsCard() {
-  const supported = isTtsSupported();
+  const eng = TTS_PREFS.engine || "auto";
   const rate = Number(TTS_PREFS.rate || 1.05);
   const testing = TTS_SPEAKING_FLOOR === "__test__";
+  if (eng !== "system") _loadTavernEdgeVoices();
   return `
     <div class="panel-box tts-settings-card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
         <div>
-          <h3 style="margin:0;font-size:14px;">🔊 语音朗读设置（浏览器原生 Web Speech）</h3>
-          <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">零外链本地原生朗读，修改即刻生效；剧场每条剧情气泡也可随时点「🔊 朗读」播放</div>
+          <h3 style="margin:0;font-size:14px;">🔊 语音朗读设置（Edge 高清 + 系统双引擎）</h3>
+          <div style="font-size:11.5px;color:var(--text-muted);margin-top:2px;">默认优先后端 Edge 高清音频流（手机局域网连电脑也能直接出声）；剧场每条剧情气泡可随时点「🔊 朗读」</div>
         </div>
         <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
           <button type="button" class="btn sm" onclick="if(typeof openVoicePackModal==='function') openVoicePackModal()">🎧 Galgame 可选语音包</button>
           <button type="button" class="btn sm" onclick="if(typeof openImageSourcesModal==='function') openImageSourcesModal()">🌐 图源测速与管理</button>
-          <button id="ttsTestBtn" type="button" class="btn sm ${testing ? "danger" : "primary"}" ${supported ? "" : "disabled"} onclick="testTtsVoice()">${testing ? "⏹ 停止试听" : "▶ 试听测试"}</button>
-          <button type="button" class="btn sm" ${supported ? "" : "disabled"} onclick="stopTts();toast('已停止当前朗读')">⏹ 停止</button>
+          <button id="ttsTestBtn" type="button" class="btn sm ${testing ? "danger" : "primary"}" onclick="testTtsVoice()">${testing ? "⏹ 停止试听" : "▶ 试听测试"}</button>
+          <button type="button" class="btn sm" onclick="stopTts();toast('已停止当前朗读')">⏹ 停止</button>
         </div>
       </div>
       <div class="tts-settings-grid">
         <div class="form-row" style="margin:0;">
+          <label>⚡ 朗读引擎</label>
+          <select id="settingsTtsEngineSel" onchange="updateTtsEngine(this.value)">
+            <option value="auto" ${eng === "auto" ? "selected" : ""}>⚡ 自动（优先 Edge 高清）</option>
+            <option value="edge" ${eng === "edge" ? "selected" : ""}>✨ 仅 Edge 高清语音</option>
+            <option value="system" ${eng === "system" ? "selected" : ""}>🔊 浏览器系统语音</option>
+          </select>
+        </div>
+        <div class="form-row" style="margin:0;">
           <label>🎙️ 朗读音色</label>
-          <select id="settingsTtsVoiceSel" ${supported ? "" : "disabled"} onchange="updateTtsVoice(this.value)">
+          <select id="settingsTtsVoiceSel" onchange="updateTtsVoice(this.value)">
             ${_buildTtsVoiceOptionsHtml()}
           </select>
         </div>
         <div class="form-row" style="margin:0;">
           <label>⏱️ 朗读语速：<strong id="settingsTtsRateVal">${rate.toFixed(2)}x</strong></label>
-          <input id="settingsTtsRate" type="range" min="0.7" max="1.6" step="0.05" value="${rate.toFixed(2)}" ${supported ? "" : "disabled"} oninput="updateTtsRate(this.value)" />
+          <input id="settingsTtsRate" type="range" min="0.7" max="1.6" step="0.05" value="${rate.toFixed(2)}" oninput="updateTtsRate(this.value)" />
         </div>
       </div>
       <label style="display:inline-flex;align-items:center;gap:7px;font-size:12.5px;margin-top:10px;color:var(--text-body);cursor:pointer;">
-        <input id="settingsTtsAuto" type="checkbox" ${TTS_PREFS.autoRead ? "checked" : ""} ${supported ? "" : "disabled"} onchange="updateTtsAutoRead(this.checked)" />
+        <input id="settingsTtsAuto" type="checkbox" ${TTS_PREFS.autoRead ? "checked" : ""} onchange="updateTtsAutoRead(this.checked)" />
         收到最新剧情回复后自动分句朗读
       </label>
     </div>

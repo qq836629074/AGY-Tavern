@@ -638,36 +638,35 @@
     });
   }
 
-  /* ── 4.5 Two-Step Chapter Transmigrate Setup Sheet (Matches Scenario Library) */
+  /* ── 4.5 Unified Two-Step Chapter Transmigrate Setup Form (Shared by AI Hub & Chapter End) */
 
-  async function openTransmigrateSetupSheet(overrideOpts) {
-    const ov = overrideOpts || {};
-    const ctx = await resolveCurrentBookContext();
-    if (!ctx || !ctx.book_id) {
-      showToast("请先打开一本小说再从本章穿团", 2600);
-      return;
-    }
-    const chIdx = ov.chapterIndex !== undefined && ov.chapterIndex !== null && !Number.isNaN(Number(ov.chapterIndex))
-      ? Math.max(0, Number(ov.chapterIndex))
+  function mountTransmigrateSetupForm(body, ctx, opts) {
+    const o = opts || {};
+    const chIdx = o.chIdx !== undefined && o.chIdx !== null && !Number.isNaN(Number(o.chIdx))
+      ? Math.max(0, Number(o.chIdx))
       : Math.max(0, Number(ctx.chapter_index || 0));
-    const chTitle = String(ov.chapterTitle || ctx.chapter_title || ("第 " + (chIdx + 1) + " 章"));
+    const chTitle = String(o.chTitle || ctx.chapter_title || ("第 " + (chIdx + 1) + " 章"));
     const isLocal = ctx.origin === "local";
 
-    openSheet("✨ 从本章一键穿团 · 开局调配", (body) => {
-      body.append(h("div", { cls: "entity-sub" }, "正在读取酒馆人设与文风预设…"));
+    clearEl(body);
+    body.append(h("div", { cls: "entity-sub" }, "正在读取酒馆人设、文风预设与世界书…"));
 
-      (async () => {
-        let state = {};
-        try { state = await apiGet("/api/live"); } catch (_) {}
-        if (!document.body.contains(body)) return;
-        clearEl(body);
+    (async () => {
+      let state = {};
+      try { state = await apiGet("/api/live"); } catch (_) {}
+      if (!document.body.contains(body)) return;
+      clearEl(body);
 
-        const personas = Array.isArray(state.personas) ? state.personas : [];
-        const presets = Array.isArray(state.presets) ? state.presets : [];
-        const cfg = state.config || {};
-        const defaultPresetId = (presets.find((p) => p.id === cfg.active_preset) ? cfg.active_preset : "")
-          || (presets.find((p) => p.id === "literary_immersion") ? "literary_immersion" : "")
-          || (presets[0] ? presets[0].id : "");
+      const personas = Array.isArray(state.personas) ? state.personas : [];
+      const presets = Array.isArray(state.presets) ? state.presets : [];
+      const lorebooks = Array.isArray(state.lorebooks) ? state.lorebooks : [];
+      const characters = Array.isArray(state.characters) ? state.characters : [];
+      const cfg = state.config || {};
+      const defaultPresetId = (presets.find((p) => p.id === cfg.active_preset) ? cfg.active_preset : "")
+        || (presets.find((p) => p.id === "literary_immersion") ? "literary_immersion" : "")
+        || (presets[0] ? presets[0].id : "");
+      const selectedLoreIds = new Set();
+      const selectedCastIds = new Set();
 
         let mode = "fast";
         let cacheStrategy = "fast"; // "fast" | "full" | "all_cached"
@@ -918,9 +917,55 @@
           targetSeg.append(b);
         });
 
+        const loreListWrap = lorebooks.length
+          ? h("div", { style: { display: "flex", flexWrap: "wrap", gap: "6px" } },
+              ...lorebooks.map((lb) => {
+                const lbId = String(lb.id || lb.name || "");
+                const chk = h("input", {
+                  type: "checkbox",
+                  on: {
+                    change: () => {
+                      if (chk.checked) selectedLoreIds.add(lbId);
+                      else selectedLoreIds.delete(lbId);
+                    },
+                  },
+                });
+                return h("label", { cls: "legado-switch-row", style: { padding: "4px 8px", border: "1px solid var(--border)", borderRadius: "8px", gap: "5px", fontSize: "12px" } },
+                  chk,
+                  h("span", null, lb.name || lbId)
+                );
+              })
+            )
+          : h("div", { cls: "entity-sub" }, "暂无可挂载的额外世界书（将自动启用本书设定）。");
+
+        const castListWrap = characters.length
+          ? h("div", { style: { display: "flex", flexWrap: "wrap", gap: "6px" } },
+              ...characters.slice(0, 24).map((ch) => {
+                const cId = String(ch.id || "");
+                const chk = h("input", {
+                  type: "checkbox",
+                  on: {
+                    change: () => {
+                      if (chk.checked) selectedCastIds.add(cId);
+                      else selectedCastIds.delete(cId);
+                    },
+                  },
+                });
+                return h("label", { cls: "legado-switch-row", style: { padding: "4px 8px", border: "1px solid var(--border)", borderRadius: "8px", gap: "5px", fontSize: "12px" } },
+                  chk,
+                  h("span", null, ch.name || cId)
+                );
+              })
+            )
+          : null;
+
         const advDetails = h("details", { style: { marginTop: "6px" } },
-          h("summary", { cls: "entity-sub", style: { cursor: "pointer", padding: "4px 0" } }, "⚙️ 进阶开局调配（时间 / 地点 / 骰子检定 / 额外指令）"),
+          h("summary", { cls: "entity-sub", style: { cursor: "pointer", padding: "4px 0" } }, "⚙️ 进阶开局调配（世界书 / 客串角色 / 时间地点 / 骰子 / 额外指令）"),
           h("div", { style: { display: "flex", flexDirection: "column", gap: "8px", marginTop: "6px" } },
+            h("div", { cls: "setting-label" }, "📚 额外挂载世界书（可选）"),
+            loreListWrap,
+            castListWrap ? h("div", { cls: "setting-label", style: { marginTop: "4px" } }, "🎭 客串同台角色卡（可选）") : null,
+            castListWrap,
             h("div", { cls: "legado-row-inline" }, timeInp, locInp),
             h("label", { cls: "field-label" }, "额外剧情/基调要求", extraInp),
             h("label", { cls: "legado-switch-row" }, h("span", null, "🎲 开启 TRPG 骰子检定系统"), diceChk)
@@ -980,6 +1025,8 @@
                     scenario_id: scId,
                     persona_id: personaId || null,
                     preset_id: presetId || null,
+                    lorebook_ids: selectedLoreIds.size ? Array.from(selectedLoreIds) : undefined,
+                    cast_ids: selectedCastIds.size ? Array.from(selectedCastIds) : undefined,
                     custom_opening: customOpening || null,
                     custom_time: customTime || null,
                     custom_location: customLocation || null,
@@ -995,6 +1042,8 @@
                     cache_strategy: effectiveStrategy,
                     persona_id: personaId || null,
                     preset_id: presetId || null,
+                    lorebook_ids: selectedLoreIds.size ? Array.from(selectedLoreIds) : undefined,
+                    cast_ids: selectedCastIds.size ? Array.from(selectedCastIds) : undefined,
                     player_role: playerRole,
                     butterfly_wish: butterflyWish,
                     custom_opening: customOpening || null,
@@ -1059,6 +1108,22 @@
         );
         body.append(...bodyNodes);
       })();
+  }
+
+  async function openTransmigrateSetupSheet(overrideOpts) {
+    const ov = overrideOpts || {};
+    const ctx = await resolveCurrentBookContext();
+    if (!ctx || !ctx.book_id) {
+      showToast("请先打开一本小说再从本章穿团", 2600);
+      return;
+    }
+    const chIdx = ov.chapterIndex !== undefined && ov.chapterIndex !== null && !Number.isNaN(Number(ov.chapterIndex))
+      ? Math.max(0, Number(ov.chapterIndex))
+      : Math.max(0, Number(ctx.chapter_index || 0));
+    const chTitle = String(ov.chapterTitle || ctx.chapter_title || ("第 " + (chIdx + 1) + " 章"));
+
+    openSheet("✨ 从本章一键穿团 · 开局调配", (body) => {
+      mountTransmigrateSetupForm(body, ctx, { chIdx, chTitle });
     }, "legado-sheet-wide");
   }
 
@@ -1099,93 +1164,12 @@
         );
 
         if (tab === "transmigrate") {
-          let mode = "fast";
-          let hubCacheStrategy = "fast";
-          const isOnlineHub = ctx.origin !== "local";
-          const protagInp = h("input", { cls: "field-input", type: "text", placeholder: "主角名（留空自动识别原著主角）" });
-          const wishInp = h("textarea", { cls: "legado-textarea", placeholder: "可选：输入你的蝴蝶效应愿望或穿越身份（例如：作为原著主角的青梅竹马登场，提前截胡机缘…）" });
-          const modeSeg = h("div", { cls: "seg-group" });
-          [{ id: "fast", label: "⚡ 极速直读穿书（推荐）" }, { id: "distill", label: "🧪 精细蒸馏模式" }].forEach((m) => {
-            const b = h("button", {
-              cls: "seg-btn" + (mode === m.id ? " active" : ""),
-              type: "button",
-              on: {
-                click: () => {
-                  mode = m.id;
-                  modeSeg.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
-                  b.classList.add("active");
-                },
-              },
-            }, m.label);
-            modeSeg.append(b);
+          const transWrap = h("div", { style: { display: "flex", flexDirection: "column", gap: "10px" } });
+          body.append(transWrap);
+          mountTransmigrateSetupForm(transWrap, ctx, {
+            chIdx: ctx.chapter_index,
+            chTitle: ctx.chapter_title,
           });
-          const cacheSeg = h("div", { cls: "seg-group" });
-          [
-            { id: "fast", label: "⚡ 快速窗口(默认)" },
-            { id: "all_cached", label: "💾 仅用已缓存" },
-          ].forEach((cs) => {
-            const b = h("button", {
-              cls: "seg-btn" + (hubCacheStrategy === cs.id ? " active" : ""),
-              type: "button",
-              on: {
-                click: () => {
-                  hubCacheStrategy = cs.id;
-                  cacheSeg.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
-                  b.classList.add("active");
-                },
-              },
-            }, cs.label);
-            cacheSeg.append(b);
-          });
-          const statusEl = h("div", { cls: "entity-sub" }, "从《" + ctx.book_name + "》当前进度（第 " + (ctx.chapter_index + 1) + " 章）一键生成互动剧场，严守零剧透窗口。");
-          const goBtn = h("button", {
-            cls: "btn-primary",
-            type: "button",
-            on: {
-              click: async () => {
-                goBtn.disabled = true;
-                goBtn.textContent = "正在构建穿书剧场…";
-                try {
-                  const res = await apiPost("/api/reader/transmigrate", {
-                    book_id: ctx.book_id,
-                    chapter_index: ctx.chapter_index,
-                    protagonist_name: protagInp.value.trim(),
-                    mode,
-                    cache_strategy: hubCacheStrategy,
-                    butterfly_wish: wishInp.value.trim(),
-                  });
-                  statusEl.textContent = "穿书剧场已生成！正在跳转…";
-                  showToast("🌀 穿书成功！即将进入互动剧场", 3000);
-                  const sid = res.session_id || (res.session && res.session.id) || "";
-                  closeSheet();
-                  if (sid) {
-                    try { await apiPost("/api/session/resume", { session_id: sid }); } catch (_) {}
-                    window.location.href = "/m?session=" + encodeURIComponent(sid);
-                  } else {
-                    window.location.href = "/m";
-                  }
-                } catch (err) {
-                  goBtn.disabled = false;
-                  goBtn.textContent = "🌀 立即穿书开局";
-                  statusEl.textContent = "穿书失败：" + err.message;
-                  showToast("穿书失败：" + err.message, 3400);
-                }
-              },
-            },
-          }, "🌀 立即穿书开局");
-
-          body.append(
-            h("div", { cls: "legado-card-box" },
-              h("div", { cls: "setting-label" }, "穿书引擎模式"),
-              modeSeg,
-              isOnlineHub ? h("div", { cls: "setting-label", style: { marginTop: "6px" } }, "书源章节缓存策略（完整三档请点章尾「一键穿团」）") : null,
-              isOnlineHub ? cacheSeg : null,
-              h("label", { cls: "field-label" }, "主角名（可选）", protagInp),
-              h("label", { cls: "field-label" }, "蝴蝶效应 / 穿越愿望（可选）", wishInp),
-              statusEl,
-              goBtn
-            )
-          );
           return;
         }
 

@@ -5,7 +5,7 @@
   const TAVERN_TTS_KEY = "agy_tavern_tts_v1";
   const RATES = [0.8, 1.0, 1.25, 1.5, 2.0];
   const TIMERS = [0, 15, 30, 60];
-  const ENGINES = ["edge", "system", "ext"];
+  const ENGINES = ["auto", "edge", "system", "ext"];
   const DEFAULT_EDGE_VOICE = "zh-CN-XiaoxiaoNeural";
   const SILENT_WAV_DATA_URI =
     "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
@@ -64,7 +64,7 @@
     open: false,
     playing: false,
     paused: false,
-    engine: "edge",
+    engine: "auto",
     edgeVoice: DEFAULT_EDGE_VOICE,
     edgeVoices: DEFAULT_EDGE_VOICES.slice(),
     edgeVoicesLoaded: false,
@@ -436,6 +436,21 @@
     return T.edgeVoicesPromise;
   }
 
+  function isSystemSpeechSupported() {
+    return Boolean(window.speechSynthesis && typeof window.SpeechSynthesisUtterance === "function");
+  }
+
+  function formatAudioPlayError(err) {
+    if (!err) return "音频播放失败";
+    const name = String(err.name || "");
+    const msg = String(err.message || err || "");
+    if (name === "NotAllowedError" || /notallowederror|user didn't interact|autoplay|gesture/i.test(msg)) {
+      return "浏览器拦截了音频自动播放，请再次点击播放按钮";
+    }
+    if (name === "NotSupportedError") return "当前浏览器不支持该音频格式";
+    return msg || "音频播放失败";
+  }
+
   function formatSpeechError(errName) {
     const code = String(errName || "").toLowerCase();
     if (code === "not-allowed" || code === "service-not-allowed") return "浏览器未授予系统语音权限";
@@ -510,6 +525,7 @@
   }
 
   function engineDisplayName(eng) {
+    if (eng === "auto") return "自动（优先 Edge 高清）";
     if (eng === "edge") return "内置 Edge 朗读（高清）";
     if (eng === "ext") return "扩展语音";
     return "系统朗读";
@@ -519,7 +535,7 @@
     if (!T.hooks || !T.hooks.openSheet) return;
     loadEdgeVoices().then(() => {
       const sheetBody = $("sheetBody");
-      if (sheetBody && sheetBody.dataset.ttsVoiceSheet === "1" && T.engine === "edge") {
+      if (sheetBody && sheetBody.dataset.ttsVoiceSheet === "1" && (T.engine === "auto" || T.engine === "edge")) {
         renderVoiceSheetBody(sheetBody);
       }
     });
@@ -542,9 +558,10 @@
     const tabs = mk("div", "tts-dock-pills");
     tabs.style.marginBottom = "10px";
     [
-      ["edge", "✨ Edge 高清"],
-      ["system", "🔊 系统朗读"],
-      ["ext", "🎙 扩展语音"],
+      ["auto", "⚡ 自动"],
+      ["edge", "✨ Edge"],
+      ["system", "🔊 系统"],
+      ["ext", "🎙 扩展"],
     ].forEach(([eng, label]) => {
       const btn = mk("button", "tts-pill" + (T.engine === eng ? " active" : ""), label);
       btn.type = "button";
@@ -553,7 +570,7 @@
         if (T.engine === eng) return;
         T.engine = eng;
         T.lastError = "";
-        if (eng === "edge") T.edgeFallbackNotified = false;
+        if (eng === "auto" || eng === "edge") T.edgeFallbackNotified = false;
         if (eng === "ext") T.extFallbackNotified = false;
         savePrefs();
         clearPrefetch();
@@ -567,9 +584,15 @@
 
     const list = mk("div", "toc-list");
 
-    if (T.engine === "edge") {
+    if (T.engine === "auto" || T.engine === "edge") {
       body.append(
-        mk("div", "entity-sub", "内置微软 Edge 神经网络高清朗读（无需手机本地语音包，接口异常时自动降级系统朗读）。")
+        mk(
+          "div",
+          "entity-sub",
+          T.engine === "auto"
+            ? "自动模式优先使用后端 Edge 神经网络高清音频流（手机端无需系统语音包）；仅在 Edge 不可用且浏览器支持系统语音时临时降级。"
+            : "强制使用后端微软 Edge 神经网络高清朗读（无需手机本地语音包，接口异常时会直接提示具体原因）。"
+        )
       );
       T.edgeVoices.forEach((v) => {
         const vName = v.name || v.short_name;
@@ -586,7 +609,7 @@
         pickBtn.addEventListener("click", () => {
           unlockAudioElement();
           T.edgeVoice = vName;
-          T.engine = "edge";
+          if (T.engine !== "auto" && T.engine !== "edge") T.engine = "auto";
           T.edgeFallbackNotified = false;
           T.lastError = "";
           savePrefs();
@@ -779,12 +802,12 @@
   }
 
   function ensurePrefetch(segIdx, token) {
-    if ((T.engine !== "edge" && T.engine !== "ext") || segIdx < 0 || segIdx >= T.segments.length) return;
-    const engine = T.engine;
-    const voice = engine === "edge" ? T.edgeVoice : "";
-    const rate = engine === "edge" ? T.rate : 1.0;
+    const backendEng = (T.engine === "auto" || T.engine === "edge") ? "edge" : (T.engine === "ext" ? "ext" : "");
+    if (!backendEng || segIdx < 0 || segIdx >= T.segments.length) return;
+    const voice = backendEng === "edge" ? T.edgeVoice : "";
+    const rate = backendEng === "edge" ? T.rate : 1.0;
     const existing = T.prefetch.get(segIdx);
-    if (existing && existing.engine === engine && existing.voice === voice && existing.rate === rate) return;
+    if (existing && existing.engine === backendEng && existing.voice === voice && existing.rate === rate) return;
     if (existing) {
       if (existing.ctrl) { try { existing.ctrl.abort(); } catch (_) {} }
       if (existing.blobUrl) { try { URL.revokeObjectURL(existing.blobUrl); } catch (_) {} }
@@ -793,8 +816,8 @@
 
     const seg = T.segments[segIdx];
     const ctrl = new AbortController();
-    const entry = { engine, voice, rate, blobUrl: "", ctrl, promise: null };
-    const fetcher = engine === "edge"
+    const entry = { engine: backendEng, voice, rate, blobUrl: "", ctrl, promise: null };
+    const fetcher = backendEng === "edge"
       ? fetchEdgeAudio(seg.text, token, ctrl.signal, voice)
       : fetchExtAudio(seg.text, token, ctrl.signal);
 
@@ -805,8 +828,11 @@
       })
       .catch((err) => {
         if (T.prefetch.get(segIdx) === entry) T.prefetch.delete(segIdx);
+        if (err && err.name === "AbortError") return "";
         throw err;
       });
+    // Prevent unhandledrejection when a prefetched segment is aborted or fails before being awaited
+    entry.promise.catch(() => {});
     T.prefetch.set(segIdx, entry);
   }
 
@@ -849,19 +875,53 @@
     safeSet("nexttrack", () => nextSegment());
   }
 
-  function fallbackToSystem(fromEngine, reason) {
-    T.engine = "system";
-    savePrefs();
-    clearPrefetch();
-    const isEdge = fromEngine === "edge";
-    const notified = isEdge ? T.edgeFallbackNotified : T.extFallbackNotified;
-    if (!notified) {
-      if (isEdge) T.edgeFallbackNotified = true;
-      else T.extFallbackNotified = true;
-      const prefix = isEdge ? "内置 Edge 朗读不可用" : "扩展语音不可用";
-      showMsg(prefix + "（" + reason + "），已自动切换系统朗读", 3800);
-    }
+  function stopWithError(msg, toastMs) {
+    T.token += 1;
+    T.playing = false;
+    T.paused = false;
+    T.lastError = String(msg || "朗读失败");
+    clearSpeechRefs();
+    clearHighlight();
+    updateMediaSession();
     renderDock();
+    showMsg("⚠️ " + T.lastError, toastMs || 5200);
+  }
+
+  function handleBlobEngineFailure(fromEngine, err, seg, token) {
+    if (token !== T.token || !T.playing) return;
+    const isAutoplayBlocked =
+      err && (err.name === "NotAllowedError" || /notallowederror|autoplay|user didn't interact/i.test(String(err.message || "")));
+    const reason = isAutoplayBlocked
+      ? formatAudioPlayError(err)
+      : ((err && err.message) ? String(err.message) : "服务不可用");
+    const label = fromEngine === "edge" ? "Edge 朗读" : "扩展语音";
+
+    // Autoplay blocked by mobile browser: never fall back to Web Speech; tell user clearly
+    if (isAutoplayBlocked) {
+      stopWithError(reason, 4800);
+      return;
+    }
+
+    // In "ext" mode, prefer falling back to Edge backend before giving up
+    if (fromEngine === "ext") {
+      showMsg("扩展语音不可用（" + reason + "），正在尝试内置 Edge 朗读…", 3000);
+      speakBlobEngine("edge", seg, token, { allowSystemFallback: true, prevReason: label + "失败：" + reason });
+      return;
+    }
+
+    // In "auto" mode only: fall back to system Web Speech ONLY when browser actually supports it
+    const canFallbackSystem = T.engine === "auto" && isSystemSpeechSupported();
+    if (canFallbackSystem) {
+      if (!T.edgeFallbackNotified) {
+        T.edgeFallbackNotified = true;
+        showMsg(label + "不可用（" + reason + "），已临时改用系统朗读", 4200);
+      }
+      speakSystem(seg, token, false, { fallbackReason: label + "失败（" + reason + "）" });
+      return;
+    }
+
+    // Strict "edge" mode OR mobile browser without Web Speech: report REAL backend error directly!
+    stopWithError(label + "失败：" + reason, 5500);
   }
 
   function onSegmentFinished(token) {
@@ -880,15 +940,13 @@
     }
   }
 
-  function speakSystem(seg, token, delayAfterCancel) {
-    if (!window.speechSynthesis || typeof window.SpeechSynthesisUtterance !== "function") {
-      T.playing = false;
-      T.paused = false;
-      T.lastError = "浏览器不支持系统朗读";
-      clearHighlight();
-      updateMediaSession();
-      renderDock();
-      showMsg("⚠️ 当前浏览器不支持系统语音朗读，可尝试切换「✨ Edge」", 4200);
+  function speakSystem(seg, token, delayAfterCancel, opts) {
+    const options = opts || {};
+    if (!isSystemSpeechSupported()) {
+      const msg = options.fallbackReason
+        ? options.fallbackReason
+        : "当前浏览器不支持系统语音朗读，请切换「⚡ 自动」或「✨ Edge」";
+      stopWithError(msg, 5200);
       return;
     }
 
@@ -928,34 +986,21 @@
 
         // Fatal engine/permission/voice error: STOP loop immediately instead of skipping chapter!
         const detail = formatSpeechError(errName);
-        T.token += 1;
-        T.playing = false;
-        T.paused = false;
-        T.lastError = detail;
-        clearSpeechRefs();
-        clearHighlight();
-        updateMediaSession();
-        renderDock();
-        const tip = "⚠️ " + detail + "，已停止朗读。建议点击底部切换「✨ Edge」高清朗读或检查手机系统 TTS 引擎";
-        if (T.hooks && typeof T.hooks.showToast === "function") {
-          T.hooks.showToast(tip, 5500);
-        } else {
-          try { window.alert(tip); } catch (_) {}
-        }
+        const combined = options.fallbackReason
+          ? (options.fallbackReason + "；" + detail)
+          : (detail + "，建议切换「⚡ 自动」或「✨ Edge」高清朗读");
+        stopWithError(combined, 5500);
       };
 
       try {
         window.speechSynthesis.speak(utt);
       } catch (err) {
         releaseUtt();
-        T.token += 1;
-        T.playing = false;
-        T.paused = false;
-        T.lastError = "系统朗读启动失败";
-        clearHighlight();
-        updateMediaSession();
-        renderDock();
-        showMsg("⚠️ 系统朗读启动失败：" + ((err && err.message) || "未知错误") + "，请切换「✨ Edge」", 4800);
+        const errText = (err && err.message) || "未知错误";
+        const combined = options.fallbackReason
+          ? (options.fallbackReason + "；系统朗读启动失败：" + errText)
+          : ("系统朗读启动失败：" + errText + "，请切换「⚡ 自动」或「✨ Edge」");
+        stopWithError(combined, 5200);
       }
     };
 
@@ -969,20 +1014,39 @@
     }
   }
 
-  async function speakBlobEngine(engine, seg, token) {
+  async function speakBlobEngine(engine, seg, token, opts) {
+    const options = opts || {};
     try {
       let entry = T.prefetch.get(T.idx);
       if (!entry || entry.engine !== engine) {
-        ensurePrefetch(T.idx, token);
-        entry = T.prefetch.get(T.idx);
+        if (engine === "edge" && (T.engine === "auto" || T.engine === "edge")) {
+          ensurePrefetch(T.idx, token);
+          entry = T.prefetch.get(T.idx);
+        } else if (engine === "ext" && T.engine === "ext") {
+          ensurePrefetch(T.idx, token);
+          entry = T.prefetch.get(T.idx);
+        } else {
+          entry = null;
+        }
       }
-      ensurePrefetch(T.idx + 1, token);
-      T.activeAbortCtrl = entry ? entry.ctrl : null;
+      if (T.engine === "auto" || T.engine === "edge" || T.engine === "ext") {
+        ensurePrefetch(T.idx + 1, token);
+      }
 
-      const blobUrl = entry ? await entry.promise : "";
-      if (entry && T.prefetch.get(T.idx) === entry) {
-        entry.blobUrl = "";
-        T.prefetch.delete(T.idx);
+      let blobUrl = "";
+      if (entry) {
+        T.activeAbortCtrl = entry.ctrl;
+        blobUrl = await entry.promise;
+        if (T.prefetch.get(T.idx) === entry) {
+          entry.blobUrl = "";
+          T.prefetch.delete(T.idx);
+        }
+      } else {
+        const ctrl = new AbortController();
+        T.activeAbortCtrl = ctrl;
+        blobUrl = engine === "edge"
+          ? await fetchEdgeAudio(seg.text, token, ctrl.signal, T.edgeVoice)
+          : await fetchExtAudio(seg.text, token, ctrl.signal);
       }
       if (token !== T.token || !T.playing) {
         if (blobUrl) { try { URL.revokeObjectURL(blobUrl); } catch (_) {} }
@@ -999,15 +1063,18 @@
         onError: () => {
           releaseActiveBlobUrl();
           if (token !== T.token || !T.playing) return;
-          fallbackToSystem(engine, "音频播放失败");
-          speakSystem(seg, token, false);
+          handleBlobEngineFailure(engine, new Error("音频解码或播放失败"), seg, token);
         },
       });
     } catch (err) {
       if (err && err.name === "AbortError") return;
       if (token !== T.token || !T.playing) return;
-      fallbackToSystem(engine, (err && err.message) || "服务不可用");
-      speakSystem(seg, token, false);
+      if (options.prevReason) {
+        const curMsg = formatAudioPlayError(err);
+        stopWithError(options.prevReason + "；Edge 朗读也失败：" + curMsg, 5500);
+        return;
+      }
+      handleBlobEngineFailure(engine, err, seg, token);
     }
   }
 
@@ -1036,8 +1103,10 @@
     updateMediaSession();
     renderDock();
 
-    if (T.engine === "edge" || T.engine === "ext") {
-      speakBlobEngine(T.engine, seg, token);
+    if (T.engine === "auto" || T.engine === "edge") {
+      speakBlobEngine("edge", seg, token);
+    } else if (T.engine === "ext") {
+      speakBlobEngine("ext", seg, token);
     } else {
       speakSystem(seg, token, didCancelSpeech);
     }
@@ -1084,7 +1153,7 @@
     const pos = RATES.indexOf(T.rate);
     T.rate = RATES[(pos + 1) % RATES.length];
     savePrefs();
-    if (T.engine === "edge") {
+    if (T.engine === "auto" || T.engine === "edge") {
       clearPrefetch();
       if (T.playing) {
         unlockAudioElement();
@@ -1134,7 +1203,7 @@
     const pos = ENGINES.indexOf(T.engine);
     T.engine = ENGINES[(pos + 1) % ENGINES.length];
     T.lastError = "";
-    if (T.engine === "edge") T.edgeFallbackNotified = false;
+    if (T.engine === "auto" || T.engine === "edge") T.edgeFallbackNotified = false;
     if (T.engine === "ext") T.extFallbackNotified = false;
     if (T.engine !== "system") unlockAudioElement();
     savePrefs();
@@ -1214,19 +1283,21 @@
     const timerText = remainMin > 0 ? ("⏰ " + remainMin + "分") : "⏰ 定时";
 
     let voiceLabel = "🗣️ 扩展音色";
-    if (T.engine === "edge") {
+    if (T.engine === "auto" || T.engine === "edge") {
       voiceLabel = "🗣️ " + shortEdgeVoiceName(T.edgeVoice);
     } else if (T.engine === "system") {
       voiceLabel = "🗣️ " + shortVoiceName(pickChineseVoice());
     }
 
-    const engineBadge = T.engine === "edge" ? "✨ Edge" : (T.engine === "ext" ? "🎙 扩展" : "🔊 系统");
+    const engineBadge =
+      T.engine === "auto" ? "⚡ 自动"
+        : (T.engine === "edge" ? "✨ Edge" : (T.engine === "ext" ? "🎙 扩展" : "🔊 系统"));
     const pillsRow = mk("div", "tts-dock-pills");
     pillsRow.append(
       mk("button", "tts-pill" + (T.engine !== "ext" ? " active" : ""), voiceLabel, openVoiceSheet, { type: "button", title: "选择朗读引擎与音色" }),
       mk("button", "tts-pill", "语速 " + T.rate + "x", cycleRate, { type: "button" }),
       mk("button", "tts-pill" + (remainMin > 0 ? " active" : ""), timerText, cycleSleepTimer, { type: "button" }),
-      mk("button", "tts-pill" + (T.engine !== "system" ? " active" : ""), engineBadge, toggleEngine, { type: "button", title: "切换 Edge 高清 / 系统朗读 / 扩展语音" })
+      mk("button", "tts-pill" + (T.engine !== "system" ? " active" : ""), engineBadge, toggleEngine, { type: "button", title: "切换 自动 / Edge 高清 / 系统朗读 / 扩展语音" })
     );
 
     dock.append(topRow, pillsRow);

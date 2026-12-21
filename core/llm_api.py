@@ -2047,13 +2047,20 @@ def build_prompt_inspection(
     tail_tok = _estimate_tokens_fast(tail_msg)
 
     triggered_lore: list[dict[str, Any]] = []
+    seen_lore_keys: set[str] = set()
     if isinstance(prep, dict):
-        for item in (prep.get("triggered_lore") or []):
+        for item in list(prep.get("triggered_lore") or []) + list(prep.get("static_lore") or []):
             if not isinstance(item, dict):
                 continue
+            comment = str(item.get("comment") or "未命名词条")
+            dedup_key = str(item.get("entry_key") or comment)
+            if dedup_key in seen_lore_keys or comment in seen_lore_keys:
+                continue
+            seen_lore_keys.add(dedup_key)
+            seen_lore_keys.add(comment)
             triggered_lore.append(
                 {
-                    "comment": str(item.get("comment") or "未命名词条"),
+                    "comment": comment,
                     "constant": bool(item.get("constant")),
                     "chars": len(str(item.get("content") or "")),
                     "est_tokens": _estimate_tokens_fast(str(item.get("content") or "")),

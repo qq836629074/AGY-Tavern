@@ -33,7 +33,7 @@
     streaming: false, abortCtrl: null, toastTimer: null, saveTimer: null, lastScrollY: 0, isComposing: false,
     prefs: {
       fontSize: 18, customFontSize: false, lineHeight: 1.75, fontFamily: "sans", moyu: false,
-      pageMode: "scroll", brightness: 100, eyeCare: false,
+      pageMode: "scroll", brightness: 100, eyeCare: false, hideStatusBar: false,
       lastDayTheme: "parchment", lastNightTheme: "midnight", tocOrder: "asc",
     },
   };
@@ -89,6 +89,7 @@
         S.prefs.pageMode = PAGE_MODES.some((m) => m.id === p.pageMode) ? p.pageMode : "scroll";
         S.prefs.brightness = clampNum(p.brightness, 35, 100, 100);
         S.prefs.eyeCare = Boolean(p.eyeCare);
+        S.prefs.hideStatusBar = Boolean(p.hideStatusBar);
         if (THEMES.some((t) => t.id === p.lastDayTheme && !t.night)) S.prefs.lastDayTheme = p.lastDayTheme;
         if (THEMES.some((t) => t.id === p.lastNightTheme && t.night)) S.prefs.lastNightTheme = p.lastNightTheme;
         S.prefs.tocOrder = p.tocOrder === "desc" ? "desc" : "asc";
@@ -112,8 +113,32 @@
     if (S.prefs.eyeCare) root.dataset.eyeCare = "1";
     else delete root.dataset.eyeCare;
     try { localStorage.setItem(PREFS_KEY, JSON.stringify(S.prefs)); } catch (_) {}
+    syncNativeSystemBars();
     if (window.ReaderPager && S.view === "novel") window.ReaderPager.relayoutPreserve();
   }
+
+  function syncNativeSystemBars() {
+    const themeId = getCurrentTheme();
+    const found = THEMES.find((x) => x.id === themeId) || THEMES[0];
+    const bgHex = found ? found.swatch : "#0c0e17";
+    const isLightBg = found ? !found.night : false;
+    const tcMeta = document.getElementById("themeColorMeta");
+    if (tcMeta) tcMeta.setAttribute("content", bgHex);
+    const bridge = window.AgyAndroid;
+    if (!bridge) return;
+    try {
+      if (typeof bridge.setSystemBarStyle === "function") {
+        bridge.setSystemBarStyle(bgHex, isLightBg);
+      }
+      if (typeof bridge.setImmersiveStatusBar === "function") {
+        const rv = $("readerView");
+        const inReading = Boolean(rv && !rv.classList.contains("hidden"));
+        const menuOpen = Boolean(S.menuVisible || window.__agyOnlineMenuVisible);
+        bridge.setImmersiveStatusBar(Boolean(S.prefs.hideStatusBar && inReading && !menuOpen));
+      }
+    } catch (_) {}
+  }
+  window.__agySyncNativeBars = syncNativeSystemBars;
 
   function isNightTheme(themeId) {
     const found = THEMES.find((t) => t.id === themeId);
@@ -139,6 +164,7 @@
       localStorage.setItem(THEME_KEY, themeId);
       localStorage.setItem(PREFS_KEY, JSON.stringify(S.prefs));
     } catch (_) {}
+    syncNativeSystemBars();
     if (S.view === "novel") renderReaderBottomBar();
   }
 
@@ -229,6 +255,8 @@
     setMenuVisible(false);
     $("shelfView").classList.remove("hidden");
     $("readerView").classList.add("hidden");
+    window.__agyOnlineMenuVisible = false;
+    syncNativeSystemBars();
     $("shelfImportBtn").classList.toggle("hidden", S.shelfTab !== "novels");
     syncApiBadge();
     document.querySelectorAll(".shelf-tab").forEach((b) => b.classList.toggle("active", b.dataset.shelfTab === S.shelfTab));
@@ -382,6 +410,7 @@
     S.menuVisible = Boolean(flag);
     if (!S.menuVisible) closeMorePopover();
     ["readerTopBar", "readerBottomBar"].forEach((id) => { $(id).classList.toggle("visible", S.menuVisible); $(id).setAttribute("aria-hidden", String(!S.menuVisible)); });
+    syncNativeSystemBars();
     if (S.menuVisible && S.view === "novel") renderReaderBottomBar();
   }
   function openSheet(title, renderFn, extraClass) {
@@ -657,6 +686,7 @@
       S.novel = data; S.view = "novel";
       closeSheet(); setMenuVisible(false);
       $("shelfView").classList.add("hidden"); $("readerView").classList.remove("hidden");
+      syncNativeSystemBars();
       $("theaterDock").classList.add("hidden");
       if (window.ReaderPrefetch) window.ReaderPrefetch.stopPoll();
       if ($("theaterPrefetchBar")) $("theaterPrefetchBar").classList.add("hidden");
@@ -895,6 +925,13 @@
 
   function openIsekaiSheet() {
     if (!S.novel) return;
+    if (window.ReaderToolsUI && typeof window.ReaderToolsUI.openTransmigrateSetupSheet === "function") {
+      window.ReaderToolsUI.openTransmigrateSetupSheet({
+        chapterIndex: Math.max(0, Number(S.novel.index || 1) - 1),
+        chapterTitle: S.novel.chapter_title || ("第 " + S.novel.index + " 章"),
+      });
+      return;
+    }
     const nv = S.novel;
     openSheet("✨ 从本章穿书开团", (body) => {
       const inp = h("input", { cls: "field-input", type: "text", maxLength: 40, placeholder: "留空则自动识别原著主角或默认人设", value: "" });
@@ -967,6 +1004,7 @@
     setMenuVisible(false);
     $("shelfView").classList.add("hidden");
     $("readerView").classList.remove("hidden");
+    syncNativeSystemBars();
     $("novelStatusStrip").classList.add("hidden");
     $("novelFooterNav").classList.add("hidden");
     $("theaterDock").classList.remove("hidden");
@@ -1257,6 +1295,15 @@
       const moyuBtn = h("button", { cls: "pill-opt" + (S.prefs.moyu ? " active" : ""), type: "button" }, S.prefs.moyu ? "已开启" : "已关闭");
       moyuBtn.addEventListener("click", () => { S.prefs.moyu = !S.prefs.moyu; applyPrefs(); moyuBtn.classList.toggle("active", S.prefs.moyu); moyuBtn.textContent = S.prefs.moyu ? "已开启" : "已关闭"; });
 
+      const hideBarBtn = h("button", { cls: "pill-opt" + (S.prefs.hideStatusBar ? " active" : ""), type: "button" }, S.prefs.hideStatusBar ? "已隐藏" : "随背景融色");
+      hideBarBtn.addEventListener("click", () => {
+        S.prefs.hideStatusBar = !S.prefs.hideStatusBar;
+        applyPrefs();
+        hideBarBtn.classList.toggle("active", S.prefs.hideStatusBar);
+        hideBarBtn.textContent = S.prefs.hideStatusBar ? "已隐藏" : "随背景融色";
+        showToast(S.prefs.hideStatusBar ? "已开启极简沉浸：隐藏系统状态栏（顶部下拉随时查看）" : "已恢复显示系统状态栏（自动融入背景色）", 2200);
+      });
+
       const rows = [
         h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "字号与字体（14px ~ 36px）"), h("div", { cls: "stepper-pill" }, minusBtn, fsVal, plusBtn), ffGroup),
         h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "行距（1.5 ~ 2.2）"), h("div", { cls: "range-row" }, lhRange, lhVal)),
@@ -1269,6 +1316,7 @@
       if (S.view === "novel") {
         rows.push(h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "翻页模式"), pmGroup));
       }
+      rows.push(h("div", { cls: "set-row-inline" }, h("div", { cls: "set-label" }, "📱 隐藏安卓状态栏（沉浸全屏）"), hideBarBtn));
       rows.push(h("div", { cls: "set-row-inline" }, h("div", { cls: "set-label" }, "🐟 纯文字摸鱼模式（隐藏插画）"), moyuBtn));
       body.append(...rows);
     });

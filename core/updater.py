@@ -16,6 +16,8 @@ import concurrent.futures
 from pathlib import Path
 from typing import Any, Sequence
 
+from .win_subproc import hidden_subprocess_kwargs
+
 APP_VERSION = "0.8.0"
 GITHUB_REPO = "qq836629074/AGY-Tavern"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
@@ -587,6 +589,7 @@ def _try_git_fast_forward(root: Path) -> dict[str, Any] | None:
             text=True,
             timeout=25,
             check=False,
+            **hidden_subprocess_kwargs(),
         )
         if proc.returncode == 0:
             return {

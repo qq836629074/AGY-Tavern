@@ -76,7 +76,7 @@ jobs:
                       continue
                   if rel.startswith(("data/voice_cache", "data/cg/", "data/sprites/", "data/agy_cli_sandbox/", "data/reader/", "data/reader_covers/", "data/workshop_cover_cache/", "data/.history/", "data/.cache/")):
                       continue
-                  if rel in ("data/config.json", "data/api_config.json", "data/ext_engines.json", "data/directives.json", "data/agy_cli_config.json", "data/agy_cli_cache.json", "data/reader_progress.json", "data/reader_bookshelf_meta.json"):
+                  if rel in ("data/config.json", "data/api_config.json", "data/ext_engines.json", "data/directives.json", "data/agy_cli_config.json", "data/agy_cli_cache.json", "data/companion_auth.json", "data/reader_progress.json", "data/reader_bookshelf_meta.json"):
                       continue
                   out = assets_dst / rel
                   out.parent.mkdir(parents=True, exist_ok=True)

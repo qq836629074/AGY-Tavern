@@ -246,7 +246,13 @@ class LegadoEngine:
                 webview_bridge=self.webview_bridge,
                 allow_fake_ip=self.allow_fake_ip,
             )
-            return {"body": res.text, "url": res.url, "headers": res.headers, "status": res.status}
+            return {
+                "body": res.text,
+                "url": res.url,
+                "headers": res.headers,
+                "status": res.status,
+                "cookies": getattr(res, "cookies", {}) or {},
+            }
 
         def _js_webview_fetcher(html_s: str = "", url: str = "", web_js: str = "") -> str:
             if not url or self.webview_bridge is None:
@@ -415,17 +421,34 @@ class LegadoEngine:
             name = er.get_string(rule.get("name", ""))
             if not name:
                 continue
+            author = er.get_string(rule.get("author", ""))
+            kind = er.get_string(rule.get("kind", ""))
+            intro = er.get_string(rule.get("intro", ""))
+            cover_url = er.get_string(rule.get("coverUrl", ""), is_url=True)
+            last_chapter = er.get_string(rule.get("lastChapter", ""))
+            word_count = er.get_string(rule.get("wordCount", ""))
+            er.book_ctx = {
+                "name": name,
+                "author": author,
+                "kind": kind,
+                "intro": intro,
+                "coverUrl": cover_url,
+                "lastChapter": last_chapter,
+                "wordCount": word_count,
+                "origin": source.get("bookSourceUrl", ""),
+                "originName": source.get("bookSourceName", ""),
+            }
             book_url = er.get_string(rule.get("bookUrl", ""), is_url=True)
             books.append(
                 {
                     "name": name,
-                    "author": er.get_string(rule.get("author", "")),
-                    "kind": er.get_string(rule.get("kind", "")),
-                    "intro": er.get_string(rule.get("intro", "")),
-                    "coverUrl": er.get_string(rule.get("coverUrl", ""), is_url=True),
-                    "lastChapter": er.get_string(rule.get("lastChapter", "")),
+                    "author": author,
+                    "kind": kind,
+                    "intro": intro,
+                    "coverUrl": cover_url,
+                    "lastChapter": last_chapter,
                     "bookUrl": book_url,
-                    "wordCount": er.get_string(rule.get("wordCount", "")),
+                    "wordCount": word_count,
                     "sourceUrl": source.get("bookSourceUrl", ""),
                     "sourceName": source.get("bookSourceName", ""),
                 }
@@ -533,62 +556,103 @@ class LegadoEngine:
         book_url: str,
         *,
         prefetched: Optional[FetchResult] = None,
+        book_ctx: Optional[Dict[str, Any]] = None,
+        timeout: float = 15.0,
     ) -> Dict[str, Any]:
         base_url = source.get("bookSourceUrl", "")
-        resp = prefetched if prefetched is not None else self._fetch(book_url, base_url=base_url, source=source)
+        resp = prefetched if prefetched is not None else self._fetch(book_url, base_url=base_url, source=source, timeout=timeout)
         final_url = resp.url or book_url
         rule = source.get("ruleBookInfo") or {}
         if isinstance(rule, str):
             rule = json.loads(rule)
-        content = apply_init_rule(resp.text, rule.get("init", ""), final_url, js_runtime=self.js_runtime, source_ctx=source)
-        ar = AnalyzeRule(content, final_url, js_runtime=self.js_runtime, source_ctx=source)
+        merged_ctx: Dict[str, Any] = dict(book_ctx or {})
+        merged_ctx.setdefault("bookUrl", final_url)
+        merged_ctx.setdefault("origin", source.get("bookSourceUrl", ""))
+        merged_ctx.setdefault("originName", source.get("bookSourceName", ""))
+        content = apply_init_rule(
+            resp.text, rule.get("init", ""), final_url, js_runtime=self.js_runtime, source_ctx=source, book_ctx=merged_ctx
+        )
+        ar = AnalyzeRule(content, final_url, js_runtime=self.js_runtime, source_ctx=source, book_ctx=merged_ctx)
+        name = ar.get_string(rule.get("name", "")) or str(merged_ctx.get("name") or "")
+        author = ar.get_string(rule.get("author", "")) or str(merged_ctx.get("author") or "")
+        kind = ar.get_string(rule.get("kind", "")) or str(merged_ctx.get("kind") or "")
+        intro = ar.get_string(rule.get("intro", "")) or str(merged_ctx.get("intro") or "")
+        cover_url = ar.get_string(rule.get("coverUrl", ""), is_url=True) or str(merged_ctx.get("coverUrl") or "")
+        last_chapter = ar.get_string(rule.get("lastChapter", "")) or str(merged_ctx.get("lastChapter") or "")
+        word_count = ar.get_string(rule.get("wordCount", "")) or str(merged_ctx.get("wordCount") or "")
+        ar.book_ctx = {
+            **merged_ctx,
+            "name": name,
+            "author": author,
+            "kind": kind,
+            "intro": intro,
+            "coverUrl": cover_url,
+            "lastChapter": last_chapter,
+            "wordCount": word_count,
+            "bookUrl": final_url,
+        }
         toc_url = ar.get_string(rule.get("tocUrl", ""), is_url=True) or final_url
         return {
-            "name": ar.get_string(rule.get("name", "")),
-            "author": ar.get_string(rule.get("author", "")),
-            "kind": ar.get_string(rule.get("kind", "")),
-            "intro": ar.get_string(rule.get("intro", "")),
-            "coverUrl": ar.get_string(rule.get("coverUrl", ""), is_url=True),
-            "lastChapter": ar.get_string(rule.get("lastChapter", "")),
+            "name": name,
+            "author": author,
+            "kind": kind,
+            "intro": intro,
+            "coverUrl": cover_url,
+            "lastChapter": last_chapter,
             "tocUrl": toc_url,
-            "wordCount": ar.get_string(rule.get("wordCount", "")),
+            "wordCount": word_count,
             "bookUrl": final_url,
             "sourceUrl": source.get("bookSourceUrl", ""),
             "sourceName": source.get("bookSourceName", ""),
         }
 
-    def get_toc(self, source: Dict[str, Any], toc_url: str, *, max_pages: int = 50) -> List[Dict[str, Any]]:
+    def get_toc(
+        self,
+        source: Dict[str, Any],
+        toc_url: str,
+        *,
+        book_ctx: Optional[Dict[str, Any]] = None,
+        max_pages: int = 50,
+        timeout: float = 15.0,
+    ) -> List[Dict[str, Any]]:
         rule = source.get("ruleToc") or {}
         if isinstance(rule, str):
             rule = json.loads(rule)
         base_url = source.get("bookSourceUrl", "")
         visited: Set[str] = set()
+        pending_urls: List[str] = [toc_url] if toc_url else []
         chapters: List[Dict[str, Any]] = []
-        current_url = toc_url
         pages = 0
+        ctx_map: Dict[str, Any] = dict(book_ctx or {})
+        ctx_map.setdefault("tocUrl", toc_url)
+        ctx_map.setdefault("origin", base_url)
+        ctx_map.setdefault("originName", source.get("bookSourceName", ""))
 
-        while current_url and current_url not in visited and pages < max_pages:
-            visited.add(current_url)
-            pages += 1
-            resp = self._fetch(current_url, base_url=base_url, source=source)
-            page_url = resp.url or current_url
+        def _parse_toc_page(target_url: str) -> tuple[List[Dict[str, Any]], List[str]]:
+            resp = self._fetch(target_url, base_url=base_url, source=source, timeout=timeout)
+            page_url = resp.url or target_url
             raw_text = resp.text
 
             pre_js = rule.get("preUpdateJs", "")
             if pre_js:
                 try:
                     raw_text = str(
-                        self.js_runtime.eval_js(pre_js, result=raw_text, base_url=page_url, source_ctx=source)
+                        self.js_runtime.eval_js(
+                            pre_js, result=raw_text, base_url=page_url, source_ctx=source, book_ctx=ctx_map
+                        )
                     )
                 except Exception:
                     pass
 
-            content = apply_init_rule(raw_text, rule.get("init", ""), page_url, js_runtime=self.js_runtime, source_ctx=source)
-            ar = AnalyzeRule(content, page_url, js_runtime=self.js_runtime, source_ctx=source)
+            content = apply_init_rule(
+                raw_text, rule.get("init", ""), page_url, js_runtime=self.js_runtime, source_ctx=source, book_ctx=ctx_map
+            )
+            ar = AnalyzeRule(content, page_url, js_runtime=self.js_runtime, source_ctx=source, book_ctx=ctx_map)
             list_rule = rule.get("chapterList", "")
             elements = ar.get_elements(list_rule) if list_rule else []
+            page_chs: List[Dict[str, Any]] = []
             for el in elements:
-                er = AnalyzeRule(el, page_url, js_runtime=self.js_runtime, source_ctx=source)
+                er = AnalyzeRule(el, page_url, js_runtime=self.js_runtime, source_ctx=source, book_ctx=ctx_map)
                 title = er.get_string(rule.get("chapterName", ""))
                 if not title:
                     continue
@@ -600,11 +664,13 @@ class LegadoEngine:
                 if format_js:
                     try:
                         title = str(
-                            self.js_runtime.eval_js(format_js, result=title, base_url=page_url, source_ctx=source)
+                            self.js_runtime.eval_js(
+                                format_js, result=title, base_url=page_url, source_ctx=source, book_ctx=ctx_map
+                            )
                         )
                     except Exception:
                         pass
-                chapters.append(
+                page_chs.append(
                     {
                         "title": title,
                         "url": ch_url,
@@ -612,15 +678,47 @@ class LegadoEngine:
                         "update_time": update_time,
                     }
                 )
-
             next_rule = rule.get("nextTocUrl", "")
-            if not next_rule:
+            next_urls = ar.get_string_list(next_rule, is_url=True) if next_rule else []
+            return page_chs, next_urls
+
+        while pending_urls and pages < max_pages:
+            # When nextTocUrl yielded multiple page URLs (e.g. index_1..index_25),
+            # fetch them in parallel batches of up to 6 while preserving exact page order!
+            remaining_budget = max_pages - pages
+            batch: List[str] = []
+            while pending_urls and len(batch) < min(6, remaining_budget):
+                cand_u = pending_urls.pop(0)
+                if cand_u and cand_u not in visited:
+                    visited.add(cand_u)
+                    batch.append(cand_u)
+            if not batch:
                 break
-            next_url = ar.get_string(next_rule, is_url=True)
-            if next_url and next_url not in visited:
-                current_url = next_url
+            pages += len(batch)
+            if len(batch) == 1:
+                page_chs, next_urls = _parse_toc_page(batch[0])
+                chapters.extend(page_chs)
+                for nu in next_urls:
+                    if nu and nu not in visited and nu not in pending_urls:
+                        pending_urls.append(nu)
             else:
-                break
+                batch_results: List[Optional[tuple[List[Dict[str, Any]], List[str]]]] = [None] * len(batch)
+                with ThreadPoolExecutor(max_workers=min(6, len(batch))) as toc_pool:
+                    fmap = {toc_pool.submit(_parse_toc_page, u): i for i, u in enumerate(batch)}
+                    for fut in as_completed(fmap):
+                        idx_b = fmap[fut]
+                        try:
+                            batch_results[idx_b] = fut.result()
+                        except Exception:
+                            batch_results[idx_b] = ([], [])
+                for res_item in batch_results:
+                    if not res_item:
+                        continue
+                    page_chs, next_urls = res_item
+                    chapters.extend(page_chs)
+                    for nu in next_urls:
+                        if nu and nu not in visited and nu not in pending_urls:
+                            pending_urls.append(nu)
         return chapters
 
     def get_chapter_content(
@@ -713,6 +811,7 @@ class LegadoEngine:
         checked = 0
         hit_sources: List[str] = []
         failed_sources: List[str] = []
+        error_sources: List[str] = []
         timed_out_sources: List[str] = []
         overall_timed_out = False
         completed_urls: set[str] = set()
@@ -753,10 +852,12 @@ class LegadoEngine:
                     except (FuturesTimeoutError, TimeoutError):
                         if s_url:
                             timed_out_sources.append(s_url)
+                            error_sources.append(s_url)
                         continue
                     except Exception:
                         if s_url:
                             failed_sources.append(s_url)
+                            error_sources.append(s_url)
                         continue
                     if results:
                         if s_url:
@@ -809,6 +910,7 @@ class LegadoEngine:
             stats_out["checked"] = checked
             stats_out["hit_sources"] = hit_sources
             stats_out["failed_sources"] = failed_sources
+            stats_out["error_sources"] = error_sources
             stats_out["timed_out_sources"] = timed_out_sources
             stats_out["timed_out"] = overall_timed_out
         return list(aggregated.values())

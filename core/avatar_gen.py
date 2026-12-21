@@ -27,6 +27,7 @@ from .models import PNG_SIGNATURE, safe_id_path, slugify
 
 if TYPE_CHECKING:
     from .session import TavernStore
+from .win_subproc import hidden_subprocess_kwargs
 
 MAX_AVATAR_BYTES = 8 * 1024 * 1024
 MAX_GENERATED_DOWNLOAD_BYTES = 15 * 1024 * 1024
@@ -214,11 +215,12 @@ def _convert_image_to_square_png_windows(src_path: Path, size: int = 512) -> byt
         env["AGY_SRC_IMG"] = str(src_path.resolve())
         env["AGY_DST_PNG"] = str(tmp_out.resolve())
         proc = subprocess.run(
-            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+            ["powershell", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script],
             env=env,
             capture_output=True,
             timeout=20,
             check=False,
+            **hidden_subprocess_kwargs(),
         )
         if proc.returncode == 0 and tmp_out.exists():
             data = tmp_out.read_bytes()

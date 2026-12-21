@@ -1136,9 +1136,9 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         if not keyword:
             return _send_json(handler, {"ok": False, "error": "missing keyword"}, status=400)
         page = max(1, _parse_int(body.get("page"), 1))
-        max_workers = max(1, min(32, _parse_int(body.get("max_workers"), 24)))
-        timeout_sec = max(2.0, min(60.0, _parse_float(body.get("timeout_sec"), 10.0)))
-        per_source_timeout = max(2.0, min(15.0, _parse_float(body.get("per_source_timeout"), 4.5)))
+        max_workers = max(1, min(40, _parse_int(body.get("max_workers"), 28)))
+        timeout_sec = max(2.0, min(60.0, _parse_float(body.get("timeout_sec"), 8.0)))
+        per_source_timeout = max(2.0, min(15.0, _parse_float(body.get("per_source_timeout"), 3.8)))
         max_sources = max(1, min(500, _parse_int(body.get("max_sources"), 80)))
         source_offset = max(0, _parse_int(body.get("source_offset"), 0))
         group_filter = str(body.get("group") or "").strip()
@@ -1223,7 +1223,8 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                     )
                 )
 
-        # Auto-boost weight of live sources that returned valid hits so subsequent searches hit fast!
+        # Auto-boost weight of live sources that returned valid hits and gently demote
+        # broken/errored sources so subsequent searches hit fast live sources in Batch 1!
         if exact_key:
             hit_urls = list(dict.fromkeys(
                 str(it.get("origin") or it.get("source_url") or "").strip()
@@ -1232,13 +1233,22 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             ))
         else:
             hit_urls = list(dict.fromkeys(u for u in (search_stats.get("hit_sources") or []) if u))
-        if hit_urls:
+        err_urls = list(dict.fromkeys(
+            u for u in (search_stats.get("error_sources") or [])
+            if u and u not in hit_urls
+        ))
+        if hit_urls or err_urls:
             try:
                 ts = now_ms()
                 with db.transaction() as conn:
                     for u in hit_urls:
                         conn.execute(
                             "UPDATE book_sources SET weight = MIN(200, MAX(weight, 100) + 10), updated_at = ? WHERE source_url = ?",
+                            (ts, u),
+                        )
+                    for u in err_urls:
+                        conn.execute(
+                            "UPDATE book_sources SET weight = MAX(-50, weight - 5), updated_at = ? WHERE source_url = ?",
                             (ts, u),
                         )
             except Exception:
@@ -1294,7 +1304,7 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             chapters: list[dict[str, Any]] = []
             if fetch_toc:
                 toc_url = str((info or {}).get("toc_url") or (info or {}).get("tocUrl") or book_url)
-                chapters = engine.get_toc(src, toc_url, max_pages=50)
+                chapters = engine.get_toc(src, toc_url, book_ctx=info, max_pages=50)
         except SSRFError as exc:
             return _send_json(handler, {"ok": False, "error": str(exc)}, status=403)
         except NetworkFetchError as exc:
@@ -1338,8 +1348,39 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         src = _row_to_source_obj(src_row)
 
         engine = LegadoEngine(db=db)
+        sw_book_ctx: dict[str, Any] = {
+            "name": str(book.get("name") or ""),
+            "author": str(book.get("author") or ""),
+            "kind": str(body.get("target_kind") or book.get("kind") or ""),
+            "bookUrl": target_book_url,
+            "tocUrl": target_toc_url,
+            "origin": target_source_url,
+            "originName": str(src.get("bookSourceName") or src_row.get("source_name") or ""),
+        }
         try:
-            target_chapters = engine.get_toc(src, target_toc_url, max_pages=50)
+            # Resolve actual toc_url & book_ctx (e.g. book.kind) via get_book_info when switching from search results
+            raw_rule_info = src.get("ruleBookInfo") or {}
+            if isinstance(raw_rule_info, str):
+                try:
+                    raw_rule_info = json.loads(raw_rule_info)
+                except Exception:
+                    raw_rule_info = {}
+            should_resolve_info = (not body.get("target_toc_url")) or (target_toc_url == target_book_url) or bool(
+                isinstance(raw_rule_info, dict) and str(raw_rule_info.get("tocUrl") or "").strip()
+            )
+            if should_resolve_info:
+                try:
+                    sw_info = engine.get_book_info(src, target_book_url, book_ctx=sw_book_ctx)
+                    if isinstance(sw_info, dict):
+                        if sw_info.get("kind"):
+                            sw_book_ctx["kind"] = str(sw_info["kind"])
+                        resolved_tu = str(sw_info.get("tocUrl") or sw_info.get("toc_url") or "").strip()
+                        if resolved_tu:
+                            target_toc_url = resolved_tu
+                            sw_book_ctx["tocUrl"] = resolved_tu
+                except Exception:
+                    pass
+            target_chapters = engine.get_toc(src, target_toc_url, book_ctx=sw_book_ctx, max_pages=50)
         except SSRFError as exc:
             return _send_json(handler, {"ok": False, "error": str(exc)}, status=403)
         except NetworkFetchError as exc:
@@ -1403,6 +1444,7 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                     "origin": target_source_url,
                     "origin_name": str(src.get("bookSourceName") or src_row.get("source_name") or ""),
                     "book_url": target_book_url,
+                    "kind": str(sw_book_ctx.get("kind") or book.get("kind") or ""),
                     "total_chapters": len(target_chapters),
                     "latest_chapter_title": str(target_chapters[-1].get("title") or "") if target_chapters else "",
                     "dur_chapter_index": matched_index,

@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content" />
+  <meta name="theme-color" content="#0c0e17" id="themeColorMeta" />
   <title>AGY-Tavern · 极简阅读与互动剧场</title>
   <link rel="icon" type="image/x-icon" href="/favicon.ico?v=3" />
   <script>
@@ -10,6 +11,13 @@
       try {
         var t = localStorage.getItem("agy_tavern_theme_v1");
         if (t && t !== "midnight") document.documentElement.dataset.theme = t;
+        var bgMap = { midnight: ["#0c0e17", false], dusk: ["#1c1f2b", false], parchment: ["#f3ede0", true], daylight: ["#f2f5fb", true], matcha: ["#e8f0e7", true] };
+        var barInfo = bgMap[t || "midnight"] || bgMap.midnight;
+        var tcMeta = document.getElementById("themeColorMeta");
+        if (tcMeta) tcMeta.setAttribute("content", barInfo[0]);
+        if (window.AgyAndroid && typeof window.AgyAndroid.setSystemBarStyle === "function") {
+          window.AgyAndroid.setSystemBarStyle(barInfo[0], barInfo[1]);
+        }
         var raw = localStorage.getItem("agy_reader_prefs_v1");
         if (raw) {
           var p = JSON.parse(raw);
@@ -152,11 +160,11 @@
   <div id="readerToast" class="reader-toast hidden" role="status" aria-live="polite"></div>
 
   <script src="/reader_pager.js?v=2"></script>
-  <script src="/reader_tts.js?v=2"></script>
+  <script src="/reader_tts.js?v=3"></script>
   <script src="/reader_api.js?v=5"></script>
   <script src="/task_resume.js?v=1"></script>
-  <script src="/reader_tools_ui.js?v=8"></script>
-  <script src="/reader.js?v=13"></script>
-  <script src="/reader_legado.js?v=14"></script>
+  <script src="/reader_tools_ui.js?v=9"></script>
+  <script src="/reader.js?v=15"></script>
+  <script src="/reader_legado.js?v=17"></script>
 </body>
 </html>

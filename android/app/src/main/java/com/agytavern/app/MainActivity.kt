@@ -8,6 +8,7 @@ import android.app.Activity
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -21,6 +22,7 @@ import android.provider.MediaStore
 import android.util.Base64
 import android.view.Gravity
 import android.view.View
+import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.view.animation.DecelerateInterpolator
 import android.webkit.CookieManager
@@ -60,6 +62,7 @@ import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
     private lateinit var splashContainer: FrameLayout
     private lateinit var splashLogoView: ImageView
@@ -75,6 +78,9 @@ class MainActivity : AppCompatActivity() {
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var lastBackPressAt: Long = 0L
     @Volatile private var isVnFullscreen: Boolean = false
+    @Volatile private var isImmersiveStatusBar: Boolean = false
+    @Volatile private var currentSystemBarBgColor: Int = 0xFF0E1018.toInt()
+    @Volatile private var currentSystemBarIsLight: Boolean = false
     @Volatile private var hasInitialLoaded: Boolean = false
     @Volatile private var isEngineStarted: Boolean = false
     @Volatile private var isRecoveringService: Boolean = false
@@ -196,9 +202,17 @@ class MainActivity : AppCompatActivity() {
         }
         super.onCreate(savedInstanceState)
 
-        val root = FrameLayout(this).apply {
-            setBackgroundColor(0xFF0E1018.toInt())
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
+
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(currentSystemBarBgColor)
+        }
+        rootContainer = root
 
         webView = WebView(this).apply {
             setBackgroundColor(0xFF0E1018.toInt())
@@ -237,6 +251,7 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
+                    flushCookiesSafely()
                     if (url.isNullOrBlank() || url == "about:blank") return
                     scheduleSplashExitIfNeeded()
                 }
@@ -332,7 +347,7 @@ class MainActivity : AppCompatActivity() {
             )
         )
         setContentView(root)
-        WindowInsetsControllerCompat(window, root).isAppearanceLightStatusBars = false
+        applySystemBarStyle(currentSystemBarBgColor, currentSystemBarIsLight)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -628,8 +643,34 @@ class MainActivity : AppCompatActivity() {
             .start()
     }
 
+    override fun onPause() {
+        flushCookiesSafely()
+        super.onPause()
+    }
+
+    override fun onStop() {
+        flushCookiesSafely()
+        super.onStop()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) {
+            applySystemBarStyle(currentSystemBarBgColor, currentSystemBarIsLight)
+            if (isVnFullscreen) {
+                applyFullscreenLandscape(true)
+            } else if (isImmersiveStatusBar) {
+                applyImmersiveStatusBar(true)
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        applySystemBarStyle(currentSystemBarBgColor, currentSystemBarIsLight)
+        if (!isVnFullscreen && isImmersiveStatusBar) {
+            applyImmersiveStatusBar(true)
+        }
         if (hasInitialLoaded && !pendingModeSwitchSplash && splashContainer.visibility == View.VISIBLE && !isSplashExiting) {
             stopSplashAnimations()
             splashContainer.visibility = View.GONE
@@ -755,6 +796,25 @@ class MainActivity : AppCompatActivity() {
         fun setFullscreenLandscape(enabled: Boolean) {
             mainHandler.post {
                 applyFullscreenLandscape(enabled)
+            }
+        }
+
+        @JavascriptInterface
+        fun setSystemBarStyle(bgHex: String, isLightBg: Boolean) {
+            val parsed = try {
+                Color.parseColor(bgHex.trim())
+            } catch (_: Exception) {
+                return
+            }
+            mainHandler.post {
+                applySystemBarStyle(parsed, isLightBg)
+            }
+        }
+
+        @JavascriptInterface
+        fun setImmersiveStatusBar(hidden: Boolean) {
+            mainHandler.post {
+                applyImmersiveStatusBar(hidden)
             }
         }
 
@@ -1043,6 +1103,54 @@ class MainActivity : AppCompatActivity() {
         return File(dir, "${stem}_${System.currentTimeMillis()}$ext")
     }
 
+    private fun flushCookiesSafely() {
+        try {
+            CookieManager.getInstance().flush()
+        } catch (_: Exception) {
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun applySystemBarStyle(bgColor: Int, isLightBg: Boolean) {
+        currentSystemBarBgColor = bgColor
+        currentSystemBarIsLight = isLightBg
+        try {
+            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
+            window.statusBarColor = bgColor
+            window.navigationBarColor = bgColor
+        } catch (_: Exception) {
+        }
+        if (::rootContainer.isInitialized) {
+            rootContainer.setBackgroundColor(bgColor)
+        }
+        if (::webView.isInitialized) {
+            webView.setBackgroundColor(bgColor)
+        }
+        try {
+            val targetView = if (::rootContainer.isInitialized) rootContainer else window.decorView
+            val controller = WindowCompat.getInsetsController(window, targetView)
+            controller.isAppearanceLightStatusBars = isLightBg
+            controller.isAppearanceLightNavigationBars = isLightBg
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun applyImmersiveStatusBar(hidden: Boolean) {
+        isImmersiveStatusBar = hidden
+        if (isVnFullscreen) return
+        try {
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            if (hidden) {
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.statusBars())
+            } else {
+                controller.show(WindowInsetsCompat.Type.statusBars())
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     private fun applyFullscreenLandscape(enabled: Boolean) {
         isVnFullscreen = enabled
         requestedOrientation = if (enabled) {
@@ -1056,7 +1164,14 @@ class MainActivity : AppCompatActivity() {
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
         } else {
-            controller.show(WindowInsetsCompat.Type.systemBars())
+            controller.show(WindowInsetsCompat.Type.navigationBars())
+            if (isImmersiveStatusBar) {
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.statusBars())
+            } else {
+                controller.show(WindowInsetsCompat.Type.statusBars())
+            }
         }
     }
 

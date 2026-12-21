@@ -758,6 +758,323 @@ class TestV080TwentyOneFixes(unittest.TestCase):
         self.assertIn("max_tokens", msg)
         self.assertIn("LENGTH", msg)
 
+    def test_22_all_windows_subprocesses_hide_console_window(self) -> None:
+        import os
+        import subprocess
+        from core.win_subproc import hidden_subprocess_kwargs
+
+        kw = hidden_subprocess_kwargs()
+        if os.name == "nt":
+            self.assertEqual(kw.get("creationflags"), getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+            self.assertIn("startupinfo", kw)
+            self.assertEqual(kw["startupinfo"].wShowWindow, getattr(subprocess, "SW_HIDE", 0))
+
+        # Static audit: every production subprocess.run / subprocess.Popen must pass hidden_subprocess_kwargs()
+        for rel in (
+            "core/agy_cli.py",
+            "core/avatar_gen.py",
+            "core/legado_js_runtime.py",
+            "core/legado_webview_bridge.py",
+            "core/updater.py",
+        ):
+            src = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertIn("hidden_subprocess_kwargs()", src, f"{rel} missing hidden_subprocess_kwargs()")
+            if rel == "core/legado_js_runtime.py":
+                self.assertIn("windowsHide: true", src)
+
+    def test_23_preload_all_lore_inherit_and_footer_display(self) -> None:
+        from core.session import TavernStore
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store = TavernStore(root)
+
+            lb = {
+                "id": "lb_preload_test",
+                "name": "全量预载测试世界书",
+                "entries": [
+                    {
+                        "uid": "const_1",
+                        "comment": "常驻世界观",
+                        "keys": [],
+                        "content": "这是常驻世界观设定。",
+                        "constant": True,
+                        "enabled": True,
+                        "order": 100,
+                    },
+                    {
+                        "uid": "kw_big_1",
+                        "comment": "超大百科词条一",
+                        "keys": ["绝不会输入的关键词甲"],
+                        "content": "甲" * 20000,
+                        "constant": False,
+                        "enabled": True,
+                        "order": 90,
+                    },
+                    {
+                        "uid": "kw_big_2",
+                        "comment": "超大百科词条二",
+                        "keys": ["绝不会输入的关键词乙"],
+                        "content": "乙" * 20000,
+                        "constant": False,
+                        "enabled": True,
+                        "order": 80,
+                    },
+                ],
+            }
+            (store.lore_dir / "lb_preload_test.json").write_text(
+                json.dumps(lb, ensure_ascii=False), encoding="utf-8"
+            )
+
+            # Global preload_all_lore = True, session explicitly stores None (inherit global)
+            cfg = store.get_config()
+            cfg["preload_all_lore"] = True
+            store.save_config(cfg)
+
+            (store.chars_dir / "char_pl.json").write_text(
+                json.dumps(
+                    {
+                        "id": "char_pl",
+                        "name": "预载测试角色",
+                        "description": "测试角色设定",
+                        "personality": "开朗可靠",
+                        "scenario": "",
+                        "first_mes": "你好！",
+                        "mes_example": "",
+                        "system_prompt": "",
+                        "post_history_instructions": "",
+                        "creator_notes": "",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            sess = store.start_session(
+                char_id="char_pl",
+                lorebook_ids=["lb_preload_test"],
+                session_id="sess_pl_none",
+            )
+            sess["preload_all_lore"] = None
+            store.save_session(sess)
+
+            prep = store.prepare_turn("今天天气真好，我们随便聊聊。", session_id=sess["id"])
+            self.assertTrue(prep.get("preload_all_lore"))
+            static_names = [e["comment"] for e in prep.get("static_lore") or []]
+            # 40,000+ chars must both fit inside STATIC_LORE_CHAR_BUDGET=64000
+            self.assertIn("常驻世界观", static_names)
+            self.assertIn("超大百科词条一", static_names)
+            self.assertIn("超大百科词条二", static_names)
+
+            # commit_turn must merge preloaded static_lore comments into triggered_lore without duplicates
+            res = store.commit_turn(
+                user_input="今天天气真好，我们随便聊聊。",
+                assistant_reply="嗯，微风吹过广场。",
+                session_id=sess["id"],
+                prep=prep,
+            )
+            trig = res.get("triggered_lore") or []
+            self.assertIn("常驻世界观", trig)
+            self.assertIn("超大百科词条一", trig)
+            self.assertIn("超大百科词条二", trig)
+            self.assertEqual(len(trig), len(set(trig)))
+
+            saved = store.get_session(sess["id"])
+            head_node = saved["nodes"][saved["branches"][saved["active_branch"]]]
+            self.assertEqual(head_node.get("triggered_lore"), trig)
+
+            # Session explicit False must still override global True
+            saved["preload_all_lore"] = False
+            store.save_session(saved)
+            prep_false = store.prepare_turn("普通闲聊", session_id=sess["id"])
+            self.assertFalse(prep_false.get("preload_all_lore"))
+            static_false = [e["comment"] for e in prep_false.get("static_lore") or []]
+            self.assertIn("常驻世界观", static_false)
+            self.assertNotIn("超大百科词条一", static_false)
+
+            # direct_read_mode must always force preload_all_lore=False even when session/global is True
+            saved["preload_all_lore"] = True
+            saved["scenario"] = {"id": "sc_dr", "name": "直读测试", "direct_read_mode": True, "acts": []}
+            store.save_session(saved)
+            prep_dr = store.prepare_turn("直读闲聊", session_id=sess["id"])
+            self.assertFalse(prep_dr.get("preload_all_lore"))
+            static_dr = [e["comment"] for e in prep_dr.get("static_lore") or []]
+            self.assertNotIn("超大百科词条一", static_dr)
+
+    def test_24_temp_online_read_never_pollutes_shelf_and_promotes_cleanly(self) -> None:
+        from routes import reader_shelf
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            root = Path(td)
+            db = ReaderDB(root)
+            try:
+                handler = _DummyHandler(root)
+                # 1) Add temporary online-read book -> must NOT appear on GET /api/reader/shelf
+                reader_shelf._handle_post_shelf_add(
+                    handler,
+                    db,
+                    {
+                        "name": "在线阅读临时测试书",
+                        "author": "测试作者",
+                        "origin": "https://src1.example.com",
+                        "origin_name": "测试源1",
+                        "book_url": "https://src1.example.com/book/1",
+                        "fetch_toc": False,
+                        "temp_online": True,
+                    },
+                )
+                self.assertEqual(handler.status, 200)
+                self.assertTrue(handler.payload.get("ok"))
+                self.assertTrue(handler.payload.get("temp_online"))
+                bid = handler.payload["book"]["book_id"]
+
+                reader_shelf._handle_get_shelf(handler, db, {})
+                self.assertEqual(handler.status, 200)
+                self.assertEqual(handler.payload["books"], [])
+
+                # 2) Promote to real shelf via shelf/update -> now appears on GET /api/reader/shelf
+                reader_shelf._handle_post_shelf_update(
+                    handler,
+                    db,
+                    {"book_id": bid, "promote_to_shelf": True},
+                )
+                self.assertEqual(handler.status, 200)
+                reader_shelf._handle_get_shelf(handler, db, {})
+                self.assertEqual(len(handler.payload["books"]), 1)
+                self.assertEqual(handler.payload["books"][0]["book_id"], bid)
+
+                # 3) Re-calling shelf/add with temp_online=True on a real shelf book must NEVER hide it
+                reader_shelf._handle_post_shelf_add(
+                    handler,
+                    db,
+                    {
+                        "name": "在线阅读临时测试书",
+                        "origin": "https://src1.example.com",
+                        "book_url": "https://src1.example.com/book/1",
+                        "fetch_toc": False,
+                        "temp_online": True,
+                    },
+                )
+                self.assertFalse(handler.payload.get("temp_online"))
+                reader_shelf._handle_get_shelf(handler, db, {})
+                self.assertEqual(len(handler.payload["books"]), 1)
+
+                # 4) Frontend contract: renamed from 试读 to 在线阅读 and uses temp_online + fallback
+                js_src = (ROOT / "web" / "reader_legado.js").read_text(encoding="utf-8")
+                self.assertNotIn("试读", js_src)
+                self.assertIn("在线阅读", js_src)
+                self.assertIn("startOnlineReadWithFallback", js_src)
+                self.assertIn("temp_online: true", js_src)
+            finally:
+                db.close_thread_connection()
+
+    def test_25_legado_toc_book_ctx_parenthesized_regex_cookies_and_node_pool(self) -> None:
+        from core.legado_rules import AnalyzeRule
+        from core.legado_js_runtime import LegadoJsRuntime
+        from core.legado_engine import LegadoEngine
+        from core.legado_net import FetchResult
+        from routes import reader_shelf
+
+        # 1) Parenthesized || inside ##(...) must not destroy literal URL templates (Midu pattern)
+        rt = LegadoJsRuntime()
+        el = {"book_id": "998877", "title": "斗破苍穹"}
+        ar = AnalyzeRule(el, "https://api.midureader.com/", js_runtime=rt)
+        url_rule = 'https://api.midureader.com/fiction/book/getDetail,{"method":"POST","body":"book_id={{$..book_id}}"}\n##(getBrief||getDetail)选用其中之一'
+        parsed_url = ar.get_string(url_rule, is_url=True)
+        self.assertIn("book_id=998877", parsed_url)
+        self.assertNotIn("选用其中之一", parsed_url)
+
+        # 2) Nested JSON array content joins cleanly instead of repr(['...'])
+        ar_list = AnalyzeRule({"data": {"Content": [{"Content": ["第一段正文", "第二段正文"]}]}}, "", js_runtime=rt)
+        self.assertEqual(ar_list.get_string("$.data.Content[0].Content"), "第一段正文\n第二段正文")
+
+        # 3) {{book.kind}} in ruleSearch.bookUrl / ruleBookInfo.tocUrl / ruleToc.chapterUrl (QQ Browser pattern)
+        src = {
+            "bookSourceUrl": "https://so.example.com/",
+            "bookSourceName": "示例聚合源",
+            "searchUrl": "https://so.example.com/search?q={{key}}",
+            "ruleSearch": {
+                "bookList": "$.items[*]",
+                "name": "$.title",
+                "author": "$.author",
+                "kind": "$.groupId##.*_##",
+                "bookUrl": "https://so.example.com/info?rid={{book.kind}}",
+            },
+            "ruleBookInfo": {
+                "name": "$.name",
+                "kind": "$.rid",
+                "tocUrl": "https://so.example.com/toc?bookId={{book.kind}}",
+            },
+            "ruleToc": {
+                "chapterList": "$.rows[*]",
+                "chapterName": "$.title",
+                "chapterUrl": "$.seq\n@js:'https://so.example.com/ch/' + book.kind + '/' + result",
+            },
+        }
+        eng = LegadoEngine()
+
+        def _fake_fetch(url_rule, **kwargs):
+            u = str(url_rule)
+            if "/search" in u:
+                body = json.dumps({"items": [{"title": "测试小说", "author": "作者甲", "groupId": "900_776655"}]})
+            elif "/info?rid=776655" in u:
+                body = json.dumps({"name": "测试小说", "rid": "776655"})
+            elif "/toc?bookId=776655" in u:
+                body = json.dumps({"rows": [{"title": "第一章", "seq": 1}, {"title": "第二章", "seq": 2}]})
+            else:
+                body = "{}"
+            return FetchResult(url=u, status=200, headers={}, raw_bytes=body.encode("utf-8"), text=body, encoding="utf-8")
+
+        with mock.patch.object(eng, "_fetch", side_effect=_fake_fetch):
+            books = eng.search_books(src, "测试")
+            self.assertEqual(len(books), 1)
+            self.assertEqual(books[0]["kind"], "776655")
+            self.assertEqual(books[0]["bookUrl"], "https://so.example.com/info?rid=776655")
+
+            info = eng.get_book_info(src, books[0]["bookUrl"], book_ctx=books[0])
+            self.assertEqual(info["tocUrl"], "https://so.example.com/toc?bookId=776655")
+
+            toc = eng.get_toc(src, info["tocUrl"], book_ctx=info)
+            self.assertEqual(len(toc), 2)
+            self.assertEqual(toc[0]["url"], "https://so.example.com/ch/776655/1")
+            self.assertEqual(toc[1]["url"], "https://so.example.com/ch/776655/2")
+
+        # 4) java.head(...).cookies() returns parsed Set-Cookie map
+        rt_http = LegadoJsRuntime(
+            http_request=lambda u, method="GET", body="", headers=None: {
+                "body": "",
+                "url": u,
+                "status": 200,
+                "headers": {"Set-Cookie": "hm=abc123; Path=/; HttpOnly"},
+                "cookies": {"hm": "abc123"},
+            }
+        )
+        hm_val = rt_http.eval_js("java.head('https://m.example.com/hm', {}).cookies().hm")
+        self.assertEqual(hm_val, "abc123")
+
+        # 5) _refresh_online_toc resolves tocUrl via get_book_info when extra.toc_url is missing
+        from routes import legado_sources
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            db = ReaderDB(Path(td))
+            try:
+                legado_sources._upsert_source(db, src)
+                bk = db.upsert_book(
+                    {
+                        "book_id": "bk_auto_toc",
+                        "name": "测试小说",
+                        "origin": src["bookSourceUrl"],
+                        "origin_name": src["bookSourceName"],
+                        "book_url": "https://so.example.com/info?rid=776655",
+                        "extra_json": "{}",
+                    }
+                )
+                with mock.patch("core.legado_engine.LegadoEngine._fetch", side_effect=_fake_fetch):
+                    chs = reader_shelf._refresh_online_toc(db, bk)
+                self.assertEqual(len(chs), 2)
+                refreshed = db.get_book("bk_auto_toc")
+                self.assertIn("https://so.example.com/toc?bookId=776655", refreshed["extra_json"])
+            finally:
+                db.close_thread_connection()
+
 
 if __name__ == "__main__":
     unittest.main()

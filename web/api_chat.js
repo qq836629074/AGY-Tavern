@@ -4,6 +4,9 @@
 
 let API_STREAMING = false;
 let API_ABORT_CTRL = null;
+let API_USER_STOPPED = false;
+let API_ACTIVE_SESSION_ID = "";
+let API_ACTIVE_TASK_ID = "";
 let API_STREAM_STATE = null; // { userText, text, thinking, thinkAutoClosed, diceCheck, model, asSwipe }
 let API_FAILED_DRAFT = "";
 let API_AUTO_SCROLL = true;
@@ -181,20 +184,25 @@ function openFreeKeyPresetModal(kind) {
 }
 
 /** Shared SSE POST stream reader reused by stage chat, AI Copilot, and novel distillation. */
-async function streamSsePost(url, payload, onEvent, signal = undefined) {
+async function streamSsePost(url, payload, onEvent, signal = undefined, onResponse = undefined) {
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload || {}),
     signal,
   });
+  if (typeof onResponse === "function") {
+    try { onResponse(res); } catch {}
+  }
   if (!res.ok) {
     let errMsg = `请求失败 (${res.status})`;
     try {
       const j = await res.json();
       if (j && j.error) errMsg = j.error;
     } catch {}
-    throw new Error(errMsg);
+    const httpErr = new Error(errMsg);
+    httpErr.isServerError = true;
+    throw httpErr;
   }
   const reader = res.body.getReader();
   const decoder = new TextDecoder("utf-8");
@@ -1006,6 +1014,19 @@ async function sendApiAdvanceScene() {
 }
 
 function stopApiStream() {
+  API_USER_STOPPED = true;
+  const sid = API_ACTIVE_SESSION_ID || (DATA?.active_session?.id || "");
+  const tid = API_ACTIVE_TASK_ID || "";
+  if (sid || tid) {
+    try {
+      fetch("/api/chat/cancel", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: sid, task_id: tid }),
+        keepalive: true,
+      }).catch(() => {});
+    } catch {}
+  }
   if (API_ABORT_CTRL) {
     API_ABORT_CTRL.abort();
     API_ABORT_CTRL = null;
@@ -1031,8 +1052,10 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
   }
 
   const sendingSid = String(sess.id || "");
+  const floorBeforeSend = Number(sess.current_floor || 0);
   const fromInput = (overrideText === null);
   let turnDone = false;
+  let serverErrorThrown = false;
   if (fromInput && !asSwipe && text && window._agyDraft) {
     window._agyDraft.save(sendingSid, text);
   }
@@ -1043,6 +1066,9 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
   _bindApiScrollListener();
   API_AUTO_SCROLL = true;
   API_STREAMING = true;
+  API_USER_STOPPED = false;
+  API_ACTIVE_SESSION_ID = sendingSid;
+  API_ACTIVE_TASK_ID = "";
   API_ABORT_CTRL = new AbortController();
   API_STREAM_STATE = {
     userText: text,
@@ -1121,9 +1147,13 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
               error: String(ev.error || ""),
             };
           }
-          throw new Error(ev.error || "API 生成出错");
+          serverErrorThrown = true;
+          const sseErr = new Error(ev.error || "API 生成出错");
+          sseErr.isServerError = true;
+          throw sseErr;
         } else if (ev.type === "done") {
           turnDone = true;
+          window._agyBgGenPending = null;
           if (fromInput && window._agyDraft) window._agyDraft.clear(sendingSid);
           API_RESCUED_DRAFT = null;
           _updateStreamingBubbleDom("flush");
@@ -1150,18 +1180,35 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
           }
         }
       },
-      API_ABORT_CTRL.signal
+      API_ABORT_CTRL.signal,
+      res => {
+        try {
+          const tid = res && res.headers && res.headers.get("X-Task-Id");
+          if (tid) API_ACTIVE_TASK_ID = String(tid).trim();
+        } catch {}
+      }
     );
     if (turnDone && fromInput && window._agyDraft) {
       window._agyDraft.clear(sendingSid);
-    } else if (!turnDone && !asSwipe && text) {
-      // Stream ended without a server-confirmed done event -> restore draft safely
-      API_FAILED_DRAFT = text;
-      if (fromInput && window._agyDraft) window._agyDraft.save(sendingSid, text);
+    } else if (!turnDone && !API_USER_STOPPED) {
+      // Stream ended prematurely (e.g. mobile backgrounded) without explicit user stop:
+      // keep draft safe and let foreground/background sync poll check if server committed or is still generating.
+      window._agyBgGenPending = {
+        sessionId: sendingSid,
+        floorBefore: floorBeforeSend,
+        draft: fromInput && !asSwipe ? text : "",
+        asSwipe: Boolean(asSwipe),
+        since: Date.now(),
+      };
+      if (fromInput && !asSwipe && text && window._agyDraft) window._agyDraft.save(sendingSid, text);
+      toast("📡 连接已中断，后台仍在继续生成，切回前台将自动同步");
     }
   } catch (err) {
     const gotAnyBody = Boolean(API_STREAM_STATE && String(API_STREAM_STATE.text || "").trim());
-    if (err && err.name === "AbortError") {
+    const isExplicitStop = Boolean(API_USER_STOPPED);
+    const isServerErr = Boolean(serverErrorThrown || (err && err.isServerError));
+    if (isExplicitStop) {
+      window._agyBgGenPending = null;
       if (!gotAnyBody && !asSwipe && text) {
         API_FAILED_DRAFT = text;
         if (fromInput && window._agyDraft) window._agyDraft.save(sendingSid, text);
@@ -1170,7 +1217,21 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
         if (fromInput && window._agyDraft) window._agyDraft.clear(sendingSid);
         toast("已停止生成");
       }
+    } else if (!isServerErr) {
+      // Network drop / tab backgrounded / screen locked -> do NOT discard draft or treat as fatal failure
+      window._agyBgGenPending = {
+        sessionId: sendingSid,
+        floorBefore: floorBeforeSend,
+        draft: fromInput && !asSwipe ? text : "",
+        asSwipe: Boolean(asSwipe),
+        since: Date.now(),
+      };
+      if (fromInput && !asSwipe && text && window._agyDraft) {
+        window._agyDraft.save(sendingSid, text);
+      }
+      toast("📡 连接因切后台/网络波动中断，后台将继续生成并自动同步");
     } else {
+      window._agyBgGenPending = null;
       if (!asSwipe && text) {
         API_FAILED_DRAFT = text;
         if (fromInput && window._agyDraft) window._agyDraft.save(sendingSid, text);
@@ -1190,9 +1251,16 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
     }
     _API_DIRTY_KINDS.clear();
     API_STREAMING = false;
+    API_USER_STOPPED = false;
+    API_ACTIVE_SESSION_ID = "";
+    API_ACTIVE_TASK_ID = "";
     API_ABORT_CTRL = null;
     API_STREAM_STATE = null;
-    await refresh(true);
+    if (window._agyBgGenPending && typeof window.syncAfterForegroundReturn === "function") {
+      await window.syncAfterForegroundReturn({ fromDisconnect: true });
+    } else {
+      await refresh(true);
+    }
   }
 }
 

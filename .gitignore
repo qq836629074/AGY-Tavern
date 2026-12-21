@@ -8,6 +8,8 @@ data/voice_pack.json
 data/ext_engines.json
 data/agy_cli_config.json
 data/agy_cli_cache.json
+data/companion_auth.json
+data/reader/
 data/reader_progress.json
 data/reader_bookshelf_meta.json
 data/reader_covers/

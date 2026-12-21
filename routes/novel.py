@@ -503,6 +503,156 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         handler._send_json({"ok": True, **res})
         return True
 
+    if path == "/api/session/next_act":
+        from core.direct_read import (
+            append_free_continue_act,
+            commit_pending_act_if_ready,
+            extend_direct_read_acts,
+            get_scenario_coverage,
+            trigger_act_prefetch,
+        )
+
+        sid = str(body.get("session_id") or "").strip() or None
+        use_llm = bool(body.get("use_llm", True))
+        try:
+            sess = store.get_session(sid) if sid else (store.get_session() if store.get_config().get("active_session") else None)
+        except Exception:
+            sess = None
+        if not isinstance(sess, dict):
+            handler._send_json({"ok": False, "error": "未找到目标会话"}, 404)
+            return True
+        sc = sess.get("scenario")
+        if not isinstance(sc, dict):
+            handler._send_json({"ok": False, "error": "当前会话未挂载剧本"}, 400)
+            return True
+
+        acts = sc.get("acts") or []
+        nid = str(sc.get("source_novel_id") or sc.get("source_novel") or "").strip()
+        prev_act: dict[str, Any] | None = None
+        cur_act: dict[str, Any] | None = None
+        next_idx = -1
+        source_used = "existing"
+        warning_msg = ""
+
+        # 1. Mark current active act done and advance to the next pending act if one exists
+        active_pos = next((i for i, a in enumerate(acts) if isinstance(a, dict) and a.get("status") == "active"), -1)
+        if active_pos >= 0:
+            prev_act = acts[active_pos]
+            prev_act["status"] = "done"
+            for j in range(active_pos + 1, len(acts)):
+                if isinstance(acts[j], dict) and acts[j].get("status") != "done":
+                    acts[j]["status"] = "active"
+                    cur_act = acts[j]
+                    next_idx = j
+                    break
+        else:
+            for j, a in enumerate(acts):
+                if isinstance(a, dict) and a.get("status") == "pending":
+                    a["status"] = "active"
+                    cur_act = a
+                    next_idx = j
+                    break
+
+        # 2. Lazily top up more novel acts when near the end or when no pending act remained
+        if (cur_act is None or next_idx >= max(0, len(acts) - 2)) and nid:
+            try:
+                ext_new = extend_direct_read_acts(
+                    store,
+                    sc,
+                    nid,
+                    batch_size=int(body.get("batch_size") or 40),
+                    fetch_online=(cur_act is None),
+                )
+                acts = sc.get("acts") or acts
+                if cur_act is None and ext_new:
+                    for j, a in enumerate(acts):
+                        if isinstance(a, dict) and a.get("status") == "pending":
+                            a["status"] = "active"
+                            cur_act = a
+                            next_idx = j
+                            source_used = str(sc.get("last_extend_source") or "novel")
+                            break
+                elif sc.get("last_extend_error"):
+                    warning_msg = str(sc.get("last_extend_error") or "").strip()
+            except Exception as exc:
+                warning_msg = f"续切原著章节失败：{exc}"
+                sc["last_extend_error"] = warning_msg
+
+        # 3. If still no next act, generate an AI free-continue act (respecting use_llm)
+        if cur_act is None:
+            ai_title = ""
+            ai_goal = ""
+            ai_hints = ""
+            if use_llm:
+                try:
+                    from core.llm_api import LLMApiManager, stream_llm_completion
+                    from core.direct_read import extract_json_object
+
+                    api_mgr = LLMApiManager(store)
+                    profile = api_mgr.resolve_role_client("extractor")
+                    if profile:
+                        last_a = prev_act or (acts[-1] if acts else {})
+                        mem_sum = str(sess.get("memory_summary") or "")[:500]
+                        usr_p = (
+                            f"剧本：《{sc.get('name', '')}》\n"
+                            f"上一幕：{last_a.get('title', '')}（目标：{last_a.get('goal', '')}）\n"
+                            f"近期剧情摘要：{mem_sum or '无'}\n"
+                            '请为下一阶段自由演进设计1幕精简 JSON：{"title":"幕标题","goal":"核心目标(30-70字)","hints":"推进提示(20-50字)"}'
+                        )
+                        run_p = dict(profile)
+                        run_p["max_tokens"] = 400
+                        run_p["temperature"] = 0.6
+                        raw = "".join(stream_llm_completion(run_p, "你是简洁的互动剧本策划，只输出JSON。", [{"role": "user", "content": usr_p}]))
+                        parsed = extract_json_object(raw)
+                        ai_title = str(parsed.get("title") or "").strip()
+                        ai_goal = str(parsed.get("goal") or "").strip()
+                        ai_hints = str(parsed.get("hints") or "").strip()
+                except Exception:
+                    pass
+            cur_act = append_free_continue_act(
+                store,
+                sc,
+                title=ai_title,
+                goal=ai_goal,
+                hints=ai_hints,
+                activate=True,
+                session=sess,
+            )
+            acts = sc.get("acts") or acts
+            next_idx = next((i for i, a in enumerate(acts) if a is cur_act), len(acts) - 1)
+            source_used = "ai_continue"
+        else:
+            if next_idx >= 0:
+                try:
+                    commit_pending_act_if_ready(store, sess, next_idx)
+                except Exception:
+                    pass
+            store.save_session(sess)
+
+        # 4. Trigger next-act background prefetch (for direct-read / workshop novels)
+        try:
+            trigger_act_prefetch(store, sess["id"])
+        except Exception:
+            pass
+
+        cov = get_scenario_coverage(store.root, sc)
+        act_title = str((cur_act or {}).get("title") or "")
+        handler._send_json(
+            {
+                "ok": True,
+                "advanced": True,
+                "source": source_used,
+                "prev_act": prev_act,
+                "active_act": cur_act,
+                "act_index": next_idx,
+                "total_acts": len(acts),
+                "coverage": cov,
+                "warning": warning_msg,
+                "message": f"▶ 已进入下一幕：{act_title}" if act_title else "▶ 已进入下一幕",
+            }
+        )
+        return True
+
     if path == "/api/session/extend_act":
         from core.direct_read import (
             append_free_continue_act,

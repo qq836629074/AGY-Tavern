@@ -508,6 +508,18 @@ function applyTheme(themeId, { silent = false } = {}) {
   try {
     localStorage.setItem(THEME_STORAGE_KEY, meta.id);
   } catch (_) {}
+  try {
+    const bgHex = (meta.swatches && meta.swatches[0]) || "#0c0e17";
+    const isLight = meta.mode === "light";
+    const tcMeta = document.getElementById("themeColorMeta");
+    if (tcMeta) tcMeta.setAttribute("content", bgHex);
+    if (window.AgyAndroid && typeof window.AgyAndroid.setSystemBarStyle === "function") {
+      window.AgyAndroid.setSystemBarStyle(bgHex, isLight);
+    }
+    if (window.AgyAndroid && typeof window.AgyAndroid.setImmersiveStatusBar === "function") {
+      window.AgyAndroid.setImmersiveStatusBar(false);
+    }
+  } catch (_) {}
   _syncThemeButtonUI(meta.id);
 
   if (typeof ACTIVE_TAB !== "undefined") {

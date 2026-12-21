@@ -3,15 +3,26 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="theme-color" content="#0c0e17" id="themeColorMeta" />
   <title>AGY-Tavern · Antigravity 本机酒馆控制台</title>
   <link rel="icon" type="image/x-icon" href="/favicon.ico?v=3" />
   <script>
     try {
       var _t = localStorage.getItem("agy_tavern_theme_v1");
       if (_t && _t !== "midnight") document.documentElement.dataset.theme = _t;
+      var _bgMap = { midnight: ["#0c0e17", false], dusk: ["#1e212e", false], parchment: ["#f4efe4", true], daylight: ["#f3f5fa", true], matcha: ["#e8f0e7", true] };
+      var _bi = _bgMap[_t || "midnight"] || _bgMap.midnight;
+      var _tm = document.getElementById("themeColorMeta");
+      if (_tm) _tm.setAttribute("content", _bi[0]);
+      if (window.AgyAndroid && typeof window.AgyAndroid.setSystemBarStyle === "function") {
+        window.AgyAndroid.setSystemBarStyle(_bi[0], _bi[1]);
+      }
+      if (window.AgyAndroid && typeof window.AgyAndroid.setImmersiveStatusBar === "function") {
+        window.AgyAndroid.setImmersiveStatusBar(false);
+      }
     } catch (_) {}
   </script>
-  <link rel="stylesheet" href="/styles.css?v=67" />
+  <link rel="stylesheet" href="/styles.css?v=69" />
 </head>
 <body>
   <div id="customBgLayer" class="custom-bg-layer" aria-hidden="true">
@@ -848,7 +859,7 @@
 
   <div id="themePopover" class="theme-popover" role="menu" aria-label="界面主题切换"></div>
   <div id="toast" class="toast"></div>
-  <script src="/theme_ui.js?v=5"></script>
+  <script src="/theme_ui.js?v=6"></script>
   <script src="/updater_ui.js?v=9"></script>
   <script src="/manage_actions.js?v=1"></script>
   <script src="/pack_export_ui.js?v=8"></script>
@@ -862,19 +873,19 @@
   <script src="/char_editor_ui.js?v=5"></script>
   <script src="/launch_setup_ui.js?v=1"></script>
   <script src="/ext_center_ui.js?v=4"></script>
-  <script src="/ambiance_tts.js?v=6"></script>
+  <script src="/ambiance_tts.js?v=7"></script>
   <script src="/vn_stage_ui.js?v=15"></script>
   <script src="/st_native_ui.js?v=4"></script>
   <script src="/quick_gen_ui.js?v=2"></script>
   <script src="/agy_cli_ui.js?v=5"></script>
   <script src="/task_resume.js?v=1"></script>
-<script src="/api_chat.js?v=30"></script>
-  <script src="/novel_api.js?v=13"></script>
+<script src="/api_chat.js?v=31"></script>
+  <script src="/novel_api.js?v=14"></script>
   <script src="/copilot_ui.js?v=15"></script>
   <script src="/mascot_pet_ui.js?v=5"></script>
   <script src="/inspector_custom.js?v=3"></script>
   <script src="/onboarding.js?v=4"></script>
-  <script src="/app.js?v=75"></script>
+  <script src="/app.js?v=78"></script>
   <script src="/mobile_nav.js?v=5"></script>
 </body>
 </html>

@@ -69,6 +69,8 @@ def run_stream_as_task(handler: Any, method_name: str, body: dict[str, Any], kin
         shim.send_response = _send_response  # type: ignore[method-assign]
         shim.send_header = lambda *a, **k: None  # type: ignore[method-assign]
         shim.end_headers = lambda: None  # type: ignore[method-assign]
+        shim._task_ctx = ctx
+        shim._task_id = ctx.task_id
         try:
             impl(shim, body)
         finally:
@@ -144,9 +146,18 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         run_stream_as_task(handler, method_name, body, kind)
         return True
 
-    if path == "/api/task/cancel":
+    if path in ("/api/task/cancel", "/api/chat/cancel"):
+        import web_ui as w
+
         tid = str(body.get("task_id") or "").strip()
-        handler._send_json({"ok": True, "cancelled": TASK_MANAGER.cancel_task(tid)})
+        sid = str(body.get("session_id") or "").strip()
+        cancelled_task = TASK_MANAGER.cancel_task(tid) if tid else False
+        cancelled_sess = w._cancel_session_generation(sid) if sid else False
+        if tid and not sid:
+            rec = TASK_MANAGER.get_record(tid)
+            if rec is not None and getattr(rec, "session_id", ""):
+                cancelled_sess = w._cancel_session_generation(str(rec.session_id)) or cancelled_sess
+        handler._send_json({"ok": True, "cancelled": bool(cancelled_task or cancelled_sess)})
         return True
 
     return False

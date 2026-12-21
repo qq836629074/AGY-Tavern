@@ -219,7 +219,13 @@ def _format_toc_response(chapters: list[dict[str, Any]]) -> list[dict[str, Any]]
     return out
 
 
-def _refresh_online_toc(db: ReaderDB, book: dict[str, Any]) -> list[dict[str, Any]]:
+def _refresh_online_toc(
+    db: ReaderDB,
+    book: dict[str, Any],
+    *,
+    max_pages: int = 50,
+    timeout: float = 15.0,
+) -> list[dict[str, Any]]:
     book_id = str(book.get("book_id") or "")
     origin = str(book.get("origin") or "")
     if not book_id or origin == "local":
@@ -228,12 +234,89 @@ def _refresh_online_toc(db: ReaderDB, book: dict[str, Any]) -> list[dict[str, An
     if not source:
         raise ValueError(f"Book source not found: {origin}")
     extra = _parse_extra_json(book)
-    toc_url = str(extra.get("toc_url") or book.get("book_url") or "").strip()
-    if not toc_url:
+    book_url = str(book.get("book_url") or "").strip()
+    extra_toc_url = str(extra.get("toc_url") or "").strip()
+    if not extra_toc_url and not book_url:
         raise ValueError("Missing toc_url/book_url for online book")
 
     engine = LegadoEngine(db=db)
-    raw_toc = engine.get_toc(source, toc_url)
+    book_ctx: dict[str, Any] = {
+        "name": str(book.get("name") or ""),
+        "author": str(book.get("author") or ""),
+        "kind": str(book.get("kind") or ""),
+        "intro": str(book.get("intro") or ""),
+        "coverUrl": str(book.get("cover_url") or ""),
+        "bookUrl": book_url,
+        "tocUrl": extra_toc_url or book_url,
+        "origin": origin,
+        "originName": str(book.get("origin_name") or ""),
+    }
+
+    # Resolve real toc_url & book_ctx via ruleBookInfo whenever toc_url is absent,
+    # stale from another host, or ruleBookInfo defines tocUrl/kind needed by ruleToc.
+    rule_info = source.get("ruleBookInfo") or {}
+    if isinstance(rule_info, str):
+        try:
+            rule_info = json.loads(rule_info)
+        except Exception:
+            rule_info = {}
+    info_has_toc = isinstance(rule_info, dict) and bool(str(rule_info.get("tocUrl") or "").strip())
+    stale_toc_host = False
+    if extra_toc_url and book_url:
+        try:
+            from urllib.parse import urlparse as _up
+            h_toc = (_up(extra_toc_url.split(",", 1)[0]).netloc or "").lower()
+            h_book = (_up(book_url.split(",", 1)[0]).netloc or "").lower()
+            h_orig = (_up(origin.split("#", 1)[0]).netloc or "").lower()
+            # Detect stale toc_url left over from a previous switched source
+            if h_toc and h_book and h_toc != h_book and h_toc != h_orig and not info_has_toc:
+                stale_toc_host = True
+        except Exception:
+            stale_toc_host = False
+
+    toc_url = extra_toc_url if (extra_toc_url and not stale_toc_host) else book_url
+    need_info = bool(book_url) and (
+        not extra_toc_url
+        or stale_toc_host
+        or (info_has_toc and toc_url == book_url)
+    )
+    resolved_kind = str(book.get("kind") or "")
+    extra_dirty = stale_toc_host
+
+    def _resolve_via_book_info() -> str:
+        nonlocal resolved_kind, extra_dirty
+        try:
+            info = engine.get_book_info(source, book_url, book_ctx=book_ctx, timeout=timeout)
+            if isinstance(info, dict):
+                if info.get("kind"):
+                    resolved_kind = str(info["kind"])
+                    book_ctx["kind"] = resolved_kind
+                if info.get("name"):
+                    book_ctx["name"] = str(info["name"])
+                if info.get("author"):
+                    book_ctx["author"] = str(info["author"])
+                resolved_toc = str(info.get("tocUrl") or info.get("toc_url") or "").strip()
+                if resolved_toc:
+                    book_ctx["tocUrl"] = resolved_toc
+                    if extra.get("toc_url") != resolved_toc:
+                        extra["toc_url"] = resolved_toc
+                        extra_dirty = True
+                    return resolved_toc
+        except Exception as exc:
+            logger.warning("get_book_info during TOC resolve failed for %s: %s", book_id, exc)
+        return toc_url
+
+    if need_info:
+        toc_url = _resolve_via_book_info()
+
+    raw_toc = engine.get_toc(source, toc_url, book_ctx=book_ctx, max_pages=max_pages, timeout=timeout)
+    # Fallback: if cached toc_url returned 0 chapters and we haven't tried get_book_info yet, retry via book_info
+    if (not raw_toc) and (not need_info) and book_url:
+        retry_toc_url = _resolve_via_book_info()
+        if retry_toc_url and retry_toc_url != toc_url:
+            toc_url = retry_toc_url
+            raw_toc = engine.get_toc(source, toc_url, book_ctx=book_ctx, max_pages=max_pages, timeout=timeout)
+
     normalized = _normalize_toc_items(raw_toc if isinstance(raw_toc, list) else [])
     db.upsert_chapters(book_id, normalized)
 
@@ -247,14 +330,31 @@ def _refresh_online_toc(db: ReaderDB, book: dict[str, Any]) -> list[dict[str, An
 
     ts = now_ms()
     with db.transaction() as conn:
-        conn.execute(
-            """
-            UPDATE books
-            SET total_chapters = ?, latest_chapter_title = ?, updated_at = ?
-            WHERE book_id = ? AND deleted_at IS NULL
-            """,
-            (len(normalized), latest_title, ts, book_id),
-        )
+        if extra_dirty or (resolved_kind and resolved_kind != str(book.get("kind") or "")):
+            conn.execute(
+                """
+                UPDATE books
+                SET total_chapters = ?, latest_chapter_title = ?, kind = ?, extra_json = ?, updated_at = ?
+                WHERE book_id = ? AND deleted_at IS NULL
+                """,
+                (
+                    len(normalized),
+                    latest_title,
+                    resolved_kind or str(book.get("kind") or ""),
+                    json.dumps(extra, ensure_ascii=False) if extra else "{}",
+                    ts,
+                    book_id,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE books
+                SET total_chapters = ?, latest_chapter_title = ?, updated_at = ?
+                WHERE book_id = ? AND deleted_at IS NULL
+                """,
+                (len(normalized), latest_title, ts, book_id),
+            )
     return db.list_chapters(book_id)
 
 
@@ -271,8 +371,11 @@ def _handle_get_shelf(handler: Any, db: ReaderDB, qs: dict[str, list[str]]) -> b
     group_filter = _qs_first(qs, "group").strip()
     q = _qs_first(qs, "q").strip().lower()
     sort_by = _qs_first(qs, "sort", "last_read").strip().lower()
+    include_temp = _qs_first(qs, "include_temp").strip().lower() in ("1", "true", "yes")
 
     all_books = db.list_books(include_deleted=False)
+    if not include_temp:
+        all_books = [b for b in all_books if not _parse_extra_json(b).get("temp_online")]
     group_counts: dict[str, int] = {"默认": 0}
     for b in all_books:
         g = str(b.get("group_name") or "默认").strip() or "默认"
@@ -1009,9 +1112,17 @@ def _handle_post_shelf_add(handler: Any, db: ReaderDB, body: dict[str, Any]) -> 
     book_url = str(body.get("book_url") or "").strip()
     book_id = str(body.get("book_id") or "").strip() or _stable_book_id(origin, book_url, name)
     toc_url = str(body.get("toc_url") or "").strip()
-    extra: dict[str, Any] = {}
+    existing = db.get_book(book_id, include_deleted=False)
+    extra: dict[str, Any] = _parse_extra_json(existing) if existing else {}
     if toc_url:
         extra["toc_url"] = toc_url
+    want_temp = bool(body.get("temp_online"))
+    if want_temp:
+        # Never downgrade a book that is already on the user's real bookshelf.
+        if not existing or extra.get("temp_online"):
+            extra["temp_online"] = True
+    else:
+        extra.pop("temp_online", None)
 
     record: dict[str, Any] = {
         "book_id": book_id,
@@ -1029,16 +1140,41 @@ def _handle_post_shelf_add(handler: Any, db: ReaderDB, body: dict[str, Any]) -> 
     }
     saved = db.upsert_book(record)
     toc_count = 0
+    fast_start = bool(body.get("fast_start"))
     if bool(body.get("fetch_toc")) and origin != "local":
         try:
-            chapters = _refresh_online_toc(db, saved)
+            chapters = _refresh_online_toc(
+                db,
+                saved,
+                max_pages=2 if fast_start else 50,
+                timeout=7.5 if fast_start else 15.0,
+            )
             toc_count = len(chapters)
             refreshed = db.get_book(book_id)
             if refreshed:
                 saved = refreshed
+            # When fast_start loaded the first 1-2 pages of a paginated TOC,
+            # silently expand the remaining TOC pages in background while user reads Chapter 1.
+            if fast_start and toc_count > 0:
+                src_obj = _load_source_dict(db, origin)
+                rt_rule = (src_obj or {}).get("ruleToc") or {}
+                if isinstance(rt_rule, str):
+                    try:
+                        rt_rule = json.loads(rt_rule)
+                    except Exception:
+                        rt_rule = {}
+                if isinstance(rt_rule, dict) and str(rt_rule.get("nextTocUrl") or "").strip():
+                    book_snap = dict(saved)
+                    def _bg_expand_toc() -> None:
+                        try:
+                            _refresh_online_toc(db, book_snap, max_pages=50, timeout=12.0)
+                        except Exception:
+                            pass
+                    threading.Thread(target=_bg_expand_toc, daemon=True, name=f"toc-expand-{book_id[:8]}").start()
         except Exception as exc:
             logger.warning("fetch_toc on add failed for %s: %s", book_id, exc)
-    handler._send_json({"ok": True, "book": saved, "toc_count": toc_count})
+    is_temp_final = bool(_parse_extra_json(saved).get("temp_online"))
+    handler._send_json({"ok": True, "book": saved, "toc_count": toc_count, "temp_online": is_temp_final})
     return True
 
 
@@ -1055,6 +1191,10 @@ def _handle_post_shelf_update(handler: Any, db: ReaderDB, body: dict[str, Any]) 
     for field in _BOOK_UPDATE_WHITELIST:
         if field in body:
             updates[field] = body[field]
+    if bool(body.get("promote_to_shelf")):
+        extra = _parse_extra_json(book)
+        if extra.pop("temp_online", None) is not None:
+            updates["extra_json"] = json.dumps(extra, ensure_ascii=False) if extra else "{}"
     if updates:
         set_clauses = [f"{k} = ?" for k in updates]
         values = list(updates.values())
@@ -1133,7 +1273,9 @@ def _handle_post_shelf_check_updates(handler: Any, db: ReaderDB, body: dict[str,
     else:
         targets = [
             b for b in all_books
-            if b.get("origin") != "local" and _parse_int(b.get("can_update"), 1) == 1
+            if b.get("origin") != "local"
+            and _parse_int(b.get("can_update"), 1) == 1
+            and not _parse_extra_json(b).get("temp_online")
         ]
 
     updated_books: list[dict[str, Any]] = []

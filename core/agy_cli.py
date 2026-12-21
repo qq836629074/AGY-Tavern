@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .session import TavernStore
+from .win_subproc import hidden_subprocess_kwargs
 
 AGY_EFFORT_LEVELS: tuple[str, ...] = ("", "none", "low", "medium", "high", "xhigh", "max")
 
@@ -124,7 +125,7 @@ def _run_agy_short(bin_path: str, args: list[str], timeout: int = 20, cwd: str |
         errors="replace",
         timeout=timeout,
         cwd=cwd,
-        creationflags=_subprocess_creationflags(),
+        **hidden_subprocess_kwargs(),
     )
     return int(proc.returncode), proc.stdout or "", proc.stderr or ""
 
@@ -694,7 +695,7 @@ def stream_agy_cli_events(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         cwd=cwd or None,
-        creationflags=_subprocess_creationflags(),
+        **hidden_subprocess_kwargs(),
     )
 
     stderr_chunks: list[str] = []

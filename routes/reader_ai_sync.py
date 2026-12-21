@@ -158,6 +158,18 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         custom_location = str(data.get("custom_location") or "").strip() or None
         dice_enabled = bool(data.get("dice_enabled", False))
         auto_start = bool(data.get("auto_start", True))
+        raw_lore_ids = data.get("lorebook_ids")
+        lorebook_ids = (
+            [str(x).strip() for x in raw_lore_ids if str(x or "").strip()]
+            if isinstance(raw_lore_ids, list)
+            else None
+        )
+        raw_cast_ids = data.get("cast_ids")
+        cast_ids = (
+            [str(x).strip() for x in raw_cast_ids if str(x or "").strip()]
+            if isinstance(raw_cast_ids, list)
+            else None
+        )
 
         # Merge extra design notes / butterfly wish cleanly into dynamic wish text (never static prompt)
         combined_wish_parts = [p for p in (butterfly_wish, player_role and f"玩家身份：{player_role}", extra_note) if p]
@@ -187,6 +199,8 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                         start_act=res_dict.get("start_act") or None,
                         persona_id=persona_id,
                         preset_id=preset_id,
+                        lorebook_ids=lorebook_ids,
+                        cast_ids=cast_ids,
                         custom_opening=custom_opening,
                         custom_time=custom_time,
                         custom_location=custom_location,

@@ -14,7 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, field
 from datetime import datetime, timezone
 from typing import Any, Callable
 
@@ -25,8 +25,16 @@ except ImportError:  # pragma: no cover - allow standalone import in isolated te
 
 _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 _MAX_REDIRECTS = 5
-_DEFAULT_MAX_CONCURRENCY = 12 if (os.environ.get("ANDROID_ARGUMENT") or os.environ.get("CHAQUOPY")) else 24
+_DEFAULT_MAX_CONCURRENCY = 16 if (os.environ.get("ANDROID_ARGUMENT") or os.environ.get("CHAQUOPY")) else 48
 _GLOBAL_SEMAPHORE = threading.BoundedSemaphore(_DEFAULT_MAX_CONCURRENCY)
+_IMAGE_SEMAPHORE = threading.BoundedSemaphore(8)
+
+_REAL_GETADDRINFO = socket.getaddrinfo
+_DNS_CACHE_LOCK = threading.Lock()
+_DNS_CACHE: dict[tuple[str, int, bool], tuple[bool, str, float]] = {}
+_DNS_CACHE_OK_TTL = 300.0
+_DNS_CACHE_ERR_TTL = 60.0
+_DNS_CACHE_MAX = 2048
 
 _CHARSET_META_RE = re.compile(
     rb"<meta[^>]+charset\s*=\s*['\"]?\s*([A-Za-z0-9._-]+)",
@@ -117,10 +125,26 @@ def validate_public_url(url: str, *, allow_fake_ip: bool = True) -> str:
     try:
         ipaddress.ip_address(host)
     except ValueError:
+        use_dns_cache = socket.getaddrinfo is _REAL_GETADDRINFO
+        cache_key = (host.lower(), int(port), bool(allow_fake_ip))
+        if use_dns_cache:
+            now = time.monotonic()
+            with _DNS_CACHE_LOCK:
+                cached = _DNS_CACHE.get(cache_key)
+            if cached is not None and cached[2] > now:
+                if not cached[0]:
+                    raise SSRFError(cached[1])
+                return raw
         try:
             addr_info = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
         except socket.gaierror as exc:
-            raise SSRFError(f"DNS resolution failed for host '{host}': {exc}") from exc
+            err_msg = f"DNS resolution failed for host '{host}': {exc}"
+            if use_dns_cache:
+                with _DNS_CACHE_LOCK:
+                    if len(_DNS_CACHE) >= _DNS_CACHE_MAX:
+                        _DNS_CACHE.clear()
+                    _DNS_CACHE[cache_key] = (False, err_msg, time.monotonic() + _DNS_CACHE_ERR_TTL)
+            raise SSRFError(err_msg) from exc
         if not addr_info:
             raise SSRFError(f"DNS resolution returned no addresses for host '{host}'")
         for info in addr_info:
@@ -129,7 +153,18 @@ def validate_public_url(url: str, *, allow_fake_ip: bool = True) -> str:
                 continue
             resolved_ip = sockaddr[0]
             if is_blocked_ip(resolved_ip, allow_fake_ip=allow_fake_ip):
-                raise SSRFError(f"Blocked non-public IP '{resolved_ip}' for host '{host}'")
+                err_msg = f"Blocked non-public IP '{resolved_ip}' for host '{host}'"
+                if use_dns_cache:
+                    with _DNS_CACHE_LOCK:
+                        if len(_DNS_CACHE) >= _DNS_CACHE_MAX:
+                            _DNS_CACHE.clear()
+                        _DNS_CACHE[cache_key] = (False, err_msg, time.monotonic() + _DNS_CACHE_ERR_TTL)
+                raise SSRFError(err_msg)
+        if use_dns_cache:
+            with _DNS_CACHE_LOCK:
+                if len(_DNS_CACHE) >= _DNS_CACHE_MAX:
+                    _DNS_CACHE.clear()
+                _DNS_CACHE[cache_key] = (True, "", time.monotonic() + _DNS_CACHE_OK_TTL)
     else:
         # Never allow literal non-public IP addresses (even 198.18.x.x); fake-IP tolerance applies only to DNS-resolved hostnames behind TUN proxies.
         if is_blocked_ip(host, allow_fake_ip=False):
@@ -617,6 +652,31 @@ class FetchResult:
     text: str
     encoding: str
     from_webview: bool = False
+    cookies: dict[str, str] = field(default_factory=dict)
+
+
+def _extract_response_cookies(headers: Any) -> dict[str, str]:
+    out: dict[str, str] = {}
+    raw_list: list[str] = []
+    if headers is None:
+        return out
+    if hasattr(headers, "get_all"):
+        raw_list = list(headers.get_all("Set-Cookie") or [])
+    elif isinstance(headers, dict):
+        for k, v in headers.items():
+            if str(k).lower() == "set-cookie":
+                if isinstance(v, (list, tuple)):
+                    raw_list.extend(str(item) for item in v)
+                else:
+                    raw_list.append(str(v))
+    for sc in raw_list:
+        first = str(sc or "").split(";", 1)[0].strip()
+        if "=" in first:
+            ck, cv = first.split("=", 1)
+            ck = ck.strip()
+            if ck:
+                out[ck] = cv.strip()
+    return out
 
 
 def _read_bounded_stream(
@@ -806,6 +866,7 @@ def fetch_url(
                 final_url = resp.geturl() or target_url
                 status = getattr(resp, "status", resp.getcode())
                 resp_headers = dict(resp.headers.items())
+                resp_cookies = _extract_response_cookies(resp.headers)
                 jar.set_cookies_from_headers(final_url, resp.headers, source_url=source_url)
                 raw_bytes = _read_bounded_stream(
                     resp,
@@ -818,6 +879,7 @@ def fetch_url(
         except urllib.error.HTTPError as exc:
             final_url = exc.geturl() or target_url
             resp_headers = dict(exc.headers.items()) if exc.headers else {}
+            resp_cookies = _extract_response_cookies(exc.headers) if exc.headers else {}
             if exc.headers:
                 jar.set_cookies_from_headers(final_url, exc.headers, source_url=source_url)
             raw_bytes = exc.read(min(max_bytes, 256 * 1024)) if hasattr(exc, "read") else b""
@@ -835,6 +897,7 @@ def fetch_url(
                 raw_bytes=raw_bytes,
                 text=text,
                 encoding=encoding,
+                cookies=resp_cookies,
             )
         except Exception as exc:
             raise NetworkFetchError(f"Failed to fetch '{target_url}': {exc}") from exc
@@ -849,6 +912,7 @@ def fetch_url(
         raw_bytes=raw_bytes,
         text=text,
         encoding=encoding,
+        cookies=resp_cookies,
     )
 
 
@@ -887,9 +951,9 @@ def fetch_image_proxy(
     )
     opener = urllib.request.build_opener(redirect_handler)
 
-    acquired = _GLOBAL_SEMAPHORE.acquire(timeout=max(1.0, float(timeout)))
+    acquired = _IMAGE_SEMAPHORE.acquire(timeout=max(1.0, float(timeout)))
     if not acquired:
-        raise NetworkFetchError(f"Concurrency semaphore timed out fetching image '{target_url}'")
+        raise NetworkFetchError(f"Image concurrency semaphore timed out fetching '{target_url}'")
     try:
         try:
             with opener.open(request, timeout=timeout) as resp:
@@ -908,4 +972,4 @@ def fetch_image_proxy(
         except Exception as exc:
             raise NetworkFetchError(f"Failed to fetch image '{target_url}': {exc}") from exc
     finally:
-        _GLOBAL_SEMAPHORE.release()
+        _IMAGE_SEMAPHORE.release()

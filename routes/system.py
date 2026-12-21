@@ -34,9 +34,9 @@ def _send_edge_tts_audio(handler: Any, text: str, voice: str, rate: Any, pitch: 
         raw = mp3_path.read_bytes()
     except EdgeTtsError as exc:
         code = int(getattr(exc, "status_code", 502) or 502)
-        if code not in (400, 403, 429, 502, 503, 504):
+        if code not in (400, 401, 403, 404, 429, 500, 502, 503, 504):
             code = 502
-        handler._send_json({"ok": False, "error": str(exc)}, code)
+        handler._send_json({"ok": False, "error": str(exc), "status_code": code}, code)
         return
     except Exception as exc:
         handler._send_json({"ok": False, "error": f"Edge-TTS 合成失败: {exc}"}, 502)
@@ -128,13 +128,13 @@ def handle_get(handler: Any, path: str, parsed: ParseResult) -> bool:
         )
         return True
 
-    if path == "/api/live":
+    if path in ("/api/live", "/api/state"):
         is_local = handler._is_loopback_client()
         agy_mgr = AgyCliManager(handler.store)
         cli_allowed = handler._is_agy_cli_allowed_for_client(agy_mgr)
         scope_tag = "local" if is_local else ("lan_cli" if cli_allowed else "lan_nocli")
         etag = f"{w.compute_data_etag(handler.store)}-{scope_tag}"
-        if handler.headers.get("If-None-Match") == etag:
+        if path == "/api/live" and handler.headers.get("If-None-Match") == etag:
             handler._send_not_modified(etag)
             return True
         live_data = dict(w.build_state_payload(handler.store))
@@ -181,18 +181,20 @@ def handle_raw_post(handler: Any, path: str, parsed: ParseResult, ctype: str) ->
         or COMPANION.verify_pin(pin_val)
     )
     if pin_ok:
+        from core.companion import make_lan_auth_cookie
         w._lan_auth_clear_failure(client_ip)
         auth_tok = COMPANION.auth_token or w.LAN_AUTH_TOKEN
+        cookie_hdr = make_lan_auth_cookie(auth_tok)
         if ctype == "application/json":
             handler._send_bytes(
                 json.dumps({"ok": True}).encode("utf-8"),
                 "application/json; charset=utf-8",
-                extra_headers={"Set-Cookie": f"agy_lan_token={auth_tok}; Path=/; HttpOnly; SameSite=Lax"},
+                extra_headers={"Set-Cookie": cookie_hdr},
             )
         else:
             handler.send_response(302)
             handler.send_header("Location", "/m")
-            handler.send_header("Set-Cookie", f"agy_lan_token={auth_tok}; Path=/; HttpOnly; SameSite=Lax")
+            handler.send_header("Set-Cookie", cookie_hdr)
             handler.end_headers()
     else:
         lock_now = w._lan_auth_record_failure(client_ip)

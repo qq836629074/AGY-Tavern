@@ -2,18 +2,29 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
+import json
 import secrets
 import socket
 import sys
 import threading
 import time
 from http.server import ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Callable
 
 
 MIN_PIN_LENGTH = 4
 MAX_PIN_LENGTH = 12
+LAN_COOKIE_MAX_AGE = 30 * 24 * 3600  # 30 days persistent cookie
+
+
+def make_lan_auth_cookie(token: str, *, clear: bool = False) -> str:
+    """Build a persistent (or clearing) Set-Cookie header value for LAN companion auth."""
+    if clear or not token:
+        return "agy_lan_token=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax"
+    return f"agy_lan_token={token}; Path=/; Max-Age={LAN_COOKIE_MAX_AGE}; HttpOnly; SameSite=Lax"
 
 
 class _CompanionHTTPServer(ThreadingHTTPServer):
@@ -137,6 +148,42 @@ class CompanionManager:
         self._thread: threading.Thread | None = None
         self._handler_cls: Any = None
         self._started_at: float = 0.0
+        self._auth_state_path: Path = Path(__file__).resolve().parent.parent / "data" / "companion_auth.json"
+
+    @staticmethod
+    def _hash_pin(pin: str) -> str:
+        return hashlib.sha256(str(pin or "").encode("utf-8")).hexdigest()
+
+    def _load_or_mint_token(self, pin: str, *, force_rotate: bool = False) -> str:
+        """Reuse persisted auth_token when the same PIN is active across restarts; rotate on PIN change or explicit reset."""
+        pin_hash = self._hash_pin(pin)
+        if not force_rotate:
+            try:
+                if self._auth_state_path.is_file():
+                    saved = json.loads(self._auth_state_path.read_text(encoding="utf-8"))
+                    if (
+                        isinstance(saved, dict)
+                        and isinstance(saved.get("pin_hash"), str)
+                        and isinstance(saved.get("auth_token"), str)
+                        and len(saved["auth_token"]) >= 32
+                        and secrets.compare_digest(saved["pin_hash"], pin_hash)
+                    ):
+                        return saved["auth_token"]
+            except Exception:
+                pass
+        tok = secrets.token_hex(24)
+        self._persist_token(pin_hash, tok)
+        return tok
+
+    def _persist_token(self, pin_hash: str, token: str) -> None:
+        try:
+            self._auth_state_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"pin_hash": pin_hash, "auth_token": token, "updated_at": int(time.time())}
+            tmp = self._auth_state_path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self._auth_state_path)
+        except Exception:
+            pass
 
     def configure_main(
         self,
@@ -157,7 +204,7 @@ class CompanionManager:
                 self._bound_by_main = True
                 self._companion_port = self._main_port
                 self._pin_code = pin_val
-                self._auth_token = secrets.token_hex(24)
+                self._auth_token = self._load_or_mint_token(pin_val, force_rotate=False)
                 self._started_at = time.time()
             else:
                 self._enabled = False
@@ -241,9 +288,11 @@ class CompanionManager:
             validated_pin = self._validate_custom_pin(custom_pin) if has_custom else ""
             if self._enabled:
                 if has_custom:
+                    pin_changed = not secrets.compare_digest(validated_pin, self._pin_code)
                     self._pin_code = validated_pin
-                    self._auth_token = secrets.token_hex(24)
-                    self._pair_codes.clear()
+                    if pin_changed:
+                        self._auth_token = self._load_or_mint_token(validated_pin, force_rotate=True)
+                        self._pair_codes.clear()
                 return self.get_status()
 
             if self._handler_cls is None:
@@ -274,7 +323,7 @@ class CompanionManager:
             self._server = srv
             self._companion_port = chosen_port
             self._pin_code = validated_pin if has_custom else self._gen_pin()
-            self._auth_token = secrets.token_hex(24)
+            self._auth_token = self._load_or_mint_token(self._pin_code, force_rotate=not has_custom)
             self._pair_codes.clear()
             self._enabled = True
             self._started_at = time.time()
@@ -316,7 +365,7 @@ class CompanionManager:
                 raise RuntimeError("请先开启手机伴侣局域网服务")
             has_custom = custom_pin is not None and str(custom_pin) != ""
             self._pin_code = self._validate_custom_pin(custom_pin) if has_custom else self._gen_pin()
-            self._auth_token = secrets.token_hex(24)
+            self._auth_token = self._load_or_mint_token(self._pin_code, force_rotate=True)
             self._pair_codes.clear()
             return self.get_status()
 

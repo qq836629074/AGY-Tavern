@@ -389,11 +389,14 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         except EdgeTtsError as exc:
             if getattr(exc, "circuit_open", False):
                 handler._send_json(
-                    {"ok": False, "circuit_open": True, "error": str(exc)},
+                    {"ok": False, "circuit_open": True, "error": str(exc), "status_code": 503},
                     status=503,
                 )
                 return True
-            handler._send_json({"ok": False, "error": str(exc)}, status=502)
+            err_code = int(getattr(exc, "status_code", 502) or 502)
+            if err_code not in (400, 401, 403, 404, 429, 500, 502, 503, 504):
+                err_code = 502
+            handler._send_json({"ok": False, "error": str(exc), "status_code": err_code}, status=err_code)
             return True
         except Exception as exc:
             handler._send_json({"ok": False, "error": str(exc)}, status=500)
