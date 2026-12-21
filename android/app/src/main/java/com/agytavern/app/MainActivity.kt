@@ -1165,8 +1165,8 @@ class MainActivity : AppCompatActivity() {
             window.statusBarColor = if (isImmersiveStatusBar && !isVnFullscreen) Color.TRANSPARENT else bgColor
             window.navigationBarColor = bgColor
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                window.isStatusBarContrastEnforcementEnabled = false
-                window.isNavigationBarContrastEnforcementEnabled = false
+                window.isStatusBarContrastEnforced = false
+                window.isNavigationBarContrastEnforced = false
             }
         } catch (_: Exception) {
         }
