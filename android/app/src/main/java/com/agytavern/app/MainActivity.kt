@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -46,6 +47,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -202,7 +204,12 @@ class MainActivity : AppCompatActivity() {
         }
         super.onCreate(savedInstanceState)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -347,6 +354,23 @@ class MainActivity : AppCompatActivity() {
             )
         )
         setContentView(root)
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            if (isVnFullscreen) {
+                view.setPadding(0, 0, 0, 0)
+            } else if (isImmersiveStatusBar) {
+                val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
+                val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
+                val cutout = insets.displayCutout
+                val topPad = cutout?.safeInsetTop ?: 0
+                val leftPad = maxOf(nav.left, cutout?.safeInsetLeft ?: 0)
+                val rightPad = maxOf(nav.right, cutout?.safeInsetRight ?: 0)
+                val bottomPad = maxOf(nav.bottom, ime.bottom)
+                view.setPadding(leftPad, topPad, rightPad, bottomPad)
+            } else {
+                view.setPadding(0, 0, 0, 0)
+            }
+            insets
+        }
         applySystemBarStyle(currentSystemBarBgColor, currentSystemBarIsLight)
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -359,16 +383,27 @@ class MainActivity : AppCompatActivity() {
                     applyFullscreenLandscape(false)
                     return
                 }
-                if (webView.canGoBack()) {
-                    webView.goBack()
+                if (splashContainer.visibility == View.VISIBLE) {
+                    handleDoubleBackExit()
                     return
                 }
-                val now = System.currentTimeMillis()
-                if (now - lastBackPressAt < 2000L) {
-                    finish()
-                } else {
-                    lastBackPressAt = now
-                    Toast.makeText(this@MainActivity, "再按一次返回键退出 AGY-Tavern", Toast.LENGTH_SHORT).show()
+                webView.evaluateJavascript(
+                    "(function(){try{return typeof window.__agyHandleBack==='function'?Boolean(window.__agyHandleBack()):false;}catch(e){return false;}})()"
+                ) { rawResult ->
+                    val handled = rawResult?.trim()?.trim('"')?.equals("true", ignoreCase = true) == true
+                    if (handled) return@evaluateJavascript
+                    val curPath = try {
+                        Uri.parse(webView.url ?: "").path ?: ""
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    val isMinimalMode = curPath == "/m" || curPath.startsWith("/m/") ||
+                        curPath == "/reader" || curPath.startsWith("/reader/")
+                    if (!isMinimalMode && webView.canGoBack()) {
+                        webView.goBack()
+                        return@evaluateJavascript
+                    }
+                    handleDoubleBackExit()
                 }
             }
         })
@@ -1103,6 +1138,16 @@ class MainActivity : AppCompatActivity() {
         return File(dir, "${stem}_${System.currentTimeMillis()}$ext")
     }
 
+    private fun handleDoubleBackExit() {
+        val now = System.currentTimeMillis()
+        if (now - lastBackPressAt < 2000L) {
+            finish()
+        } else {
+            lastBackPressAt = now
+            Toast.makeText(this@MainActivity, "再按一次返回键退出 AGY-Tavern", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun flushCookiesSafely() {
         try {
             CookieManager.getInstance().flush()
@@ -1116,8 +1161,13 @@ class MainActivity : AppCompatActivity() {
         currentSystemBarIsLight = isLightBg
         try {
             window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
-            window.statusBarColor = bgColor
+            window.setBackgroundDrawable(ColorDrawable(bgColor))
+            window.statusBarColor = if (isImmersiveStatusBar && !isVnFullscreen) Color.TRANSPARENT else bgColor
             window.navigationBarColor = bgColor
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                window.isStatusBarContrastEnforcementEnabled = false
+                window.isNavigationBarContrastEnforcementEnabled = false
+            }
         } catch (_: Exception) {
         }
         if (::rootContainer.isInitialized) {
@@ -1135,11 +1185,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun applyImmersiveStatusBar(hidden: Boolean) {
         isImmersiveStatusBar = hidden
         if (isVnFullscreen) return
         try {
-            val controller = WindowCompat.getInsetsController(window, window.decorView)
+            WindowCompat.setDecorFitsSystemWindows(window, !hidden)
+            window.setBackgroundDrawable(ColorDrawable(currentSystemBarBgColor))
+            window.statusBarColor = if (hidden) Color.TRANSPARENT else currentSystemBarBgColor
+            window.navigationBarColor = currentSystemBarBgColor
+            if (::rootContainer.isInitialized) {
+                rootContainer.setBackgroundColor(currentSystemBarBgColor)
+                if (!hidden) rootContainer.setPadding(0, 0, 0, 0)
+            }
+            val targetView = if (::rootContainer.isInitialized) rootContainer else window.decorView
+            val controller = WindowCompat.getInsetsController(window, targetView)
+            controller.isAppearanceLightStatusBars = currentSystemBarIsLight
+            controller.isAppearanceLightNavigationBars = currentSystemBarIsLight
             if (hidden) {
                 controller.systemBarsBehavior =
                     WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -1147,10 +1209,14 @@ class MainActivity : AppCompatActivity() {
             } else {
                 controller.show(WindowInsetsCompat.Type.statusBars())
             }
+            if (::rootContainer.isInitialized) {
+                ViewCompat.requestApplyInsets(rootContainer)
+            }
         } catch (_: Exception) {
         }
     }
 
+    @Suppress("DEPRECATION")
     private fun applyFullscreenLandscape(enabled: Boolean) {
         isVnFullscreen = enabled
         requestedOrientation = if (enabled) {
@@ -1158,20 +1224,17 @@ class MainActivity : AppCompatActivity() {
         } else {
             ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
-        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        val targetView = if (::rootContainer.isInitialized) rootContainer else window.decorView
+        val controller = WindowCompat.getInsetsController(window, targetView)
         if (enabled) {
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+            if (::rootContainer.isInitialized) rootContainer.setPadding(0, 0, 0, 0)
             controller.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
             controller.hide(WindowInsetsCompat.Type.systemBars())
         } else {
             controller.show(WindowInsetsCompat.Type.navigationBars())
-            if (isImmersiveStatusBar) {
-                controller.systemBarsBehavior =
-                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                controller.hide(WindowInsetsCompat.Type.statusBars())
-            } else {
-                controller.show(WindowInsetsCompat.Type.statusBars())
-            }
+            applyImmersiveStatusBar(isImmersiveStatusBar)
         }
     }
 

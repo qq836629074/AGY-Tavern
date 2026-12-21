@@ -152,6 +152,41 @@ function closeModal(id) {
   if (el) el.classList.remove("open");
 }
 
+window.__agyHandleBack = function () {
+  if (typeof TOPBAR_ACT_POPOVER_OPEN !== "undefined" && TOPBAR_ACT_POPOVER_OPEN && typeof closeTopbarActPopover === "function") {
+    closeTopbarActPopover();
+    return true;
+  }
+  const themePop = document.getElementById("themePopover");
+  if (themePop && themePop.classList.contains("open")) {
+    themePop.classList.remove("open");
+    return true;
+  }
+  const openModals = Array.from(
+    document.querySelectorAll(
+      ".modal-backdrop.open, .av-modal.open, .sce-backdrop.open, .agy-ce-backdrop.open, .extc-backdrop.open, .wt-modal-backdrop.open, .mp-modal.open"
+    )
+  );
+  if (openModals.length) {
+    const topModal = openModals[openModals.length - 1];
+    topModal.classList.remove("open");
+    return true;
+  }
+  const lmBackdrop = document.querySelector(".agy-lm-modal-backdrop");
+  if (lmBackdrop) {
+    lmBackdrop.remove();
+    return true;
+  }
+  const shell = document.getElementById("appShell");
+  if (shell && (shell.classList.contains("mobile-left-open") || shell.classList.contains("mobile-right-open") || document.body.classList.contains("mobile-drawer-open"))) {
+    if (window.MobileNav && typeof window.MobileNav.close === "function") {
+      window.MobileNav.close();
+      return true;
+    }
+  }
+  return false;
+};
+
 async function refresh(force = false) {
   if (!force && (document.visibilityState === "hidden" || IS_REFRESHING || isUserBusyEditing())) return;
   if (IS_REFRESHING) return;

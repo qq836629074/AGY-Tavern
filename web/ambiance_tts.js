@@ -694,6 +694,8 @@ function _cleanTextForTts(raw) {
     .trim();
 }
 
+const _TTS_SPEAKABLE_RE = /[A-Za-z0-9\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+
 function _splitTtsChunks(text) {
   const clean = _cleanTextForTts(text);
   if (!clean) return [];
@@ -704,13 +706,13 @@ function _splitTtsChunks(text) {
     const p = part.trim();
     if (!p) continue;
     if ((buf + p).length > 110 && buf) {
-      chunks.push(buf.trim());
+      if (_TTS_SPEAKABLE_RE.test(buf)) chunks.push(buf.trim());
       buf = p;
     } else {
       buf += (buf ? " " : "") + p;
     }
   }
-  if (buf.trim()) chunks.push(buf.trim());
+  if (buf.trim() && _TTS_SPEAKABLE_RE.test(buf)) chunks.push(buf.trim());
   return chunks;
 }
 
@@ -856,23 +858,45 @@ async function _speakChunksEdge(chunks, token, allowSystemFallback) {
     const curIdx = idx;
     const key = `${token}:${curIdx}`;
     try {
-      let entry = _TTS_PREFETCH.get(key);
-      if (!entry) {
-        _prefetchTavernChunk(curIdx, chunks, token);
-        entry = _TTS_PREFETCH.get(key);
-      }
       _prefetchTavernChunk(curIdx + 1, chunks, token);
-      _TTS_ACTIVE_ABORT = entry ? entry.ctrl : null;
-      const blobUrl = entry ? await entry.promise : "";
-      if (entry && _TTS_PREFETCH.get(key) === entry) {
-        entry.blobUrl = "";
-        _TTS_PREFETCH.delete(key);
+      _prefetchTavernChunk(curIdx + 2, chunks, token);
+      let blobUrl = "";
+      let lastFetchErr = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (token !== TTS_STOP_TOKEN) return;
+        try {
+          if (attempt === 0) {
+            let entry = _TTS_PREFETCH.get(key);
+            if (!entry) {
+              _prefetchTavernChunk(curIdx, chunks, token);
+              entry = _TTS_PREFETCH.get(key);
+            }
+            _TTS_ACTIVE_ABORT = entry ? entry.ctrl : null;
+            blobUrl = entry ? await entry.promise : "";
+            if (entry && _TTS_PREFETCH.get(key) === entry) {
+              entry.blobUrl = "";
+              _TTS_PREFETCH.delete(key);
+            }
+          } else {
+            await new Promise((r) => setTimeout(r, attempt === 1 ? 350 : 900));
+            if (token !== TTS_STOP_TOKEN) return;
+            const ctrl = new AbortController();
+            _TTS_ACTIVE_ABORT = ctrl;
+            blobUrl = await _fetchTavernEdgeAudio(chunks[curIdx], token, ctrl.signal);
+          }
+          if (blobUrl) break;
+          lastFetchErr = new Error("未获取到 Edge 音频");
+        } catch (fetchErr) {
+          if (fetchErr && fetchErr.name === "AbortError") throw fetchErr;
+          lastFetchErr = fetchErr;
+          if (fetchErr && Number(fetchErr.status) === 400) break;
+        }
       }
       if (token !== TTS_STOP_TOKEN) {
         if (blobUrl) { try { URL.revokeObjectURL(blobUrl); } catch {} }
         return;
       }
-      if (!blobUrl) throw new Error("未获取到 Edge 音频");
+      if (!blobUrl) throw (lastFetchErr || new Error("未获取到 Edge 音频"));
 
       _releaseTavernBlobUrl();
       _TTS_ACTIVE_BLOB_URL = blobUrl;

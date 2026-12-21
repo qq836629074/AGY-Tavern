@@ -3419,12 +3419,13 @@
   async function init() {
     bindEvents();
     await Promise.all([refreshSources().catch(() => {}), refreshShelfBooks().catch(() => {})]);
-    if (isNovelsTabActive()) injectOnlineBooksIntoShelf();
+    if (isNovelsTabActive()) injectOnlineBooksIntoShelf(true);
   }
 
   // Register bridge so ReaderPager, ReaderTTS, and ReaderToolsUI seamlessly support online books
   window.ReaderOnlineBridge = {
     isActive: isOnlineReading,
+    exit: exitOnlineReader,
     getContext: () => (L.onlineBook && L.onlineChapter) ? {
       book_id: L.onlineBook.book_id,
       book_name: L.onlineBook.name,
@@ -3487,6 +3488,9 @@
     openSourcesSheet,
     openSourceCookieSheet,
     enterDiscoverTab,
+    leaveDiscoverTab,
+    isDiscoverActive: () => Boolean(L.discoverActive),
+    injectOnlineBooks: injectOnlineBooksIntoShelf,
     openOnlineBook,
     openSwitchSourceSheet,
     refreshSources,

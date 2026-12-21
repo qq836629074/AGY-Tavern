@@ -28,7 +28,7 @@
   ];
 
   const S = {
-    view: "shelf", shelfTab: "theaters", live: null, progressMap: {}, metaMap: {},
+    view: "shelf", shelfTab: "novels", live: null, progressMap: {}, metaMap: {},
     coverTargetNovelId: "", novel: null, novelReqSeq: 0, tocCache: {}, menuVisible: false, moreOpen: false,
     streaming: false, abortCtrl: null, toastTimer: null, saveTimer: null, lastScrollY: 0, isComposing: false,
     prefs: {
@@ -1520,6 +1520,63 @@
       });
     }
     bindEvents();
+    window.__agyHandleBack = function () {
+      const morePop = $("morePopover");
+      if (S.moreOpen || (morePop && !morePop.classList.contains("hidden"))) {
+        closeMorePopover();
+        if (window.ReaderOnlineBridge && window.ReaderOnlineBridge.pagerHooks && typeof window.ReaderOnlineBridge.pagerHooks.closeMenusIfOpen === "function") {
+          window.ReaderOnlineBridge.pagerHooks.closeMenusIfOpen();
+        }
+        return true;
+      }
+      const sheetBg = $("sheetBackdrop");
+      if (sheetBg && !sheetBg.classList.contains("hidden")) {
+        closeSheet();
+        const panel = $("sheetPanel");
+        if (panel) panel.classList.remove("legado-sheet-wide", "toc-half-sheet");
+        return true;
+      }
+      const selBar = $("readerSelBar");
+      if (selBar && !selBar.classList.contains("hidden")) {
+        selBar.classList.add("hidden");
+        try { const sel = window.getSelection && window.getSelection(); if (sel) sel.removeAllRanges(); } catch (_) {}
+        return true;
+      }
+      if (window.ReaderOnlineBridge && typeof window.ReaderOnlineBridge.isActive === "function" && window.ReaderOnlineBridge.isActive()) {
+        if (window.__agyOnlineMenuVisible && window.ReaderOnlineBridge.pagerHooks && typeof window.ReaderOnlineBridge.pagerHooks.closeMenusIfOpen === "function") {
+          window.ReaderOnlineBridge.pagerHooks.closeMenusIfOpen();
+          return true;
+        }
+        if (typeof window.ReaderOnlineBridge.exit === "function") {
+          window.ReaderOnlineBridge.exit();
+          return true;
+        }
+      }
+      if (S.view === "novel" || S.view === "theater") {
+        if (S.menuVisible) {
+          setMenuVisible(false);
+          return true;
+        }
+        handleAction({ dataset: { action: "back-shelf" } });
+        return true;
+      }
+      if (window.ReaderLegado && typeof window.ReaderLegado.isDiscoverActive === "function" && window.ReaderLegado.isDiscoverActive()) {
+        if (typeof window.ReaderLegado.leaveDiscoverTab === "function") window.ReaderLegado.leaveDiscoverTab();
+        S.shelfTab = "novels";
+        renderShelf();
+        if (typeof window.ReaderLegado.injectOnlineBooks === "function") window.ReaderLegado.injectOnlineBooks(false);
+        return true;
+      }
+      if (S.shelfTab !== "novels") {
+        S.shelfTab = "novels";
+        renderShelf();
+        if (window.ReaderLegado && typeof window.ReaderLegado.injectOnlineBooks === "function") {
+          window.ReaderLegado.injectOnlineBooks(false);
+        }
+        return true;
+      }
+      return false;
+    };
     try { await Promise.all([refreshLiveState(), refreshProgressMap(), refreshMetaMap()]); renderShelf(); }
     catch (err) { showToast("初始化失败：" + err.message, 4000); renderShelf(); }
     try { if (!localStorage.getItem(GUIDE_KEY)) openGuideSheet(); } catch (_) {}

@@ -163,6 +163,7 @@ EDGE_VOICES: list[dict[str, str]] = [
 
 _VOICE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{3,80}$")
 _CTRL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\ud800-\udfff]")
+_SPEAKABLE_CHAR_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
 _SENTENCE_SPLIT_RE = re.compile(r"([。！？；!?;…\n]+)")
 _RATE_PCT_RE = re.compile(r"^([+-]?\d+(?:\.\d+)?)\s*%$")
 _RATE_NUM_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?$")
@@ -542,7 +543,8 @@ def _split_text_chunks(text: str, max_chars: int = MAX_CHUNK_CHARS) -> list[str]
                 buf = piece
     if buf.strip():
         chunks.append(buf.strip())
-    return chunks
+    speakable = [c for c in chunks if _SPEAKABLE_CHAR_RE.search(c)]
+    return speakable if speakable else chunks
 
 
 def _build_ssml(text: str, voice: str, rate: str, pitch: str) -> str:
@@ -924,115 +926,125 @@ def _synthesize_chunk(
     sec_ms_gec: str | None = None,
     sec_ms_gec_version: str = SEC_MS_GEC_VERSION,
     _retried_skew: bool = False,
+    max_attempts: int = 3,
 ) -> bytes:
-    conn_id = uuid.uuid4().hex
-    gec = sec_ms_gec or generate_sec_ms_gec(
-        trusted_token=trusted_token,
-        version=sec_ms_gec_version,
-    )
-    query = (
-        f"TrustedClientToken={trusted_token}"
-        f"&Sec-MS-GEC={gec}"
-        f"&Sec-MS-GEC-Version={sec_ms_gec_version}"
-        f"&ConnectionId={conn_id}"
-    )
-    ws = _EdgeWebSocketClient(
-        EDGE_WSS_HOST,
-        EDGE_WSS_PORT,
-        f"{EDGE_WSS_PATH}?{query}",
-        timeout=timeout,
-    )
-    audio_parts: list[bytes] = []
-    turn_ended = False
+    attempts = max(1, int(max_attempts))
+    total_budget = max(4.0, float(timeout))
+    overall_deadline = time.monotonic() + total_budget + (attempts - 1) * 4.0
+    last_exc: EdgeTtsError | None = None
+    skew_adjusted = bool(_retried_skew)
 
-    try:
+    for attempt in range(attempts):
+        remaining = overall_deadline - time.monotonic()
+        if remaining <= 1.0 and attempt > 0:
+            break
+        attempt_timeout = min(total_budget, max(4.0, remaining))
+        conn_id = uuid.uuid4().hex
+        gec = sec_ms_gec or generate_sec_ms_gec(
+            trusted_token=trusted_token,
+            version=sec_ms_gec_version,
+        )
+        query = (
+            f"TrustedClientToken={trusted_token}"
+            f"&Sec-MS-GEC={gec}"
+            f"&Sec-MS-GEC-Version={sec_ms_gec_version}"
+            f"&ConnectionId={conn_id}"
+        )
+        ws = _EdgeWebSocketClient(
+            EDGE_WSS_HOST,
+            EDGE_WSS_PORT,
+            f"{EDGE_WSS_PATH}?{query}",
+            timeout=attempt_timeout,
+        )
+        audio_parts: list[bytes] = []
+        turn_ended = False
+
         try:
             ws.connect()
+            ts = _date_to_edge_str()
+            config_payload = (
+                f"X-Timestamp:{ts}\r\n"
+                "Content-Type:application/json; charset=utf-8\r\n"
+                "Path:speech.config\r\n\r\n"
+                '{"context":{"synthesis":{"audio":{"metadataoptions":'
+                '{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},'
+                f'"outputFormat":"{output_format}"'
+                "}}}}"
+            )
+            ws.send_text(config_payload)
+
+            req_id = uuid.uuid4().hex
+            ssml = _build_ssml(chunk_text, voice=voice, rate=rate, pitch=pitch)
+            ssml_payload = (
+                f"X-RequestId:{req_id}\r\n"
+                "Content-Type:application/ssml+xml\r\n"
+                f"X-Timestamp:{ts}Z\r\n"
+                "Path:ssml\r\n\r\n"
+                f"{ssml}"
+            )
+            ws.send_text(ssml_payload)
+
+            while not turn_ended:
+                try:
+                    opcode, payload = ws.recv_message()
+                except EOFError:
+                    break
+                except socket.timeout as exc:
+                    raise EdgeTtsError(f"Edge-TTS stream timed out: {exc}", status_code=504) from exc
+
+                if opcode == 0x8:
+                    break
+                if opcode == 0x1:
+                    text_msg = payload.decode("utf-8", errors="replace")
+                    head_text = text_msg.split("\r\n\r\n", 1)[0]
+                    headers = _parse_headers(head_text)
+                    if headers.get("path", "").lower() == "turn.end":
+                        turn_ended = True
+                elif opcode == 0x2:
+                    if len(payload) < 2:
+                        continue
+                    (header_len,) = struct.unpack("!H", payload[:2])
+                    if 2 + header_len > len(payload):
+                        continue
+                    bin_head = payload[2 : 2 + header_len].decode("utf-8", errors="replace")
+                    headers = _parse_headers(bin_head)
+                    if headers.get("path", "").lower() == "audio":
+                        audio_bytes = payload[2 + header_len :]
+                        if audio_bytes:
+                            audio_parts.append(audio_bytes)
+
+            ws.send_close()
+            audio = b"".join(audio_parts)
+            if not audio:
+                raise EdgeTtsError("Edge-TTS returned empty audio stream", status_code=502)
+            return audio
         except EdgeTtsError as exc:
+            last_exc = exc
             if (
                 exc.status_code == 403
-                and not _retried_skew
+                and not skew_adjusted
                 and sec_ms_gec is None
                 and _adjust_clock_skew_from_date(exc.server_date)
             ):
-                ws.close()
-                return _synthesize_chunk(
-                    chunk_text,
-                    voice=voice,
-                    rate=rate,
-                    pitch=pitch,
-                    timeout=timeout,
-                    output_format=output_format,
-                    trusted_token=trusted_token,
-                    sec_ms_gec=None,
-                    sec_ms_gec_version=sec_ms_gec_version,
-                    _retried_skew=True,
-                )
-            raise
-        ts = _date_to_edge_str()
-        config_payload = (
-            f"X-Timestamp:{ts}\r\n"
-            "Content-Type:application/json; charset=utf-8\r\n"
-            "Path:speech.config\r\n\r\n"
-            '{"context":{"synthesis":{"audio":{"metadataoptions":'
-            '{"sentenceBoundaryEnabled":"false","wordBoundaryEnabled":"false"},'
-            f'"outputFormat":"{output_format}"'
-            "}}}}"
-        )
-        ws.send_text(config_payload)
+                skew_adjusted = True
+            retryable = exc.status_code in (403, 429, 500, 502, 503, 504)
+            if not retryable or attempt + 1 >= attempts:
+                raise
+        except (OSError, ssl.SSLError) as exc:
+            last_exc = EdgeTtsError(f"Edge-TTS stream error: {exc}", status_code=502)
+            if attempt + 1 >= attempts:
+                raise last_exc from exc
+        finally:
+            ws.close()
 
-        req_id = uuid.uuid4().hex
-        ssml = _build_ssml(chunk_text, voice=voice, rate=rate, pitch=pitch)
-        ssml_payload = (
-            f"X-RequestId:{req_id}\r\n"
-            "Content-Type:application/ssml+xml\r\n"
-            f"X-Timestamp:{ts}Z\r\n"
-            "Path:ssml\r\n\r\n"
-            f"{ssml}"
-        )
-        ws.send_text(ssml_payload)
+        # Brief backoff with fresh ConnectionId / MUID / Sec-MS-GEC on transient glitches
+        delay = 0.25 if attempt == 0 else 0.6
+        if overall_deadline - time.monotonic() > delay + 1.0:
+            time.sleep(delay)
 
-        while not turn_ended:
-            try:
-                opcode, payload = ws.recv_message()
-            except EOFError:
-                break
-            except socket.timeout as exc:
-                raise EdgeTtsError(f"Edge-TTS stream timed out: {exc}", status_code=504) from exc
-
-            if opcode == 0x8:
-                break
-            if opcode == 0x1:
-                text_msg = payload.decode("utf-8", errors="replace")
-                head_text = text_msg.split("\r\n\r\n", 1)[0]
-                headers = _parse_headers(head_text)
-                if headers.get("path", "").lower() == "turn.end":
-                    turn_ended = True
-            elif opcode == 0x2:
-                if len(payload) < 2:
-                    continue
-                (header_len,) = struct.unpack("!H", payload[:2])
-                if 2 + header_len > len(payload):
-                    continue
-                bin_head = payload[2 : 2 + header_len].decode("utf-8", errors="replace")
-                headers = _parse_headers(bin_head)
-                if headers.get("path", "").lower() == "audio":
-                    audio_bytes = payload[2 + header_len :]
-                    if audio_bytes:
-                        audio_parts.append(audio_bytes)
-
-        ws.send_close()
-    except EdgeTtsError:
-        raise
-    except (OSError, ssl.SSLError) as exc:
-        raise EdgeTtsError(f"Edge-TTS stream error: {exc}", status_code=502) from exc
-    finally:
-        ws.close()
-
-    audio = b"".join(audio_parts)
-    if not audio:
-        raise EdgeTtsError("Edge-TTS returned empty audio stream", status_code=502)
-    return audio
+    if last_exc is not None:
+        raise last_exc
+    raise EdgeTtsError("Edge-TTS synthesis failed", status_code=502)
 
 
 def _get_key_lock(cache_key: str) -> threading.Lock:

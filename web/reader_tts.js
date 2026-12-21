@@ -77,6 +77,8 @@
     segments: [],
     idx: 0,
     token: 0,
+    sessionToken: 0,
+    consecutiveErrors: 0,
     activeEl: null,
     audio: null,
     audioUnlocked: false,
@@ -253,6 +255,8 @@
     return out;
   }
 
+  const SPEAKABLE_RE = /[A-Za-z0-9\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/;
+
   function buildSegments() {
     const art = $("readerArticle");
     if (!art) return [];
@@ -260,9 +264,11 @@
     const segs = [];
     nodes.forEach((el) => {
       const text = (el.textContent || "").trim();
-      if (!text) return;
+      if (!text || !SPEAKABLE_RE.test(text)) return;
       const chunks = splitSentences(text, 150);
-      chunks.forEach((chunk) => segs.push({ el, text: chunk }));
+      chunks.forEach((chunk) => {
+        if (SPEAKABLE_RE.test(chunk)) segs.push({ el, text: chunk });
+      });
     });
     return segs;
   }
@@ -291,6 +297,7 @@
   }
 
   function clearPrefetch() {
+    T.sessionToken += 1;
     T.prefetch.forEach((entry) => {
       if (entry && entry.ctrl) {
         try { entry.ctrl.abort(); } catch (_) {}
@@ -300,6 +307,20 @@
       }
     });
     T.prefetch.clear();
+  }
+
+  function prunePrefetchWindow(minIdx, maxIdx) {
+    T.prefetch.forEach((entry, k) => {
+      if (k < minIdx || k > maxIdx) {
+        if (entry && entry.ctrl) {
+          try { entry.ctrl.abort(); } catch (_) {}
+        }
+        if (entry && entry.blobUrl) {
+          try { URL.revokeObjectURL(entry.blobUrl); } catch (_) {}
+        }
+        T.prefetch.delete(k);
+      }
+    });
   }
 
   function abortInflightAudio() {
@@ -323,11 +344,15 @@
         T.audio.onerror = null;
         T.audio.pause();
         T.audio.muted = false;
-        T.audio.removeAttribute("src");
-        T.audio.load();
+        if (!options.keepAudioSrc) {
+          T.audio.removeAttribute("src");
+          T.audio.load();
+        }
       } catch (_) {}
     }
-    releaseActiveBlobUrl();
+    if (!options.keepAudioSrc) {
+      releaseActiveBlobUrl();
+    }
     if (options.skipSpeechCancel) return false;
     return cancelSpeechIfActive();
   }
@@ -502,7 +527,7 @@
     const ctrl = new AbortController();
     T.previewAbortCtrl = ctrl;
     try {
-      const blobUrl = await fetchEdgeAudio("你好呀，这是内置 Edge 高清语音的试听效果。", T.token, ctrl.signal, voiceName);
+      const blobUrl = await fetchEdgeAudio("你好呀，这是内置 Edge 高清语音的试听效果。", T.sessionToken, ctrl.signal, voiceName);
       if (T.previewAbortCtrl !== ctrl || !blobUrl) {
         if (blobUrl) { try { URL.revokeObjectURL(blobUrl); } catch (_) {} }
         return;
@@ -724,7 +749,7 @@
     );
   }
 
-  async function fetchEdgeAudio(text, token, signal, voiceOverride) {
+  async function fetchEdgeAudio(text, sessionToken, signal, voiceOverride) {
     const voice = String(voiceOverride || T.edgeVoice || DEFAULT_EDGE_VOICE);
     let resp = await fetch("/api/tts/edge/speak", {
       method: "POST",
@@ -770,14 +795,14 @@
       throw new Error("未收到有效音频流");
     }
     const blobUrl = URL.createObjectURL(blob);
-    if (token !== T.token || (signal && signal.aborted)) {
+    if (sessionToken !== T.sessionToken || (signal && signal.aborted)) {
       try { URL.revokeObjectURL(blobUrl); } catch (_) {}
       return null;
     }
     return blobUrl;
   }
 
-  async function fetchExtAudio(text, token, signal) {
+  async function fetchExtAudio(text, sessionToken, signal) {
     const resp = await fetch("/api/ext/voice/speak", {
       method: "POST",
       credentials: "same-origin",
@@ -794,20 +819,21 @@
     const blob = await audioResp.blob();
     if (!blob || blob.size <= 0) throw new Error("扩展语音返回空音频");
     const blobUrl = URL.createObjectURL(blob);
-    if (token !== T.token || (signal && signal.aborted)) {
+    if (sessionToken !== T.sessionToken || (signal && signal.aborted)) {
       try { URL.revokeObjectURL(blobUrl); } catch (_) {}
       return null;
     }
     return blobUrl;
   }
 
-  function ensurePrefetch(segIdx, token) {
+  function ensurePrefetch(segIdx, sessionToken) {
     const backendEng = (T.engine === "auto" || T.engine === "edge") ? "edge" : (T.engine === "ext" ? "ext" : "");
     if (!backendEng || segIdx < 0 || segIdx >= T.segments.length) return;
+    if (sessionToken !== T.sessionToken) return;
     const voice = backendEng === "edge" ? T.edgeVoice : "";
     const rate = backendEng === "edge" ? T.rate : 1.0;
     const existing = T.prefetch.get(segIdx);
-    if (existing && existing.engine === backendEng && existing.voice === voice && existing.rate === rate) return;
+    if (existing && existing.sessionToken === sessionToken && existing.engine === backendEng && existing.voice === voice && existing.rate === rate) return;
     if (existing) {
       if (existing.ctrl) { try { existing.ctrl.abort(); } catch (_) {} }
       if (existing.blobUrl) { try { URL.revokeObjectURL(existing.blobUrl); } catch (_) {} }
@@ -816,10 +842,10 @@
 
     const seg = T.segments[segIdx];
     const ctrl = new AbortController();
-    const entry = { engine: backendEng, voice, rate, blobUrl: "", ctrl, promise: null };
+    const entry = { sessionToken, engine: backendEng, voice, rate, blobUrl: "", ctrl, promise: null };
     const fetcher = backendEng === "edge"
-      ? fetchEdgeAudio(seg.text, token, ctrl.signal, voice)
-      : fetchExtAudio(seg.text, token, ctrl.signal);
+      ? fetchEdgeAudio(seg.text, sessionToken, ctrl.signal, voice)
+      : fetchExtAudio(seg.text, sessionToken, ctrl.signal);
 
     entry.promise = fetcher
       .then((url) => {
@@ -1014,46 +1040,85 @@
     }
   }
 
+  function sleepMs(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async function fetchBlobWithRetry(engine, seg, segIdx, token, sessionToken) {
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (token !== T.token || !T.playing) return "";
+      let blobUrl = "";
+      try {
+        if (attempt === 0) {
+          let entry = T.prefetch.get(segIdx);
+          if (!entry || entry.engine !== engine || entry.sessionToken !== sessionToken) {
+            if ((engine === "edge" && (T.engine === "auto" || T.engine === "edge")) || (engine === "ext" && T.engine === "ext")) {
+              ensurePrefetch(segIdx, sessionToken);
+              entry = T.prefetch.get(segIdx);
+            } else {
+              entry = null;
+            }
+          }
+          if (entry) {
+            T.activeAbortCtrl = entry.ctrl;
+            blobUrl = await entry.promise;
+            if (T.prefetch.get(segIdx) === entry) {
+              entry.blobUrl = "";
+              T.prefetch.delete(segIdx);
+            }
+          } else {
+            const ctrl = new AbortController();
+            T.activeAbortCtrl = ctrl;
+            blobUrl = engine === "edge"
+              ? await fetchEdgeAudio(seg.text, sessionToken, ctrl.signal, T.edgeVoice)
+              : await fetchExtAudio(seg.text, sessionToken, ctrl.signal);
+          }
+        } else {
+          // Retry with a fresh request bypassing any stale prefetch state
+          await sleepMs(attempt === 1 ? 350 : 900);
+          if (token !== T.token || !T.playing) return "";
+          const ctrl = new AbortController();
+          T.activeAbortCtrl = ctrl;
+          blobUrl = engine === "edge"
+            ? await fetchEdgeAudio(seg.text, sessionToken, ctrl.signal, T.edgeVoice)
+            : await fetchExtAudio(seg.text, sessionToken, ctrl.signal);
+        }
+        if (token !== T.token || !T.playing) {
+          if (blobUrl) { try { URL.revokeObjectURL(blobUrl); } catch (_) {} }
+          return "";
+        }
+        if (blobUrl) return blobUrl;
+        lastErr = new Error("未获取到音频");
+      } catch (err) {
+        if (err && err.name === "AbortError") throw err;
+        lastErr = err;
+        // 400 (bad/empty text) doesn't benefit from retries
+        if (err && Number(err.status) === 400) break;
+      }
+    }
+    throw lastErr || new Error("未获取到音频");
+  }
+
   async function speakBlobEngine(engine, seg, token, opts) {
     const options = opts || {};
+    const sessionToken = T.sessionToken;
+    const curIdx = T.idx;
     try {
-      let entry = T.prefetch.get(T.idx);
-      if (!entry || entry.engine !== engine) {
-        if (engine === "edge" && (T.engine === "auto" || T.engine === "edge")) {
-          ensurePrefetch(T.idx, token);
-          entry = T.prefetch.get(T.idx);
-        } else if (engine === "ext" && T.engine === "ext") {
-          ensurePrefetch(T.idx, token);
-          entry = T.prefetch.get(T.idx);
-        } else {
-          entry = null;
-        }
-      }
+      prunePrefetchWindow(curIdx, curIdx + 3);
       if (T.engine === "auto" || T.engine === "edge" || T.engine === "ext") {
-        ensurePrefetch(T.idx + 1, token);
+        ensurePrefetch(curIdx + 1, sessionToken);
+        ensurePrefetch(curIdx + 2, sessionToken);
       }
 
-      let blobUrl = "";
-      if (entry) {
-        T.activeAbortCtrl = entry.ctrl;
-        blobUrl = await entry.promise;
-        if (T.prefetch.get(T.idx) === entry) {
-          entry.blobUrl = "";
-          T.prefetch.delete(T.idx);
-        }
-      } else {
-        const ctrl = new AbortController();
-        T.activeAbortCtrl = ctrl;
-        blobUrl = engine === "edge"
-          ? await fetchEdgeAudio(seg.text, token, ctrl.signal, T.edgeVoice)
-          : await fetchExtAudio(seg.text, token, ctrl.signal);
-      }
+      const blobUrl = await fetchBlobWithRetry(engine, seg, curIdx, token, sessionToken);
       if (token !== T.token || !T.playing) {
         if (blobUrl) { try { URL.revokeObjectURL(blobUrl); } catch (_) {} }
         return;
       }
       if (!blobUrl) throw new Error("未获取到音频");
 
+      T.consecutiveErrors = 0;
       await playAudioBlob(blobUrl, {
         playbackRate: engine === "edge" ? 1.0 : T.rate,
         onEnded: () => {
@@ -1074,6 +1139,14 @@
         stopWithError(options.prevReason + "；Edge 朗读也失败：" + curMsg, 5500);
         return;
       }
+      // Single bad/empty segment in a multi-segment chapter: skip smoothly instead of halting playback
+      const isAutoplayBlocked =
+        err && (err.name === "NotAllowedError" || /notallowederror|autoplay|user didn't interact/i.test(String(err.message || "")));
+      if (!isAutoplayBlocked && engine === "edge" && curIdx + 1 < T.segments.length && T.consecutiveErrors < 1) {
+        T.consecutiveErrors += 1;
+        onSegmentFinished(token);
+        return;
+      }
       handleBlobEngineFailure(engine, err, seg, token);
     }
   }
@@ -1090,10 +1163,12 @@
     }
     T.idx = Math.max(0, Math.min(T.segments.length - 1, T.idx));
     T.lastError = "";
+    if (!options.fromAutoNext) T.consecutiveErrors = 0;
     const token = ++T.token;
 
     const didCancelSpeech = stopAudioOnly({
       skipSpeechCancel: Boolean(options.fromAutoNext && T.engine === "system"),
+      keepAudioSrc: Boolean(options.fromAutoNext && T.engine !== "system"),
     });
 
     T.playing = true;
