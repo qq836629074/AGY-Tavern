@@ -9,6 +9,7 @@ import re
 import secrets
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -24,13 +25,41 @@ except ImportError:  # pragma: no cover
     quickjs = None
 
 _NODE_BIN: str | None = shutil.which("node")
-_ANDROID_JS_HANDLER: Callable[[str, float], dict[str, Any]] | None = None
+_ANDROID_JS_HANDLER: Callable[..., dict[str, Any]] | None = None
 _JS_CACHE_LOCK = threading.Lock()
 _JS_CACHE_STORE: dict[str, tuple[Any, float]] = {}
 
 _NODE_POOL_LOCK = threading.Lock()
 _NODE_IDLE_WORKERS: list[subprocess.Popen[bytes]] = []
 _NODE_POOL_MAX_IDLE = 2
+_NODE_RUNNER_FILE_LOCK = threading.Lock()
+_NODE_RUNNER_PATH: str | None = None
+
+
+def _ensure_node_runner_file(runner_src: str) -> str:
+    """Persist the Node VM runner script to a temp file to avoid huge `-e` CLI args on Windows."""
+    global _NODE_RUNNER_PATH
+    with _NODE_RUNNER_FILE_LOCK:
+        if _NODE_RUNNER_PATH:
+            import os
+            if os.path.isfile(_NODE_RUNNER_PATH):
+                return _NODE_RUNNER_PATH
+        digest = hashlib.sha256(runner_src.encode("utf-8")).hexdigest()[:12]
+        import os
+        path = os.path.join(tempfile.gettempdir(), f"agy_legado_node_runner_{digest}.js")
+        if not os.path.isfile(path):
+            tmp = f"{path}.{os.getpid()}.tmp"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                fh.write(runner_src)
+            try:
+                os.replace(tmp, path)
+            except OSError:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+        _NODE_RUNNER_PATH = path
+        return path
 
 
 def _shutdown_node_pool() -> None:
@@ -70,8 +99,9 @@ def _eval_via_persistent_node(runner_src: str, payload: dict[str, Any], timeout_
     if proc is None:
         env = dict(os.environ)
         env["AGY_NODE_DAEMON"] = "1"
+        runner_path = _ensure_node_runner_file(runner_src)
         proc = subprocess.Popen(
-            [_NODE_BIN, "-e", runner_src],  # type: ignore[list-item]
+            [_NODE_BIN, runner_path],  # type: ignore[list-item]
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -194,7 +224,7 @@ _RISK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
-def register_android_js_handler(fn: Callable[[str, float], dict[str, Any]] | None) -> None:
+def register_android_js_handler(fn: Callable[..., dict[str, Any]] | None) -> None:
     """Register (or clear) the Android native offscreen WebView V8 JS evaluator."""
     global _ANDROID_JS_HANDLER
     _ANDROID_JS_HANDLER = fn
@@ -266,6 +296,90 @@ class LegadoJsRuntime:
             ctx.set_memory_limit(self.memory_limit_bytes)
         return ctx
 
+    def _start_loopback_bridge(
+        self,
+        *,
+        rule_eval: Callable[[str, bool], Any] | None = None,
+        string_list_eval: Callable[[str, bool], list[str]] | None = None,
+        elements_eval: Callable[[str], list[Any]] | None = None,
+        content_setter: Callable[[Any, str], None] | None = None,
+    ) -> tuple[http.server.ThreadingHTTPServer, int, str]:
+        bridge_token = secrets.token_hex(12)
+        rt = self
+        ajax_count = 0
+
+        class _BridgeHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_POST(self):
+                nonlocal ajax_count
+                if self.headers.get("X-Bridge-Token") != bridge_token:
+                    self.send_response(403)
+                    self.end_headers()
+                    return
+                ln = int(self.headers.get("Content-Length") or 0)
+                raw_b = self.rfile.read(min(ln, 512 * 1024))
+                try:
+                    req_j = json.loads(raw_b.decode("utf-8", errors="replace"))
+                    kind = str(req_j.get("kind") or "")
+                    if kind == "rule_get_string":
+                        val = rule_eval(str(req_j.get("rule") or ""), bool(req_j.get("is_url", False))) if rule_eval else ""
+                        out = {"ok": True, "value": "" if val is None else str(val)}
+                    elif kind == "rule_get_string_list":
+                        vals = list(string_list_eval(str(req_j.get("rule") or ""), bool(req_j.get("is_url", False))) or []) if string_list_eval else []
+                        out = {"ok": True, "value": [str(x) for x in vals]}
+                    elif kind == "rule_get_elements":
+                        els = list(elements_eval(str(req_j.get("rule") or "")) or []) if elements_eval else []
+                        out = {"ok": True, "value": [str(x) for x in els]}
+                    elif kind == "rule_set_content":
+                        if content_setter is not None:
+                            content_setter(req_j.get("content"), str(req_j.get("base_url") or ""))
+                        out = {"ok": True}
+                    else:
+                        ajax_count += 1
+                        if ajax_count > rt.max_ajax_calls:
+                            out = {"ok": False, "error": f"ajax limit ({rt.max_ajax_calls})"}
+                        else:
+                            m = str(req_j.get("method") or "GET").upper()
+                            u = str(req_j.get("url") or "")
+                            b = str(req_j.get("body") or "")
+                            h = req_j.get("headers") if isinstance(req_j.get("headers"), dict) else {}
+                            if kind == "webview":
+                                if rt.webview_fetcher is not None:
+                                    html_res = rt.webview_fetcher(
+                                        html_s=str(req_j.get("html") or ""),
+                                        url=u,
+                                        web_js=str(req_j.get("js") or ""),
+                                    )
+                                    out = {"ok": True, "body": str(html_res or ""), "url": u, "headers": {}}
+                                elif rt.net_fetcher is not None and u:
+                                    out = {"ok": True, "body": str(rt.net_fetcher(u)), "url": u, "headers": {}}
+                                else:
+                                    out = {"ok": True, "body": str(req_j.get("html") or ""), "url": u, "headers": {}}
+                            elif kind == "ajax" and rt.net_fetcher is not None:
+                                out = {"ok": True, "body": str(rt.net_fetcher(u)), "url": u, "headers": {}}
+                            elif rt.http_request is not None:
+                                r = rt.http_request(u, method=m, body=b, headers=h)
+                                out = {"ok": True, **(r if isinstance(r, dict) else {"body": str(r)})}
+                            elif rt.net_fetcher is not None:
+                                out = {"ok": True, "body": str(rt.net_fetcher(u)), "url": u, "headers": {}}
+                            else:
+                                out = {"ok": False, "error": "no net_fetcher"}
+                except Exception as exc:
+                    out = {"ok": False, "error": str(exc)[:300]}
+                data = json.dumps(out, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        bridge_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BridgeHandler)
+        bridge_port = bridge_server.server_address[1]
+        threading.Thread(target=bridge_server.serve_forever, daemon=True).start()
+        return bridge_server, bridge_port, bridge_token
+
     def _eval_via_android_webview(
         self,
         code: str,
@@ -278,6 +392,10 @@ class LegadoJsRuntime:
         state_vars: dict[str, Any],
         src_data: dict[str, Any],
         book_data: dict[str, Any],
+        rule_eval: Callable[[str, bool], Any] | None = None,
+        string_list_eval: Callable[[str, bool], list[str]] | None = None,
+        elements_eval: Callable[[str], list[Any]] | None = None,
+        content_setter: Callable[[Any, str], None] | None = None,
     ) -> Any:
         if _ANDROID_JS_HANDLER is None:
             raise JsRuntimeError("Android WebView JS handler is not registered.")
@@ -293,63 +411,247 @@ class LegadoJsRuntime:
                     except Exception:
                         pass
 
+        needs_net_bridge = bool(
+            (self.net_fetcher or self.http_request or self.webview_fetcher)
+            and re.search(r"\bjava\s*\.\s*(?:ajax|post|connect|head|webView|get\s*\(\s*['\"]?https?)", code)
+        )
+        needs_rule_bridge = bool(
+            (rule_eval or string_list_eval or elements_eval or content_setter)
+            and re.search(r"\bjava\s*\.\s*(?:getString|getStringList|getElements|getElement|setContent)\b", code)
+        )
+        needs_bridge = needs_net_bridge or needs_rule_bridge
+        bridge_server = None
+        bridge_port = 0
+        bridge_token = ""
+        if needs_bridge:
+            bridge_server, bridge_port, bridge_token = self._start_loopback_bridge(
+                rule_eval=rule_eval,
+                string_list_eval=string_list_eval,
+                elements_eval=elements_eval,
+                content_setter=content_setter,
+            )
+
+        with _JS_CACHE_LOCK:
+            cache_snap = {k: v[0] for k, v in list(_JS_CACHE_STORE.items())[:128] if not v[1] or v[1] > time.time()}
+
         payload = {
             "code": code,
-            "result": result,
+            "result": result if isinstance(result, (str, int, float, bool, list, dict, type(None))) else str(result),
             "baseUrl": base_url,
             "key": key,
             "page": page,
-            "src": src if src != "" else result,
-            "stateVars": dict(state_vars),
-            "source": src_data,
-            "book": book_data,
+            "src": (src if src != "" else result) if isinstance(src if src != "" else result, (str, int, float, bool, list, dict, type(None))) else str(src if src != "" else result),
+            "stateVars": {str(k): (v if isinstance(v, (str, int, float, bool, type(None))) else str(v)) for k, v in state_vars.items()},
+            "cache": cache_snap,
+            "bridgePort": bridge_port,
+            "bridgeToken": bridge_token,
+            "source": {
+                "bookSourceUrl": str(src_data.get("bookSourceUrl") or src_data.get("key") or ""),
+                "bookSourceName": str(src_data.get("bookSourceName") or ""),
+                "loginUrl": str(src_data.get("loginUrl") or ""),
+                "variable": str(src_data.get("variable") or ""),
+                "loginHeader": str(src_data.get("loginHeader") or ""),
+                "loginInfo": src_data.get("loginInfo") if isinstance(src_data.get("loginInfo"), dict) else {},
+            },
+            "book": {
+                "name": str(book_data.get("name") or ""),
+                "author": str(book_data.get("author") or ""),
+                "bookUrl": str(book_data.get("bookUrl") or book_data.get("book_url") or ""),
+                "tocUrl": str(book_data.get("tocUrl") or book_data.get("toc_url") or ""),
+                "kind": str(book_data.get("kind") or ""),
+                "intro": str(book_data.get("intro") or ""),
+                "coverUrl": str(book_data.get("coverUrl") or book_data.get("cover_url") or ""),
+                "wordCount": str(book_data.get("wordCount") or book_data.get("word_count") or ""),
+                "latestChapterTitle": str(book_data.get("lastChapter") or book_data.get("latestChapterTitle") or book_data.get("latest_chapter_title") or ""),
+                "origin": str(book_data.get("origin") or book_data.get("sourceUrl") or ""),
+                "originName": str(book_data.get("originName") or book_data.get("origin_name") or book_data.get("sourceName") or ""),
+                "variables": book_data.get("variables") if isinstance(book_data.get("variables"), dict) else {},
+            },
             "cookieMap": cookie_map,
         }
         payload_json = json.dumps(payload, ensure_ascii=False)
         wrapped = f"""(function(){{
   var P = {payload_json};
+  if (!Array.prototype.toArray) Object.defineProperty(Array.prototype, "toArray", {{ value: function(){{ return this; }} }});
+  if (!Array.prototype.size) Object.defineProperty(Array.prototype, "size", {{ value: function(){{ return this.length; }} }});
+  if (!Array.prototype.get) Object.defineProperty(Array.prototype, "get", {{ value: function(i){{ return this[i]; }} }});
+  if (!Array.prototype.isEmpty) Object.defineProperty(Array.prototype, "isEmpty", {{ value: function(){{ return this.length === 0; }} }});
+  var _native = (typeof AgyNativeBridge !== "undefined") ? AgyNativeBridge : null;
   var stateVars = Object.assign({{}}, P.stateVars || {{}});
+  var cacheMap = Object.assign({{}}, P.cache || {{}});
+  var cacheOps = [];
+  var logs = [];
   var result = P.result;
   var baseUrl = P.baseUrl || "";
   var key = P.key || "";
   var page = P.page || 1;
   var src = P.src !== undefined ? P.src : result;
-  var source = Object.assign({{}}, P.source || {{}}, {{
-    getKey: function(){{ return String((P.source && P.source.bookSourceUrl) || ""); }},
-    getVariable: function(){{ return String((P.source && P.source.variable) || ""); }},
-    setVariable: function(v){{ if (P.source) P.source.variable = String(v == null ? "" : v); return v; }},
-    bookSourceUrl: String((P.source && P.source.bookSourceUrl) || ""),
-    bookSourceName: String((P.source && P.source.bookSourceName) || "")
+  var srcObj = Object.assign({{}}, P.source || {{}});
+  var bookObj = Object.assign({{}}, P.book || {{}});
+  var bookVars = Object.assign({{}}, bookObj.variables || {{}});
+  var cookieMap = Object.assign({{}}, P.cookieMap || {{}});
+  function syncBridge(reqObj) {{
+    if (!P.bridgePort || !_native || typeof _native.bridgePost !== "function") {{
+      return {{ ok: false, body: "", url: reqObj.url || "", headers: {{}} }};
+    }}
+    try {{
+      var raw = _native.bridgePost(Number(P.bridgePort), String(P.bridgeToken || ""), JSON.stringify(reqObj));
+      return JSON.parse(raw || "{{}}");
+    }} catch (e) {{
+      return {{ ok: false, body: "", url: reqObj.url || "", headers: {{}}, error: String(e && e.message || e) }};
+    }}
+  }}
+  function _parseRespCookies(r) {{
+    var out = Object.assign({{}}, (r && r.cookies && typeof r.cookies === "object") ? r.cookies : {{}});
+    var hdrs = (r && r.headers && typeof r.headers === "object") ? r.headers : {{}};
+    for (var k in hdrs) {{
+      if (String(k).toLowerCase() === "set-cookie") {{
+        var vals = Array.isArray(hdrs[k]) ? hdrs[k] : [hdrs[k]];
+        for (var i = 0; i < vals.length; i++) {{
+          var first = String(vals[i] || "").split(";")[0].trim();
+          var eq = first.indexOf("=");
+          if (eq > 0) out[first.slice(0, eq).trim()] = first.slice(eq + 1).trim();
+        }}
+      }}
+    }}
+    return out;
+  }}
+  function _hdrCI(hdrs, k) {{
+    if (!hdrs || typeof hdrs !== "object") return "";
+    if (hdrs[k] !== undefined) return hdrs[k];
+    var lk = String(k || "").toLowerCase();
+    for (var hk in hdrs) {{
+      if (String(hk).toLowerCase() === lk) return hdrs[hk];
+    }}
+    return "";
+  }}
+  function wrapResp(o) {{
+    var r = o || {{}};
+    return {{
+      body: function(){{ return r.body || ""; }},
+      url: function(){{ return r.url || ""; }},
+      statusCode: function(){{ return Number(r.status || 200); }},
+      headers: function(){{ return r.headers || {{}}; }},
+      header: function(k){{ return _hdrCI(r.headers || {{}}, k) || ""; }},
+      cookies: function(){{ return _parseRespCookies(r); }},
+      cookie: function(k){{ return _parseRespCookies(r)[String(k || "")] || ""; }}
+    }};
+  }}
+  function getCookie(u, k) {{
+    var raw = String(cookieMap[String(u || baseUrl)] || "");
+    if (!raw) {{
+      var ks = Object.keys(cookieMap);
+      if (ks.length) raw = String(cookieMap[ks[0]] || "");
+    }}
+    if (!k) return raw;
+    var parts = raw.split(";");
+    for (var i = 0; i < parts.length; i++) {{
+      var p = parts[i].trim();
+      var eq = p.indexOf("=");
+      if (eq > 0 && p.slice(0, eq).trim() === String(k)) return p.slice(eq + 1).trim();
+    }}
+    return "";
+  }}
+  function toNumChapter(s) {{
+    var digits = {{"零":0,"〇":0,"一":1,"二":2,"两":2,"三":3,"四":4,"五":5,"六":6,"七":7,"八":8,"九":9}};
+    var units = {{"十":10,"百":100,"千":1000,"万":10000}};
+    return String(s || "").replace(/第([零〇一二两三四五六七八九十百千万]+)([章节回卷集部篇话])/g, function(_, raw, suf){{
+      var total = 0, sec = 0, num = 0;
+      for (var i = 0; i < raw.length; i++) {{
+        var ch = raw[i];
+        if (ch in digits) num = digits[ch];
+        else if (ch in units) {{
+          var u = units[ch];
+          if (u === 10000) {{ sec = (sec + num) * u; total += sec; sec = 0; num = 0; }}
+          else {{ if (num === 0) num = 1; sec += num * u; num = 0; }}
+        }}
+      }}
+      return "第" + (total + sec + num) + suf;
+    }});
+  }}
+  function fmtDate(ts, fmt, sh) {{
+    var n = Number(ts || 0); if (n < 1e12) n *= 1000;
+    var d = new Date(n + (Number(sh || 0) * 3600 * 1000));
+    var pad = function(x){{ return (x < 10 ? "0" : "") + x; }};
+    return String(fmt || "yyyy-MM-dd HH:mm:ss")
+      .replace("yyyy", d.getUTCFullYear())
+      .replace("MM", pad(d.getUTCMonth() + 1))
+      .replace("dd", pad(d.getUTCDate()))
+      .replace("HH", pad(d.getUTCHours()))
+      .replace("mm", pad(d.getUTCMinutes()))
+      .replace("ss", pad(d.getUTCSeconds()));
+  }}
+  function _hash(algo, s) {{
+    if (_native && typeof _native.hash === "function") return String(_native.hash(algo, String(s || "")));
+    return "";
+  }}
+  function _aesDec(d, k, tr, iv, enc) {{
+    if (_native && typeof _native.aesDecrypt === "function") return String(_native.aesDecrypt(String(d || ""), String(k || ""), String(tr || "AES/ECB/PKCS5Padding"), String(iv || ""), String(enc || "base64")));
+    return "";
+  }}
+  function _aesEnc(d, k, tr, iv, enc) {{
+    if (_native && typeof _native.aesEncrypt === "function") return String(_native.aesEncrypt(String(d || ""), String(k || ""), String(tr || "AES/ECB/PKCS5Padding"), String(iv || ""), String(enc || "base64")));
+    return "";
+  }}
+  var source = Object.assign({{}}, srcObj, {{
+    getKey: function(){{ return String(srcObj.bookSourceUrl || ""); }},
+    getVariable: function(){{ return String(srcObj.variable || ""); }},
+    setVariable: function(v){{ srcObj.variable = String(v == null ? "" : v); return v; }},
+    getLoginHeader: function(){{ return String(srcObj.loginHeader || ""); }},
+    putLoginHeader: function(v){{ srcObj.loginHeader = String(v == null ? "" : v); return v; }},
+    getLoginInfoMap: function(){{ return srcObj.loginInfo || {{}}; }},
+    bookSourceUrl: String(srcObj.bookSourceUrl || ""),
+    bookSourceName: String(srcObj.bookSourceName || ""),
+    loginUrl: String(srcObj.loginUrl || "")
   }});
-  var book = Object.assign({{}}, P.book || {{}}, {{
-    getVariable: function(k){{ return String(stateVars["book:" + String(k || "")] || ""); }},
-    putVariable: function(k, v){{ stateVars["book:" + String(k || "")] = v; return v; }}
+  var book = Object.assign({{}}, bookObj, {{
+    getVariable: function(k){{ return bookVars[String(k || "")] == null ? "" : String(bookVars[String(k || "")]); }},
+    putVariable: function(k, v){{ bookVars[String(k || "")] = v; return v; }},
+    setReverseToc: function(){{}}
   }});
   var cookie = {{
-    getCookie: function(u){{ return String((P.cookieMap && P.cookieMap[String(u || baseUrl)]) || ""); }},
-    getKey: function(u, k){{
-      var raw = String((P.cookieMap && P.cookieMap[String(u || baseUrl)]) || "");
-      var parts = raw.split(";");
-      for (var i = 0; i < parts.length; i++) {{
-        var p = parts[i].trim();
-        var eq = p.indexOf("=");
-        if (eq > 0 && p.slice(0, eq).trim() === String(k || "")) return p.slice(eq + 1).trim();
-      }}
-      return "";
-    }},
-    setCookie: function(){{ return ""; }},
-    removeCookie: function(){{ return ""; }}
+    getCookie: function(u, k){{ return getCookie(u, k); }},
+    getKey: function(u, k){{ return getCookie(u, k); }},
+    setCookie: function(u, v){{ cookieMap[String(u || baseUrl)] = String(v || ""); return ""; }},
+    removeCookie: function(u){{ delete cookieMap[String(u || baseUrl)]; return ""; }}
   }};
+  var _cPut = function(k, v, t){{ cacheMap[String(k)] = v == null ? "" : String(v); cacheOps.push(["put", String(k), cacheMap[String(k)], Number(t || 0)]); return v; }};
+  var _cGet = function(k){{ return cacheMap[String(k)] === undefined ? null : cacheMap[String(k)]; }};
+  var _cDel = function(k){{ delete cacheMap[String(k)]; cacheOps.push(["del", String(k)]); }};
   var cache = {{
-    get: function(k){{ return String(stateVars["cache:" + String(k || "")] || ""); }},
-    put: function(k, v){{ stateVars["cache:" + String(k || "")] = v; return v; }},
-    delete: function(k){{ delete stateVars["cache:" + String(k || "")]; }}
+    put: _cPut, get: _cGet, delete: _cDel,
+    putFile: _cPut, getFile: _cGet,
+    putMemory: _cPut, getFromMemory: _cGet, deleteMemory: _cDel
   }};
   var java = {{
-    put: function(k, v){{ stateVars[String(k)] = v; return v; }},
-    get: function(k){{ var v = stateVars[String(k)]; return v == null ? "" : String(v); }},
+    put: function(k, v){{ stateVars[String(k)] = v == null ? "" : String(v); return v; }},
+    get: function(k, h){{
+      if (h !== undefined && /^https?:\\/\\//i.test(String(k || ""))) return wrapResp(syncBridge({{ kind: "http", method: "GET", url: String(k), headers: h || {{}} }}));
+      var v = stateVars[String(k)]; return v == null ? "" : String(v);
+    }},
+    ajax: function(u){{ var r = syncBridge({{ kind: "ajax", method: "GET", url: String(u || "") }}); return r.body || ""; }},
+    post: function(u, b, h){{ return wrapResp(syncBridge({{ kind: "http", method: "POST", url: String(u || ""), body: b == null ? "" : String(b), headers: h || {{}} }})); }},
+    connect: function(u, h){{ return wrapResp(syncBridge({{ kind: "http", method: "GET", url: String(u || ""), headers: h || {{}} }})); }},
+    head: function(u, h){{ return wrapResp(syncBridge({{ kind: "http", method: "HEAD", url: String(u || ""), headers: h || {{}} }})); }},
+    webView: function(h, u, j){{ var r = syncBridge({{ kind: "webview", html: h == null ? "" : String(h), url: String(u || ""), js: String(j || "") }}); return r.body || ""; }},
     base64Decode: function(s){{ try {{ return decodeURIComponent(escape(atob(String(s || "")))); }} catch(e) {{ try {{ return atob(String(s || "")); }} catch(e2) {{ return ""; }} }} }},
     base64Encode: function(s){{ try {{ return btoa(unescape(encodeURIComponent(String(s || "")))); }} catch(e) {{ return ""; }} }},
+    base64DecodeToByteArray: function(s){{ try {{ var bin = atob(String(s || "")); var arr = []; for (var i = 0; i < bin.length; i++) arr.push(bin.charCodeAt(i)); return arr; }} catch(e) {{ return []; }} }},
+    md5Encode: function(s){{ return _hash("MD5", s); }},
+    md5Encode16: function(s){{ return _hash("MD5", s).slice(8, 24); }},
+    sha1Encode: function(s){{ return _hash("SHA-1", s); }},
+    sha256Encode: function(s){{ return _hash("SHA-256", s); }},
+    aesDecodeToString: function(d, k, tr, iv){{ return _aesDec(d, k, tr, iv, "base64"); }},
+    aesBase64DecodeToString: function(d, k, tr, iv){{ return _aesDec(d, k, tr, iv, "base64"); }},
+    aesEncodeToString: function(d, k, tr, iv){{ return _aesEnc(d, k, tr, iv, "base64"); }},
+    aesEncodeToBase64String: function(d, k, tr, iv){{ return _aesEnc(d, k, tr, iv, "base64"); }},
+    createSymmetricCrypto: function(tr, k, iv){{
+      return {{
+        decryptStr: function(d){{ return _aesDec(d, k, tr, iv, "base64"); }},
+        encryptBase64: function(d){{ return _aesEnc(d, k, tr, iv, "base64"); }},
+        encryptHex: function(d){{ return _aesEnc(d, k, tr, iv, "hex"); }}
+      }};
+    }},
     hexDecodeToString: function(s){{
       var h = String(s || "").replace(/\\s+/g, "");
       var bytes = [];
@@ -357,38 +659,57 @@ class LegadoJsRuntime:
       try {{ return new TextDecoder("utf-8").decode(new Uint8Array(bytes)); }} catch(e) {{ return String.fromCharCode.apply(null, bytes); }}
     }},
     encodeURI: function(s){{ return encodeURIComponent(String(s || "")); }},
-    timeFormat: function(ts){{
-      var n = Number(ts || 0); if (n < 1e12) n *= 1000;
-      var d = new Date(n);
-      var pad = function(x){{ return (x < 10 ? "0" : "") + x; }};
-      return d.getUTCFullYear() + "-" + pad(d.getUTCMonth()+1) + "-" + pad(d.getUTCDate()) + " " + pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()) + ":" + pad(d.getUTCSeconds());
+    timeFormat: function(ts){{ return fmtDate(ts, "yyyy-MM-dd HH:mm:ss", 0); }},
+    timeFormatUTC: function(ts, fmt, sh){{ return fmtDate(ts, fmt, sh); }},
+    toNumChapter: toNumChapter,
+    t2s: function(s){{ return String(s || ""); }},
+    s2t: function(s){{ return String(s || ""); }},
+    randomUUID: function(){{
+      if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+      return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, function(c){{ var r = Math.random() * 16 | 0; return (c === "x" ? r : (r & 0x3 | 0x8)).toString(16); }});
     }},
-    log: function(){{ return ""; }},
-    toast: function(){{ return ""; }},
-    longToast: function(){{ return ""; }}
+    getCookie: getCookie,
+    getString: function(rule, isUrl){{ var r = syncBridge({{ kind: "rule_get_string", rule: String(rule || ""), is_url: Boolean(isUrl) }}); return r && r.ok ? String(r.value == null ? "" : r.value) : ""; }},
+    getStringList: function(rule, isUrl){{ var r = syncBridge({{ kind: "rule_get_string_list", rule: String(rule || ""), is_url: Boolean(isUrl) }}); return r && r.ok && Array.isArray(r.value) ? r.value : []; }},
+    getElements: function(rule){{ var r = syncBridge({{ kind: "rule_get_elements", rule: String(rule || "") }}); return r && r.ok && Array.isArray(r.value) ? r.value : []; }},
+    getElement: function(rule){{ var r = syncBridge({{ kind: "rule_get_elements", rule: String(rule || "") }}); return r && r.ok && Array.isArray(r.value) && r.value.length ? r.value[0] : ""; }},
+    setContent: function(c, bu){{ syncBridge({{ kind: "rule_set_content", content: c == null ? "" : String(c), base_url: String(bu || "") }}); }},
+    log: function(m){{ if (logs.length < 100) logs.push(String(m).slice(0, 500)); }},
+    toast: function(m){{ if (logs.length < 100) logs.push(String(m).slice(0, 500)); }},
+    longToast: function(m){{ if (logs.length < 100) logs.push(String(m).slice(0, 500)); }},
+    refreshTocUrl: function(){{}}
   }};
   try {{
-    var __fn = new Function("result","baseUrl","key","page","src","java","cookie","source","book","cache",
-      "var __out = undefined;\\n" + String(P.code || "") + "\\nreturn (typeof __out !== 'undefined') ? __out : result;"
-    );
     var __val;
     try {{
-      var __exprFn = new Function("result","baseUrl","key","page","src","java","cookie","source","book","cache",
-        "return (function(){{ " + String(P.code || "") + " }})();"
-      );
-      __val = __exprFn(result, baseUrl, key, page, src, java, cookie, source, book, cache);
-      if (typeof __val === "undefined") {{
-        __val = __fn(result, baseUrl, key, page, src, java, cookie, source, book, cache);
-      }}
-    }} catch (_e1) {{
       __val = eval(String(P.code || ""));
+    }} catch (_e1) {{
+      if (_e1 instanceof SyntaxError && /\\breturn\\b/.test(String(P.code || ""))) {{
+        var __retFn = new Function("result","baseUrl","key","page","src","java","cookie","source","book","cache", String(P.code || ""));
+        __val = __retFn(result, baseUrl, key, page, src, java, cookie, source, book, cache);
+      }} else {{
+        throw _e1;
+      }}
     }}
-    return JSON.stringify({{ ok: true, value: __val === undefined ? result : __val, stateVars: stateVars }});
+    return JSON.stringify({{ ok: true, value: __val === undefined ? result : __val, stateVars: stateVars, logs: logs, sourceVar: srcObj.variable, cacheOps: cacheOps }});
   }} catch (err) {{
     return JSON.stringify({{ ok: false, error: String(err && err.message ? err.message : err) }});
   }}
 }})()"""
-        resp = _ANDROID_JS_HANDLER(wrapped, max(1.0, self.timeout_ms / 1000.0 + 1.5))
+        run_timeout = max(1.5, (self.timeout_ms / 1000.0 + 2.0) if not needs_net_bridge else 12.0)
+        try:
+            try:
+                resp = _ANDROID_JS_HANDLER(wrapped, run_timeout, bridge_port, bridge_token) if needs_bridge else _ANDROID_JS_HANDLER(wrapped, run_timeout)
+            except TypeError:
+                resp = _ANDROID_JS_HANDLER(wrapped, run_timeout)
+        finally:
+            if bridge_server is not None:
+                try:
+                    bridge_server.shutdown()
+                    bridge_server.server_close()
+                except Exception:
+                    pass
+
         if not isinstance(resp, dict) or not resp.get("ok"):
             raise JsRuntimeError(str((resp or {}).get("error") or "Android WebView JS failed"))
         raw_str = str(resp.get("raw") or "").strip()
@@ -403,6 +724,18 @@ class LegadoJsRuntime:
             raise JsRuntimeError(str((parsed or {}).get("error") or "Android WebView JS execution error"))
         if isinstance(parsed.get("stateVars"), dict):
             state_vars.update(parsed["stateVars"])
+        if isinstance(parsed.get("logs"), list):
+            for lg in parsed["logs"]:
+                if len(self.debug_logs) < 100:
+                    self.debug_logs.append(str(lg)[:500])
+        if parsed.get("sourceVar") is not None:
+            src_data["variable"] = str(parsed["sourceVar"])
+        for op in (parsed.get("cacheOps") or []):
+            if isinstance(op, list) and len(op) >= 2:
+                if op[0] == "put" and len(op) >= 3:
+                    _cache_put(op[1], op[2], int(op[3]) if len(op) > 3 else 0)
+                elif op[0] == "del":
+                    _cache_delete(op[1])
         return parsed.get("value", "")
 
     def _eval_via_node_vm(
@@ -896,8 +1229,9 @@ if (process.env.AGY_NODE_DAEMON === '1') {
                     if "timed out" in str(exc).lower():
                         raise
                     # Fallback once to a fresh one-shot process if pooled worker failed transiently
+                    runner_path = _ensure_node_runner_file(runner)
                     proc = subprocess.run(
-                        [_NODE_BIN, "-e", runner],
+                        [_NODE_BIN, runner_path],
                         input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
@@ -910,8 +1244,9 @@ if (process.env.AGY_NODE_DAEMON === '1') {
                         err_txt = proc.stderr.decode("utf-8", errors="replace").strip()
                         raise JsRuntimeError(f"JS evaluation error: {err_txt or 'empty output'}")
             else:
+                runner_path = _ensure_node_runner_file(runner)
                 proc = subprocess.run(
-                    [_NODE_BIN, "-e", runner],
+                    [_NODE_BIN, runner_path],
                     input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
@@ -1015,6 +1350,10 @@ if (process.env.AGY_NODE_DAEMON === '1') {
                     state_vars=state_vars,
                     src_data=src_data,
                     book_data=book_data,
+                    rule_eval=rule_eval,
+                    string_list_eval=string_list_eval,
+                    elements_eval=elements_eval,
+                    content_setter=content_setter,
                 )
             raise JsRuntimeError("Neither quickjs, node, nor Android WebView JS is available.")
 

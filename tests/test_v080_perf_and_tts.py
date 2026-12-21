@@ -239,5 +239,70 @@ class TestLegadoRuleFixes(unittest.TestCase):
         self.assertIn("正文第二段", txt)
 
 
+class TestAndroidNativeParity(unittest.TestCase):
+    def test_android_webview_js_eval_completion_value_and_bridge(self) -> None:
+        import shutil
+        import subprocess
+        from core import legado_js_runtime as ljs
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node required to simulate Android V8 WebView evaluateJavascript")
+
+        def _fake_android_eval(
+            wrapped_expr: str,
+            timeout_sec: float = 4.0,
+            bridge_port: int = 0,
+            bridge_token: str = "",
+        ):
+            # Simulate Android WebView + @JavascriptInterface AgyNativeBridge
+            mock_bridge = (
+                "const cp = require('child_process');\n"
+                "globalThis.AgyNativeBridge = {\n"
+                "  hash: (algo, s) => require('crypto').createHash(algo.toLowerCase().replace('-', '')).update(String(s)).digest('hex'),\n"
+                "  bridgePost: (port, tok, reqJson) => {\n"
+                "    const h = \"const http=require('http');const b=process.env._B;const r=http.request({hostname:'127.0.0.1',port:Number(process.env._P),path:'/',method:'POST',headers:{'Content-Type':'application/json','Content-Length':Buffer.byteLength(b),'X-Bridge-Token':process.env._T}},s=>{const a=[];s.on('data',c=>a.push(c));s.on('end',()=>process.stdout.write(Buffer.concat(a).toString('utf8')));});r.write(b);r.end();\";\n"
+                "    return cp.execFileSync(process.execPath, ['-e', h], {env: Object.assign({}, process.env, {_P: String(port), _T: String(tok), _B: String(reqJson)}), encoding: 'utf8'});\n"
+                "  }\n"
+                "};\n"
+                f"const res = ({wrapped_expr});\n"
+                "process.stdout.write(JSON.stringify(res));\n"
+            )
+            proc = subprocess.run([node_bin], input=mock_bridge, capture_output=True, text=True, timeout=8)
+            return {"ok": proc.returncode == 0, "raw": proc.stdout, "error": proc.stderr}
+
+        old_handler = ljs._ANDROID_JS_HANDLER
+        old_node = ljs._NODE_BIN
+        old_qjs = ljs.quickjs
+        try:
+            ljs.quickjs = None
+            ljs._NODE_BIN = None
+            ljs.register_android_js_handler(_fake_android_eval)
+            rt = ljs.LegadoJsRuntime(net_fetcher=lambda u: f"FETCHED:{u}")
+            # 1) Legado expression without `return` (e.g. QQ reader bid transform)
+            out1 = rt.eval_js("1100000000 + parseInt(result)", result="12345")
+            self.assertEqual(out1, 1100012345)
+            # 2) Multi-statement script without `return`
+            out2 = rt.eval_js("var u = baseUrl + '/search?q=' + key; u;", base_url="https://demo.test", key="作家手册")
+            self.assertEqual(out2, "https://demo.test/search?q=作家手册")
+            # 3) Script WITH top-level `return`
+            out3 = rt.eval_js("return baseUrl + '/ok';", base_url="https://demo.test")
+            self.assertEqual(out3, "https://demo.test/ok")
+            # 4) Native MD5 + synchronous java.ajax bridge
+            out4 = rt.eval_js("java.md5Encode('abc') + '|' + java.ajax('https://demo.test/a')")
+            self.assertEqual(out4, "900150983cd24fb0d6963f7d28e17f72|FETCHED:https://demo.test/a")
+        finally:
+            ljs.quickjs = old_qjs
+            ljs._NODE_BIN = old_node
+            ljs.register_android_js_handler(old_handler)
+
+    def test_ipv6_fake_ip_allowed_when_allow_fake_ip_true(self) -> None:
+        from core.legado_net import is_blocked_ip
+
+        self.assertFalse(is_blocked_ip("fc00::1234", allow_fake_ip=True))
+        self.assertTrue(is_blocked_ip("fc00::1234", allow_fake_ip=False))
+        self.assertTrue(is_blocked_ip("127.0.0.1", allow_fake_ip=True))
+
+
 if __name__ == "__main__":
     unittest.main()

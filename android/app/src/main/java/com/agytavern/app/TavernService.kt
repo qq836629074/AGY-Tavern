@@ -56,6 +56,16 @@ class TavernService : Service() {
                     mod.callAttr("register_android_bridges", AndroidLegadoBridge)
                 } catch (_: Throwable) {
                 }
+                try {
+                    val hHost = System.getProperty("http.proxyHost")?.trim().orEmpty()
+                    val hPort = System.getProperty("http.proxyPort")?.trim().orEmpty()
+                    val sHost = System.getProperty("https.proxyHost")?.trim().orEmpty()
+                    val sPort = System.getProperty("https.proxyPort")?.trim().orEmpty()
+                    val httpProxy = if (hHost.isNotEmpty() && hPort.isNotEmpty()) "http://$hHost:$hPort" else ""
+                    val httpsProxy = if (sHost.isNotEmpty() && sPort.isNotEmpty()) "http://$sHost:$sPort" else httpProxy
+                    mod.callAttr("sync_android_proxy", httpProxy, httpsProxy)
+                } catch (_: Throwable) {
+                }
                 val port = mod.callAttr("start_server", writableDir.absolutePath, 8765).toInt()
                 activePort = port
                 val nm = getSystemService(NotificationManager::class.java)

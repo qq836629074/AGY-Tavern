@@ -26,10 +26,13 @@ except ImportError:  # pragma: no cover - allow standalone import in isolated te
     ReaderDB = Any  # type: ignore[misc,assignment]
 
 _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
+_FAKE_IP6_NET = ipaddress.ip_network("fc00::/7")
 _MAX_REDIRECTS = 5
 _DEFAULT_MAX_CONCURRENCY = 16 if (os.environ.get("ANDROID_ARGUMENT") or os.environ.get("CHAQUOPY")) else 48
 _GLOBAL_SEMAPHORE = threading.BoundedSemaphore(_DEFAULT_MAX_CONCURRENCY)
 _IMAGE_SEMAPHORE = threading.BoundedSemaphore(8)
+_RELAXED_SSL_LOCK = threading.Lock()
+_RELAXED_SSL_HOSTS: set[str] = set()
 
 _REAL_GETADDRINFO = socket.getaddrinfo
 _DNS_CACHE_LOCK = threading.Lock()
@@ -65,7 +68,10 @@ def is_blocked_ip(ip_str: str, *, allow_fake_ip: bool = False) -> bool:
     except ValueError:
         return True
 
-    if allow_fake_ip and ip.version == 4 and ip in _FAKE_IP_NET:
+    if allow_fake_ip and (
+        (ip.version == 4 and ip in _FAKE_IP_NET)
+        or (ip.version == 6 and ip in _FAKE_IP6_NET)
+    ):
         return False
 
     return not ip.is_global
@@ -888,10 +894,14 @@ def fetch_url(
     if not acquired:
         raise NetworkFetchError(f"Concurrency semaphore timed out fetching '{target_url}'")
     max_attempts = 2 if req_obj.method == "GET" else 1
-    relaxed_ssl = False
+    host_key = (parsed_target.hostname or "").lower()
+    with _RELAXED_SSL_LOCK:
+        relaxed_ssl = host_key in _RELAXED_SSL_HOSTS
+    ssl_fallback_used = False
     try:
         last_exc: Exception | None = None
-        for attempt in range(max_attempts + 1):
+        attempt = 0
+        while attempt <= max_attempts:
             request = urllib.request.Request(
                 target_url,
                 data=req_obj.body_bytes if req_obj.method != "GET" else None,
@@ -933,7 +943,8 @@ def fetch_url(
             except urllib.error.HTTPError as exc:
                 code = int(exc.code)
                 if code in (429, 502, 503, 504) and attempt < max_attempts:
-                    time.sleep(0.25 * (attempt + 1))
+                    attempt += 1
+                    time.sleep(0.25 * attempt)
                     continue
                 final_url = exc.geturl() or target_url
                 resp_headers = dict(exc.headers.items()) if exc.headers else {}
@@ -984,11 +995,18 @@ def fetch_url(
                 )
             except Exception as exc:
                 last_exc = exc
-                if _is_ssl_cert_error(exc) and not relaxed_ssl and attempt < max_attempts:
+                if _is_ssl_cert_error(exc) and not relaxed_ssl and not ssl_fallback_used:
                     relaxed_ssl = True
+                    ssl_fallback_used = True
+                    if host_key:
+                        with _RELAXED_SSL_LOCK:
+                            if len(_RELAXED_SSL_HOSTS) > 2048:
+                                _RELAXED_SSL_HOSTS.clear()
+                            _RELAXED_SSL_HOSTS.add(host_key)
                     continue
                 if attempt < max_attempts and _is_retryable_exc(exc):
-                    time.sleep(0.25 * (attempt + 1))
+                    attempt += 1
+                    time.sleep(0.25 * attempt)
                     continue
                 raise NetworkFetchError(f"Failed to fetch '{target_url}': {exc}") from exc
         raise NetworkFetchError(f"Failed to fetch '{target_url}': {last_exc}") from last_exc

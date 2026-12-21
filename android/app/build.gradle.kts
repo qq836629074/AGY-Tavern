@@ -81,6 +81,7 @@ chaquopy {
         pip {
             install("beautifulsoup4==4.12.3")
             install("soupsieve==2.6")
+            install("certifi==2024.8.30")
         }
     }
 }

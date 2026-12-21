@@ -55,8 +55,23 @@ def register_android_bridges(bridge_obj: Any) -> bool:
     try:
         from core.legado_js_runtime import register_android_js_handler
 
-        def _eval_js(wrapped_expr: str, timeout_sec: float = 4.0) -> dict[str, Any]:
-            raw_json = str(bridge_obj.evalJsJson(str(wrapped_expr or ""), float(timeout_sec or 4.0)))
+        def _eval_js(
+            wrapped_expr: str,
+            timeout_sec: float = 4.0,
+            bridge_port: int = 0,
+            bridge_token: str = "",
+        ) -> dict[str, Any]:
+            if bridge_port:
+                raw_json = str(
+                    bridge_obj.evalJsWithBridgeJson(
+                        str(wrapped_expr or ""),
+                        int(bridge_port),
+                        str(bridge_token or ""),
+                        float(timeout_sec or 8.0),
+                    )
+                )
+            else:
+                raw_json = str(bridge_obj.evalJsJson(str(wrapped_expr or ""), float(timeout_sec or 4.0)))
             data = json.loads(raw_json) if raw_json else {}
             return data if isinstance(data, dict) else {}
 
@@ -65,6 +80,24 @@ def register_android_bridges(bridge_obj: Any) -> bool:
     except Exception:
         pass
     return ok
+
+
+def sync_android_proxy(http_proxy: str = "", https_proxy: str = "") -> None:
+    """Sync Android system Wi-Fi/VPN HTTP proxy settings into Python urllib env."""
+    hp = str(http_proxy or "").strip()
+    sp = str(https_proxy or "").strip() or hp
+    if hp:
+        os.environ["http_proxy"] = hp
+        os.environ["HTTP_PROXY"] = hp
+    else:
+        os.environ.pop("http_proxy", None)
+        os.environ.pop("HTTP_PROXY", None)
+    if sp:
+        os.environ["https_proxy"] = sp
+        os.environ["HTTPS_PROXY"] = sp
+    else:
+        os.environ.pop("https_proxy", None)
+        os.environ.pop("HTTPS_PROXY", None)
 
 
 def _find_free_port(preferred: int = 8765) -> int:
@@ -94,6 +127,14 @@ def start_server(writable_root_str: str, preferred_port: int = 8765) -> int:
         writable_root = Path(writable_root_str).resolve()
         writable_root.mkdir(parents=True, exist_ok=True)
         os.environ["AGY_TAVERN_DATA_ROOT"] = str(writable_root)
+        try:
+            import certifi  # type: ignore[import-not-found]
+            ca_path = certifi.where()
+            if ca_path and os.path.exists(ca_path):
+                os.environ.setdefault("SSL_CERT_FILE", ca_path)
+                os.environ.setdefault("REQUESTS_CA_BUNDLE", ca_path)
+        except Exception:
+            pass
 
         import web_ui
         from core.session import TavernStore
