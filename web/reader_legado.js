@@ -231,23 +231,54 @@
     if (panel) panel.classList.remove("toc-half-sheet", "legado-sheet-wide");
   }
 
-  async function apiGet(url) {
-    const resp = await fetch(url, { credentials: "same-origin", cache: "no-store" });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok || data.ok === false) throw new Error(data.error || ("请求失败 (" + resp.status + ")"));
-    return data;
+  async function apiGet(url, opts) {
+    const o = opts || {};
+    const timeoutMs = Number(o.timeoutMs || 25000);
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = ctrl && timeoutMs > 0 ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    try {
+      const resp = await fetch(url, {
+        credentials: "same-origin",
+        cache: "no-store",
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.ok === false) throw new Error(data.error || ("请求失败 (" + resp.status + ")"));
+      return data;
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        throw new Error("书源响应超时（>" + Math.round(timeoutMs / 1000) + "s），建议切换其他书源");
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
-  async function apiPost(url, payload) {
-    const resp = await fetch(url, {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload || {}),
-    });
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok || data.ok === false) throw new Error(data.error || ("请求失败 (" + resp.status + ")"));
-    return data;
+  async function apiPost(url, payload, opts) {
+    const o = opts || {};
+    const timeoutMs = Number(o.timeoutMs || 25000);
+    const ctrl = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = ctrl && timeoutMs > 0 ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+    try {
+      const resp = await fetch(url, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload || {}),
+        signal: ctrl ? ctrl.signal : undefined,
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.ok === false) throw new Error(data.error || ("请求失败 (" + resp.status + ")"));
+      return data;
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        throw new Error("书源响应超时（>" + Math.round(timeoutMs / 1000) + "s），建议切换其他书源");
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   function paletteFor(seed) {
@@ -1580,6 +1611,7 @@
         book_url: bu,
         toc_url: String(s.toc_url || s.tocUrl || "").trim(),
         cover_url: String(s.cover_url || s.coverUrl || bookMeta.cover_url || bookMeta.coverUrl || "").trim(),
+        kind: String(s.kind || bookMeta.kind || "").trim(),
         rawIdx: s.rawIdx,
       });
     });
@@ -1596,7 +1628,7 @@
       return true;
     }
 
-    const maxTry = Math.min(candidates.length, 8);
+    const maxTry = Math.min(candidates.length, 6);
     const triedErrors = [];
 
     for (let i = 0; i < maxTry; i++) {
@@ -1615,6 +1647,7 @@
             includeToc: true,
             refresh: false,
             prefetch: true,
+            timeoutMs: 11000,
           });
           if (ch && ch.ok !== false && String(ch.content || "").trim()) {
             if (typeof options.onSourcePicked === "function") options.onSourcePicked(cand);
@@ -1639,20 +1672,20 @@
           book_url: cand.book_url,
           toc_url: cand.toc_url,
           cover_url: cand.cover_url,
-          kind,
+          kind: cand.kind || kind,
           intro,
           group_name: "默认",
           fetch_toc: true,
           temp_online: true,
           fast_start: true,
-        });
+        }, { timeoutMs: 11000 });
         const saved = normBook(addRes.book || cand);
         tempBookId = saved.book_id || "";
         const tocCount = Number(addRes.toc_count || saved.total_chapters || 0);
         if (!tempBookId || tocCount <= 0) {
           triedErrors.push(cand.source_name + "：未解析到章节目录");
           if (tempBookId && addRes.temp_online !== false) {
-            await apiPost("/api/reader/shelf/delete", { book_id: tempBookId }).catch(() => {});
+            await apiPost("/api/reader/shelf/delete", { book_id: tempBookId }, { timeoutMs: 6000 }).catch(() => {});
           }
           continue;
         }
@@ -1660,6 +1693,7 @@
           includeToc: true,
           refresh: false,
           prefetch: true,
+          timeoutMs: 11000,
         });
         if (!ch || ch.ok === false || !String(ch.content || "").trim()) {
           triedErrors.push(cand.source_name + "：首章正文为空");
@@ -2534,7 +2568,7 @@
       (needToc ? "&include_toc=1" : "") +
       (o.refresh ? "&refresh=1" : "") +
       (o.prefetch ? "&prefetch=1" : "");
-    const p = apiGet("/api/reader/chapter" + qs).then((ch) => {
+    const p = apiGet("/api/reader/chapter" + qs, { timeoutMs: Number(o.timeoutMs || 16000) }).then((ch) => {
       if (ch && ch.ok !== false) {
         if (Array.isArray(ch.toc) && ch.toc.length) {
           L.onlineToc = ch.toc;
@@ -3179,7 +3213,9 @@
                   target_source_url: su,
                   target_book_url: bu,
                   target_toc_url: tu,
-                });
+                  target_kind: String(cand.kind || ""),
+                  verify_content: true,
+                }, { timeoutMs: 20000 });
                 await refreshShelfBooks();
                 clearBookMemCache(bk.book_id);
                 const updatedBk = normBook(swRes.book || { ...bk, origin: su, origin_name: sn, book_url: bu });
@@ -3187,14 +3223,17 @@
                 showToast("已切换至「" + sn + "」· 匹配到：" + (swRes.matched_title || ("第 " + (Number(swRes.matched_index || 0) + 1) + " 章")), 3000);
                 if ((isOnlineReading() && L.onlineBook && L.onlineBook.book_id === bk.book_id) || swOpts.autoOpenAfterSwitch) {
                   L.onlineBook = updatedBk;
-                  await openOnlineBook(updatedBk.book_id, Number(swRes.matched_index || 0), { refresh: true });
+                  await openOnlineBook(updatedBk.book_id, Number(swRes.matched_index || 0), {
+                    preloadedBook: updatedBk,
+                    refresh: !swRes.prefetched_content,
+                  });
                 } else {
                   injectOnlineBooksIntoShelf();
                 }
               } catch (err) {
                 swBtn.disabled = false;
                 swBtn.textContent = "切换到此源";
-                showToast("换源失败：" + err.message, 3400);
+                showToast("换源失败：" + err.message, 3600);
               }
             },
           },

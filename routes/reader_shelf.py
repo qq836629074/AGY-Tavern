@@ -707,7 +707,7 @@ def _fetch_online_chapter_coalesced(
             _CHAPTER_INFLIGHT[key] = own_slot
 
     if wait_slot is not None:
-        wait_slot["event"].wait(timeout=20.0)
+        wait_slot["event"].wait(timeout=15.0)
         if wait_slot.get("error") is not None:
             raise wait_slot["error"]
         text = str(wait_slot.get("text") or "")
@@ -721,7 +721,7 @@ def _fetch_online_chapter_coalesced(
     assert own_slot is not None
     try:
         engine = LegadoEngine(db=db)
-        result = engine.get_chapter_content(source, chapter_url, book_ctx=book)
+        result = engine.get_chapter_content(source, chapter_url, book_ctx=book, timeout=8.0, total_timeout=14.0)
         text = str(result.get("content") or "")
         raw_imgs = result.get("images")
         images = [str(u) for u in raw_imgs if u] if isinstance(raw_imgs, list) else []

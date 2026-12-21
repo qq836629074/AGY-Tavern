@@ -192,5 +192,52 @@ class TestV080PerfAndTts(unittest.TestCase):
                 self.assertGreaterEqual(len(synth_calls), 2)
 
 
+class TestLegadoRuleFixes(unittest.TestCase):
+    def test_js_tag_followed_by_url_template(self) -> None:
+        from core.legado_rules import AnalyzeRule
+
+        ar = AnalyzeRule({"bid": "59544055"}, "https://newopensearch.reader.qq.com/wechat")
+        rule = (
+            "$.bid\n"
+            "<js>1100000000+parseInt(result)</js>\n"
+            "https://bookshelf.html5.qq.com/qbread/api/novel/intro-info?bookid={{result}}"
+        )
+        self.assertEqual(
+            ar.get_string(rule, is_url=True),
+            "https://bookshelf.html5.qq.com/qbread/api/novel/intro-info?bookid=1159544055",
+        )
+
+    def test_jsonpath_array_auto_flatten_in_get_elements(self) -> None:
+        from core.legado_rules import AnalyzeRule
+
+        payload = json.dumps({"ret": 0, "rows": [{"serialName": "第1章"}, {"serialName": "第2章"}]})
+        ar = AnalyzeRule(payload, "https://bookshelf.html5.qq.com/")
+        els = ar.get_elements("$.rows")
+        self.assertEqual(len(els), 2)
+        self.assertEqual(els[0]["serialName"], "第1章")
+
+    def test_discrete_multi_colon_exclusion(self) -> None:
+        from core.legado_rules import AnalyzeRule
+
+        html = "<div class='listmain'>" + "".join(f"<dd><a>Ch {i}</a></dd>" for i in range(15)) + "</div>"
+        ar = AnalyzeRule(html, "https://example.com/")
+        els = ar.get_elements("class.listmain@tag.dd!0:1:2:3:4:5:6:7:8:9:10:11")
+        self.assertEqual(len(els), 3)
+        self.assertEqual(AnalyzeRule(els[0]).get_string("tag.a@text"), "Ch 12")
+
+    def test_tag_selector_includes_self_like_jsoup(self) -> None:
+        from core.legado_rules import AnalyzeRule
+
+        html = (
+            '<div id="nr" class="nr_nr">'
+            '<div id="nr1"><div id="center_tip"><b>广告</b></div>正文第一段<br/>正文第二段</div>'
+            "</div>"
+        )
+        ar = AnalyzeRule(html, "https://example.com/")
+        txt = ar.get_string("class.nr_nr@tag.div.1@textNodes")
+        self.assertIn("正文第一段", txt)
+        self.assertIn("正文第二段", txt)
+
+
 if __name__ == "__main__":
     unittest.main()

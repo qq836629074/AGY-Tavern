@@ -471,6 +471,14 @@ def _node_outer_html(node: Any) -> str:
     return str(node) if node is not None else ""
 
 
+def _node_tag_name(node: Any) -> str:
+    if isinstance(node, _LiteNode):
+        return (node.tag or "").lower()
+    if HAS_BS4 and Tag is not None and isinstance(node, Tag):
+        return str(node.name or "").lower()
+    return ""
+
+
 def _node_attr(node: Any, attr: str) -> str:
     if isinstance(node, _LiteNode):
         return node.get_attr(attr, "")
@@ -956,18 +964,19 @@ def _eval_xpath_subset(node: Any, xpath: str) -> List[Any]:
     return current
 
 
-def _apply_index_or_slice(items: List[Any], token: str) -> List[Any]:
-    """处理 Legado 的正负索引 (.0 / .-1)、排除索引 (!0 / !-1 / !0:2)、切片 ([0:3] / .0:3)。"""
+def _apply_index_or_slice(items: List[Any], token: str, *, bracketed: bool = False) -> List[Any]:
+    """处理 Legado 的正负索引 (.0 / .-1)、排除索引 (!0 / !-1 / !0:1:2... / [!0:12])、切片 ([0:3] / .0:3)。"""
     t = token.strip()
     if not t:
         return items
+    n = len(items)
     if t.startswith("!"):
         spec = t[1:].strip()
+        if not spec:
+            return items
         excluded: set[int] = set()
-        n = len(items)
-        for part in spec.split(":"):
-            pass
-        if ":" in spec:
+        if bracketed and ":" in spec and "," not in spec and spec.count(":") == 1:
+            # Bracketed range exclusion e.g. [!0:12] or [!:5]
             s_parts = spec.split(":")
             start = int(s_parts[0]) if s_parts[0] else 0
             stop = int(s_parts[1]) if s_parts[1] else n
@@ -977,10 +986,16 @@ def _apply_index_or_slice(items: List[Any], token: str) -> List[Any]:
                 stop = max(0, n + stop)
             excluded.update(range(start, stop))
         else:
-            idx = int(spec)
-            if idx < 0:
-                idx = n + idx
-            excluded.add(idx)
+            # Legado discrete exclusion list e.g. !0:1:2:3:4:5:6:7:8:9:10:11 or !0:-1 or !0,1,2
+            parts = [p.strip() for p in re.split(r"[:,]", spec) if p.strip()]
+            for p in parts:
+                try:
+                    idx = int(p)
+                except ValueError:
+                    continue
+                if idx < 0:
+                    idx = n + idx
+                excluded.add(idx)
         return [x for i, x in enumerate(items) if i not in excluded]
     if ":" in t:
         s_parts = t.split(":")
@@ -988,7 +1003,7 @@ def _apply_index_or_slice(items: List[Any], token: str) -> List[Any]:
         stop = int(s_parts[1]) if s_parts[1] else None
         return items[start:stop]
     idx = int(t)
-    if -len(items) <= idx < len(items):
+    if -n <= idx < n:
         return [items[idx]]
     return []
 
@@ -1032,16 +1047,30 @@ class AnalyzeRule:
                         self.variables[key] = self.get_string(val_rule)
         return pattern.sub("", rule).strip()
 
-    def _interpolate_templates(self, rule: str) -> str:
+    def _interpolate_templates(self, rule: str, *, result_override: Any = None, has_result_override: bool = False) -> str:
         """替换 @get:{k} 与 {{...}} 模板插值。"""
         rule = re.sub(
             r"@get:\{([^}]+)\}",
             lambda m: str(self.variables.get(m.group(1).strip(), "")),
             rule,
         )
+        active_content = result_override if has_result_override else self.content
 
         def _repl_brace(m: re.Match[str]) -> str:
             expr = m.group(1).strip()
+            if expr == "result" and has_result_override:
+                if isinstance(active_content, list):
+                    if len(active_content) == 1:
+                        it = active_content[0]
+                        return _node_text(it) if _is_dom_node(it) else ("" if it is None else str(it))
+                    return "\n".join(
+                        _node_text(x) if _is_dom_node(x) else str(x)
+                        for x in active_content
+                        if x is not None
+                    )
+                if _is_dom_node(active_content):
+                    return _node_text(active_content)
+                return "" if active_content is None else str(active_content)
             if expr in self.variables:
                 return str(self.variables[expr])
             # Fast-path common book.* template expressions without spawning JS VM
@@ -1054,11 +1083,21 @@ class AnalyzeRule:
                     if snake_key in self.book_ctx and self.book_ctx[snake_key] is not None:
                         return str(self.book_ctx[snake_key])
             if expr.startswith("$.") or expr.startswith("@") or expr.startswith("//"):
+                if has_result_override:
+                    sub_ar = AnalyzeRule(
+                        active_content,
+                        self.base_url,
+                        variables=self.variables,
+                        js_runtime=self.js_runtime,
+                        source_ctx=self.source_ctx,
+                        book_ctx=self.book_ctx,
+                    )
+                    return sub_ar.get_string(expr)
                 return self.get_string(expr)
             try:
                 res = self.js_runtime.eval_js(
                     expr,
-                    result=self.content,
+                    result=active_content,
                     base_url=self.base_url,
                     source_ctx=self.source_ctx,
                     book_ctx=self.book_ctx,
@@ -1071,37 +1110,47 @@ class AnalyzeRule:
         rule = re.sub(r"\{\{(.+?)\}\}", _repl_brace, rule)
         # Also support Legado single-brace JSONPath interpolation e.g. {$.bookid}
         if "{$" in rule:
-            rule = re.sub(
-                r"\{(\$\.[^}]+)\}",
-                lambda m: self.get_string(m.group(1).strip()),
-                rule,
-            )
+            def _repl_single_json(m: re.Match[str]) -> str:
+                sub_rule = m.group(1).strip()
+                if has_result_override:
+                    sub_ar = AnalyzeRule(
+                        active_content,
+                        self.base_url,
+                        variables=self.variables,
+                        js_runtime=self.js_runtime,
+                        source_ctx=self.source_ctx,
+                        book_ctx=self.book_ctx,
+                    )
+                    return sub_ar.get_string(sub_rule)
+                return self.get_string(sub_rule)
+
+            rule = re.sub(r"\{(\$\.[^}]+)\}", _repl_single_json, rule)
         return rule
 
     def _eval_js_segments(self, rule: str, current: Any) -> Tuple[Any, str]:
-        """支持规则尾部或内联 <js>...</js> 与 @js:...。"""
-        js_blocks: List[str] = []
-
-        def _grab_js_tag(m: re.Match[str]) -> str:
-            js_blocks.append(m.group(1))
-            return ""
-
-        # Handle @js: trailing block first
+        """按出现顺序管道化执行规则片段、<js>...</js> 块、后续模板/规则片段与尾部 @js:...。"""
+        # Split off trailing @js: first (in Legado @js: consumes everything after it as JS)
         at_js_idx = rule.find("@js:")
-        prefix = rule
+        main_part = rule
         trailing_js: Optional[str] = None
         if at_js_idx != -1:
-            prefix = rule[:at_js_idx].strip()
+            main_part = rule[:at_js_idx]
             trailing_js = rule[at_js_idx + 4 :].strip()
 
-        prefix = re.sub(r"<js>(.*?)</js>", _grab_js_tag, prefix, flags=re.DOTALL | re.IGNORECASE).strip()
-
-        if prefix:
-            res = self._eval_single(prefix, current)
-            if isinstance(res, list) and len(res) == 1:
-                res = _node_text(res[0]) if _is_dom_node(res[0]) else res[0]
-        else:
-            res = current
+        # Build ordered pipeline of ("rule", text) and ("js", code) segments
+        segments: List[Tuple[str, str]] = []
+        pos = 0
+        for m in re.finditer(r"<js>(.*?)</js>", main_part, flags=re.DOTALL | re.IGNORECASE):
+            before = main_part[pos : m.start()].strip()
+            if before:
+                segments.append(("rule", before))
+            segments.append(("js", m.group(1)))
+            pos = m.end()
+        tail = main_part[pos:].strip()
+        if tail:
+            segments.append(("rule", tail))
+        if trailing_js is not None:
+            segments.append(("js", trailing_js))
 
         def _make_rule_eval(ctx_content: Any):
             holder = {"content": ctx_content}
@@ -1147,33 +1196,48 @@ class AnalyzeRule:
             return _get_str, _get_str_list, _get_els, _set_content
 
         rule_fn, str_list_fn, els_fn, set_c_fn = _make_rule_eval(current)
+        res: Any = current
+        has_run_step = False
 
-        for code in js_blocks:
-            res = self.js_runtime.eval_js(
-                code,
-                result=res,
-                base_url=self.base_url,
-                source_ctx=self.source_ctx,
-                book_ctx=self.book_ctx,
-                variables=self.variables,
-                rule_eval=rule_fn,
-                string_list_eval=str_list_fn,
-                elements_eval=els_fn,
-                content_setter=set_c_fn,
-            )
-        if trailing_js is not None:
-            res = self.js_runtime.eval_js(
-                trailing_js,
-                result=res,
-                base_url=self.base_url,
-                source_ctx=self.source_ctx,
-                book_ctx=self.book_ctx,
-                variables=self.variables,
-                rule_eval=rule_fn,
-                string_list_eval=str_list_fn,
-                elements_eval=els_fn,
-                content_setter=set_c_fn,
-            )
+        for kind, seg in segments:
+            if kind == "js":
+                res = self.js_runtime.eval_js(
+                    seg,
+                    result=res,
+                    base_url=self.base_url,
+                    source_ctx=self.source_ctx,
+                    book_ctx=self.book_ctx,
+                    variables=self.variables,
+                    rule_eval=rule_fn,
+                    string_list_eval=str_list_fn,
+                    elements_eval=els_fn,
+                    content_setter=set_c_fn,
+                )
+                has_run_step = True
+            else:
+                had_tpl = ("{{" in seg and "}}" in seg) or ("{$" in seg) or ("@get:{" in seg)
+                seg_eval = (
+                    self._interpolate_templates(seg, result_override=res, has_result_override=has_run_step)
+                    if had_tpl
+                    else seg
+                )
+                is_lit_url = seg_eval.startswith(("http://", "https://")) and not any(
+                    tok in seg_eval for tok in ("@css:", "@json:", "@xpath:", "||", "&&", "%%")
+                )
+                if is_lit_url or (
+                    had_tpl
+                    and not seg_eval.startswith(("@", "$", "//", "./", ":", "-"))
+                    and not any(tok in seg_eval for tok in ("@", "||", "&&", "%%"))
+                ):
+                    res = seg_eval
+                else:
+                    out_seg = self._eval_combinators(seg_eval, res)
+                    if isinstance(out_seg, list) and len(out_seg) == 1:
+                        res = _node_text(out_seg[0]) if _is_dom_node(out_seg[0]) else out_seg[0]
+                    else:
+                        res = out_seg
+                has_run_step = True
+
         return res, ""
 
     def _eval_default_step(self, step: str, items: List[Any]) -> List[Any]:
@@ -1181,14 +1245,16 @@ class AnalyzeRule:
         if not s:
             return items
 
-        # Check trailing index/slice/exclude e.g. tag.a.0 or class.item!0:2 or tag.li[0:3]
+        # Check trailing index/slice/exclude e.g. tag.a.0 or class.item!0:1:2 or tag.li[!0:3]
         slice_spec: Optional[str] = None
-        m_br = re.match(r"^(.*?)\[(-?\d*:-?\d*|-?\d+)\]$", s)
+        slice_bracketed = False
+        m_br = re.match(r"^(.*?)\[(!?-?\d*(?:[:,-]-?\d*)*)\]$", s)
         if m_br and not s.startswith("["):
             s = m_br.group(1).strip()
             slice_spec = m_br.group(2)
+            slice_bracketed = True
         else:
-            m_excl = re.match(r"^(.*?)(!-?\d+(?::-?\d+)?)$", s)
+            m_excl = re.match(r"^(.*?)(!-?\d+(?:[:,-]-?\d+)*)$", s)
             if m_excl:
                 s = m_excl.group(1).strip()
                 slice_spec = m_excl.group(2)
@@ -1229,7 +1295,10 @@ class AnalyzeRule:
                         out.append(item)
                 out.extend(_css_select(item, f".{cls_names}"))
             elif s.startswith("tag."):
-                out.extend(_css_select(item, s[4:].strip()))
+                want_tag = s[4:].strip().lower()
+                if _is_dom_node(item) and want_tag and _node_tag_name(item) == want_tag:
+                    out.append(item)
+                out.extend(_css_select(item, want_tag))
             elif re.match(r"^[a-zA-Z][a-zA-Z0-9_\-]*$", s):
                 # Attribute lookup if element, else tag fallback
                 if _is_dom_node(item):
@@ -1248,7 +1317,7 @@ class AnalyzeRule:
         if dot_idx is not None:
             out = _apply_index_or_slice(out, dot_idx)
         if slice_spec is not None:
-            out = _apply_index_or_slice(out, slice_spec)
+            out = _apply_index_or_slice(out, slice_spec, bracketed=slice_bracketed)
         return out
 
     def _eval_css_rule(self, rule: str, current: Any) -> List[Any]:
@@ -1390,9 +1459,15 @@ class AnalyzeRule:
         if not rule or not rule.strip():
             return []
         r = self._extract_put_rules(rule.strip())
-        r = self._interpolate_templates(r)
+        has_js = "@js:" in r or bool(re.search(r"<js>.*?</js>", r, flags=re.DOTALL | re.IGNORECASE))
+        if not has_js:
+            r = self._interpolate_templates(r)
         core, _pat, _rep, _first = _split_regex_replace(r)
-        return self._eval_combinators(core, self.content)
+        res = self._eval_combinators(core, self.content)
+        # Align with Legado AnalyzeByJSonPath.getList: flatten a single JSON array (e.g. `$.rows` without `[*]`)
+        if len(res) == 1 and isinstance(res[0], list):
+            return res[0]
+        return res
 
     def get_string_list(self, rule: str, *, is_url: bool = False) -> List[str]:
         if not rule or not rule.strip():
@@ -1410,14 +1485,17 @@ class AnalyzeRule:
             if is_url and self.base_url:
                 val = urljoin(self.base_url, val)
             return [val]
+        has_js = "@js:" in r or bool(re.search(r"<js>.*?</js>", r, flags=re.DOTALL | re.IGNORECASE))
         had_template = "{{" in r and "}}" in r
-        r = self._interpolate_templates(r)
+        if not has_js:
+            r = self._interpolate_templates(r)
         core, pat, rep, first_only = _split_regex_replace(r)
         is_literal_url = core.startswith(("http://", "https://")) and not any(
             tok in core for tok in ("@js:", "<js>", "@css:", "@json:", "@xpath:", "||", "&&", "%%")
         )
         if is_literal_url or (
             had_template
+            and not has_js
             and not core.startswith(("@", "$", "//", "./", ":", "-"))
             and not any(tok in core for tok in ("@js:", "<js>", "@", "||", "&&", "%%"))
         ):

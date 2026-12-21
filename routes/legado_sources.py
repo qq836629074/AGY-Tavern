@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import urllib.parse
 from typing import Any
 from urllib.parse import ParseResult
@@ -1162,6 +1163,18 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             if group_filter:
                 where += " AND source_group LIKE ?"
                 q_params.append(f"%{group_filter}%")
+            elif not _parse_bool(body.get("include_non_novel"), False):
+                where += (
+                    " AND COALESCE(book_source_type, 0) = 0"
+                    " AND COALESCE(source_group, '') NOT LIKE '%漫画%'"
+                    " AND COALESCE(source_group, '') NOT LIKE '%影视%'"
+                    " AND COALESCE(source_group, '') NOT LIKE '%游戏%'"
+                    " AND COALESCE(source_group, '') NOT LIKE '%听书%'"
+                    " AND COALESCE(source_group, '') NOT LIKE '%特殊%'"
+                    " AND COALESCE(source_name, '') NOT LIKE '%词典%'"
+                    " AND COALESCE(source_name, '') NOT LIKE '%百度知道%'"
+                    " AND COALESCE(source_name, '') NOT LIKE '%百度图片%'"
+                )
             cnt_row = db.execute(f"SELECT COUNT(*) AS cnt FROM book_sources WHERE {where}", tuple(q_params)).fetchone()
             total_enabled_sources = int(cnt_row["cnt"] if cnt_row else 0)
             rows = db.execute(
@@ -1368,9 +1381,10 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             should_resolve_info = (not body.get("target_toc_url")) or (target_toc_url == target_book_url) or bool(
                 isinstance(raw_rule_info, dict) and str(raw_rule_info.get("tocUrl") or "").strip()
             )
+            remaining_toc_urls: list[str] = []
             if should_resolve_info:
                 try:
-                    sw_info = engine.get_book_info(src, target_book_url, book_ctx=sw_book_ctx)
+                    sw_info = engine.get_book_info(src, target_book_url, book_ctx=sw_book_ctx, timeout=8.0)
                     if isinstance(sw_info, dict):
                         if sw_info.get("kind"):
                             sw_book_ctx["kind"] = str(sw_info["kind"])
@@ -1380,7 +1394,14 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                             sw_book_ctx["tocUrl"] = resolved_tu
                 except Exception:
                     pass
-            target_chapters = engine.get_toc(src, target_toc_url, book_ctx=sw_book_ctx, max_pages=50)
+            target_chapters = engine.get_toc(
+                src,
+                target_toc_url,
+                book_ctx=sw_book_ctx,
+                max_pages=3,
+                timeout=8.0,
+                remaining_out=remaining_toc_urls,
+            )
         except SSRFError as exc:
             return _send_json(handler, {"ok": False, "error": str(exc)}, status=403)
         except NetworkFetchError as exc:
@@ -1409,9 +1430,43 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             target_chapters,
         )
         matched_title = ""
+        matched_ch_url = ""
         if 0 <= matched_index < len(target_chapters):
             ch = target_chapters[matched_index]
             matched_title = str(ch.get("title") or ch.get("name") or "")
+            matched_ch_url = str(ch.get("url") or ch.get("chapter_url") or "").strip()
+
+        verify_content = _parse_bool(body.get("verify_content"), False)
+        prefetched_content = ""
+        if verify_content and matched_ch_url:
+            try:
+                c_res = engine.get_chapter_content(
+                    src,
+                    matched_ch_url,
+                    book_ctx=sw_book_ctx,
+                    max_pages=4,
+                    timeout=6.0,
+                    total_timeout=9.0,
+                )
+                prefetched_content = str((c_res or {}).get("content") or "").strip()
+            except Exception as exc:
+                return _send_json(
+                    handler,
+                    {
+                        "ok": False,
+                        "error": f"目标书源正文拉取失败，已保留原书源：{exc}",
+                    },
+                    status=422,
+                )
+            if not prefetched_content:
+                return _send_json(
+                    handler,
+                    {
+                        "ok": False,
+                        "error": "目标书源该章正文为空，已中止换源以保护当前进度",
+                    },
+                    status=422,
+                )
 
         extra: dict[str, Any] = {}
         try:
@@ -1455,6 +1510,45 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             conn.execute("DELETE FROM chapters WHERE book_id = ?", (book_id,))
             db.upsert_chapters(book_id, normalized_chapters)
 
+        if prefetched_content:
+            try:
+                db.put_chapter_content(book_id, matched_index, prefetched_content, title=matched_title, enforce_lru=True)
+            except Exception:
+                pass
+
+        if remaining_toc_urls:
+            # Complete remaining paginated TOC pages asynchronously so source switching returns instantly
+            def _bg_finish_switch_toc() -> None:
+                try:
+                    bg_engine = LegadoEngine(db=db)
+                    full_chs = bg_engine.get_toc(src, target_toc_url, book_ctx=sw_book_ctx, max_pages=50, timeout=10.0)
+                    if full_chs and len(full_chs) > len(normalized_chapters):
+                        cur_bk = db.get_book(book_id)
+                        if cur_bk and str(cur_bk.get("origin") or "") == target_source_url:
+                            full_norm = [
+                                {
+                                    "chapter_index": idx,
+                                    "title": str(c.get("title") or c.get("name") or f"Chapter {idx + 1}"),
+                                    "chapter_url": str(c.get("url") or c.get("chapter_url") or ""),
+                                    "is_volume": 1 if c.get("is_volume") else 0,
+                                    "update_time": str(c.get("update_time") or ""),
+                                }
+                                for idx, c in enumerate(full_chs)
+                            ]
+                            db.upsert_chapters(book_id, full_norm)
+                            db.upsert_book(
+                                {
+                                    **cur_bk,
+                                    "book_id": book_id,
+                                    "total_chapters": len(full_norm),
+                                    "latest_chapter_title": str(full_norm[-1].get("title") or ""),
+                                }
+                            )
+                except Exception:
+                    pass
+
+            threading.Thread(target=_bg_finish_switch_toc, daemon=True, name="legado-sw-toc-bg").start()
+
         return _send_json(
             handler,
             {
@@ -1465,6 +1559,8 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                 "matched_index": matched_index,
                 "matched_title": matched_title,
                 "total_chapters": len(target_chapters),
+                "toc_partial": bool(remaining_toc_urls),
+                "prefetched_content": bool(prefetched_content),
                 "book": updated_book,
                 "chapters": target_chapters,
             },

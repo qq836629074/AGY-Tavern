@@ -10,6 +10,7 @@ import difflib
 import json
 import re
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from typing import Any, Dict, List, Optional, Set
 from urllib.parse import urljoin
@@ -756,7 +757,9 @@ class LegadoEngine:
         chapter_url: str,
         *,
         book_ctx: Optional[Dict[str, Any]] = None,
-        max_pages: int = 15,
+        max_pages: int = 10,
+        timeout: float = 8.0,
+        total_timeout: float = 14.0,
     ) -> Dict[str, Any]:
         rule = source.get("ruleContent") or {}
         if isinstance(rule, str):
@@ -768,11 +771,21 @@ class LegadoEngine:
         current_url = chapter_url
         final_url = chapter_url
         pages = 0
+        deadline = time.monotonic() + max(2.0, float(total_timeout or 14.0))
 
         while current_url and current_url not in visited and pages < max_pages:
+            remaining = deadline - time.monotonic()
+            if pages > 0 and remaining <= 0.5:
+                break
+            page_timeout = min(max(2.0, float(timeout or 8.0)), max(2.0, remaining))
             visited.add(current_url)
             pages += 1
-            resp = self._fetch(current_url, base_url=base_url, source=source)
+            try:
+                resp = self._fetch(current_url, base_url=base_url, source=source, timeout=page_timeout)
+            except Exception:
+                if parts:
+                    break
+                raise
             final_url = resp.url or current_url
             content = apply_init_rule(
                 resp.text,
@@ -797,6 +810,8 @@ class LegadoEngine:
                     all_images.append(abs_img)
             if text:
                 parts.append(text)
+            elif pages > 1:
+                break
 
             next_rule = rule.get("nextContentUrl", "")
             if not next_rule:
