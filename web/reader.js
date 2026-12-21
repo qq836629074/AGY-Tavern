@@ -1400,7 +1400,13 @@
     window.addEventListener("pagehide", flushNovelProgressNow);
     window.addEventListener("agy:task-finished", () => {
       if (S.streaming) return;
+      if (window.ReaderOnlineBridge && typeof window.ReaderOnlineBridge.isActive === "function" && window.ReaderOnlineBridge.isActive()) {
+        return;
+      }
       refreshLiveState().then(() => {
+        if (window.ReaderOnlineBridge && typeof window.ReaderOnlineBridge.isActive === "function" && window.ReaderOnlineBridge.isActive()) {
+          return;
+        }
         if (S.view === "theater") renderTheaterMessages(true);
         else if (S.view === "shelf") renderShelf();
       }).catch(() => {});

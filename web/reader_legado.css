@@ -602,7 +602,7 @@
 
 .reader-sel-bar {
   position: fixed;
-  z-index: 95;
+  z-index: 50;
   left: 50%;
   bottom: calc(82px + env(safe-area-inset-bottom, 0px));
   transform: translateX(-50%);

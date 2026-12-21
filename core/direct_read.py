@@ -1142,7 +1142,7 @@ def create_direct_read_world(
             )
             try:
                 run_profile = dict(profile)
-                run_profile["max_tokens"] = 2600
+                run_profile["max_tokens"] = max(2600, _safe_int(profile.get("max_tokens"), 2600) or 2600)
                 run_profile["temperature"] = 0.4
                 raw_resp = "".join(
                     stream_llm_completion(
@@ -1736,8 +1736,15 @@ def make_distill_task_key(novel_id: str, session_id: str, act_idx: int) -> str:
     return f"distill:{str(novel_id or '').strip()}:{str(session_id or '').strip()}:{int(act_idx)}"
 
 
-def _pending_act_file_path(root: Path, novel_id: str, act_idx: int) -> Path:
+_PENDING_ACT_LOCK = threading.RLock()
+
+
+def _pending_act_file_path(root: Path, novel_id: str, act_idx: int, session_id: str = "") -> Path:
     novel_dir = safe_id_path(root / "data" / "novels", str(novel_id or "").strip(), "")
+    sid = str(session_id or "").strip()
+    if sid:
+        sess_dir = safe_id_path(novel_dir / "pending_acts", sid, "")
+        return sess_dir / f"act_{int(act_idx)}.json"
     return novel_dir / "pending_acts" / f"act_{int(act_idx)}.json"
 
 
@@ -1756,18 +1763,39 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
-def _read_pending_act_payload(root: Path, novel_id: str, act_idx: int) -> dict[str, Any] | None:
-    try:
-        fp = _pending_act_file_path(root, novel_id, act_idx)
-    except ValueError:
-        return None
-    if not fp.is_file():
-        return None
-    try:
-        raw = json.loads(fp.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else None
-    except Exception:
-        return None
+def _read_pending_act_payload(
+    root: Path,
+    novel_id: str,
+    act_idx: int,
+    session_id: str = "",
+) -> dict[str, Any] | None:
+    sid = str(session_id or "").strip()
+    with _PENDING_ACT_LOCK:
+        candidates: list[tuple[Path, bool]] = []
+        if sid:
+            try:
+                candidates.append((_pending_act_file_path(root, novel_id, act_idx, session_id=sid), False))
+            except ValueError:
+                pass
+        try:
+            candidates.append((_pending_act_file_path(root, novel_id, act_idx, session_id=""), bool(sid)))
+        except ValueError:
+            pass
+        for fp, is_legacy in candidates:
+            if not fp.is_file():
+                continue
+            try:
+                raw = json.loads(fp.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    continue
+                if is_legacy:
+                    owner = str(raw.get("session_id") or "").strip()
+                    if owner and owner != sid:
+                        continue
+                return raw
+            except Exception:
+                continue
+    return None
 
 
 def _is_pending_act_valid(payload: dict[str, Any] | None, *, act_id: str = "") -> bool:
@@ -1971,7 +1999,7 @@ def pre_distill_act_to_pending(
             ctx.emit({"type": "done", **res})
         return res
 
-    existing_pending = _read_pending_act_payload(store.root, novel_id, idx)
+    existing_pending = _read_pending_act_payload(store.root, novel_id, idx, session_id=sid)
     if not force and _is_pending_act_valid(existing_pending, act_id=aid):
         _update_prefetch_state(task_key, status="ready", error="", act_id=aid, act_idx=idx)
         res = {
@@ -2084,7 +2112,7 @@ def pre_distill_act_to_pending(
 
     try:
         run_profile = dict(profile)
-        run_profile["max_tokens"] = max(2400, min(_safe_int(profile.get("max_tokens"), 4096) or 4096, 4096))
+        run_profile["max_tokens"] = max(2400, _safe_int(profile.get("max_tokens"), 4096) or 4096)
         run_profile["temperature"] = 0.35
         run_profile["timeout"] = min(_safe_int(profile.get("timeout"), 90) or 90, 90)
         chunks: list[str] = []
@@ -2159,8 +2187,9 @@ def pre_distill_act_to_pending(
         "source": source_tag,
     }
     try:
-        pending_path = _pending_act_file_path(store.root, novel_id, idx)
-        _atomic_write_json(pending_path, pending_payload)
+        with _PENDING_ACT_LOCK:
+            pending_path = _pending_act_file_path(store.root, novel_id, idx, session_id=sid)
+            _atomic_write_json(pending_path, pending_payload)
     except Exception as exc:
         err_str = f"写入隔离预蒸馏文件失败：{exc}"[:240]
         _update_prefetch_state(task_key, status="failed", error=err_str, act_id=aid, act_idx=idx)
@@ -2213,7 +2242,7 @@ def commit_pending_act_if_ready(
     if not novel_id:
         return None
 
-    payload = _read_pending_act_payload(store.root, novel_id, idx)
+    payload = _read_pending_act_payload(store.root, novel_id, idx, session_id=sid)
     if not _is_pending_act_valid(payload, act_id=aid):
         return None
     assert payload is not None
@@ -2268,8 +2297,19 @@ def commit_pending_act_if_ready(
                 persisted_scenario = False
 
         try:
-            pending_path = _pending_act_file_path(store.root, novel_id, idx)
-            pending_path.unlink(missing_ok=True)
+            with _PENDING_ACT_LOCK:
+                pending_path = _pending_act_file_path(store.root, novel_id, idx, session_id=sid)
+                pending_path.unlink(missing_ok=True)
+                if sid:
+                    legacy_path = _pending_act_file_path(store.root, novel_id, idx, session_id="")
+                    if legacy_path.is_file():
+                        try:
+                            legacy_raw = json.loads(legacy_path.read_text(encoding="utf-8"))
+                            owner = str((legacy_raw or {}).get("session_id") or "").strip() if isinstance(legacy_raw, dict) else ""
+                            if not owner or owner == sid:
+                                legacy_path.unlink(missing_ok=True)
+                        except Exception:
+                            pass
         except Exception:
             pass
 
@@ -2398,7 +2438,7 @@ def trigger_act_prefetch(
             )
             continue
 
-        pending = _read_pending_act_payload(store.root, novel_id, idx)
+        pending = _read_pending_act_payload(store.root, novel_id, idx, session_id=sid)
         if not force and _is_pending_act_valid(pending, act_id=aid):
             items.append(
                 {
@@ -2465,7 +2505,7 @@ def trigger_act_prefetch(
             if not isinstance(act, dict):
                 continue
             aid = str(act.get("id") or f"act_{idx + 1}")
-            if act.get("micro_distilled") or _is_pending_act_valid(_read_pending_act_payload(store.root, novel_id, idx), act_id=aid):
+            if act.get("micro_distilled") or _is_pending_act_valid(_read_pending_act_payload(store.root, novel_id, idx, session_id=sid), act_id=aid):
                 cached_count += 1
 
     return {
@@ -2579,7 +2619,7 @@ def get_act_prefetch_status(store: Any, session_id: str | None = None) -> dict[s
         if act.get("micro_distilled"):
             status = "ready"
             error = ""
-        elif _is_pending_act_valid(_read_pending_act_payload(store.root, novel_id, idx), act_id=aid):
+        elif _is_pending_act_valid(_read_pending_act_payload(store.root, novel_id, idx, session_id=sid), act_id=aid):
             status = "ready"
             error = ""
         elif running_rec is not None:
@@ -2610,7 +2650,7 @@ def get_act_prefetch_status(store: Any, session_id: str | None = None) -> dict[s
             if not isinstance(act, dict):
                 continue
             aid = str(act.get("id") or f"act_{idx + 1}")
-            if act.get("micro_distilled") or _is_pending_act_valid(_read_pending_act_payload(store.root, novel_id, idx), act_id=aid):
+            if act.get("micro_distilled") or _is_pending_act_valid(_read_pending_act_payload(store.root, novel_id, idx, session_id=sid), act_id=aid):
                 cached_count += 1
 
     return {
@@ -2703,7 +2743,7 @@ def micro_distill_act(
 
     task_key = make_distill_task_key(novel_id, sid, target_idx)
     if not force:
-        if _is_pending_act_valid(_read_pending_act_payload(store.root, novel_id, target_idx), act_id=aid):
+        if _is_pending_act_valid(_read_pending_act_payload(store.root, novel_id, target_idx, session_id=sid), act_id=aid):
             with store._store_lock():
                 fresh_sess = store.get_session(sid)
                 committed = commit_pending_act_if_ready(store, fresh_sess, target_idx) if isinstance(fresh_sess, dict) else None
@@ -2827,7 +2867,7 @@ def micro_distill_act(
 
     try:
         run_profile = dict(profile)
-        run_profile["max_tokens"] = max(2400, min(_safe_int(profile.get("max_tokens"), 4096) or 4096, 4096))
+        run_profile["max_tokens"] = max(2400, _safe_int(profile.get("max_tokens"), 4096) or 4096)
         run_profile["temperature"] = 0.35
         run_profile["timeout"] = min(_safe_int(profile.get("timeout"), 90) or 90, 90)
         raw_out = "".join(

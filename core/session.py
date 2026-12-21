@@ -1637,7 +1637,7 @@ class TavernStore:
         # Respect SillyTavern delay/probability gates unconditionally; by default only `constant=True`
         # entries are preloaded so keyword/selective/delayed entries never spoil future plot beats.
         # Users can opt into `preload_all_lore=True` (session or config) for aggressive all-lore caching.
-        STATIC_LORE_CHAR_BUDGET = 24000
+        STATIC_LORE_CHAR_BUDGET = 64000
         cfg_preload = False
         try:
             cfg_preload = bool(self.get_config().get("preload_all_lore", False))
@@ -2046,10 +2046,12 @@ class TavernStore:
         user_api_content: str | None = None,
         assistant_api_content: str | None = None,
         usage: dict[str, Any] | None = None,
+        _pending_online_extend: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Commit user message + assistant reply + updated RPG state into the session tree."""
+        pending_online: dict[str, Any] = {}
         with self._store_lock():
-            return self._commit_turn_unlocked(
+            result = self._commit_turn_unlocked(
                 user_input=user_input,
                 assistant_reply=assistant_reply,
                 state_patch=state_patch,
@@ -2080,7 +2082,100 @@ class TavernStore:
                 user_api_content=user_api_content,
                 assistant_api_content=assistant_api_content,
                 usage=usage,
+                _pending_online_extend=pending_online,
             )
+        if pending_online.get("novel_id") and pending_online.get("session_id"):
+            self._complete_deferred_online_extend(pending_online)
+        return result
+
+    def _complete_deferred_online_extend(self, pending: dict[str, Any]) -> None:
+        """Fetch missing online-bridge chapters OUTSIDE `_store_lock()`, then briefly lock to slice & persist."""
+        sid = str(pending.get("session_id") or "").strip()
+        nid = str(pending.get("novel_id") or "").strip()
+        if not sid or not nid:
+            return
+        after_ch = int(pending.get("after_chapter") or 0)
+        batch_size = int(pending.get("batch_size") or 40)
+        fetched_warning = ""
+        added_chapters = 0
+        try:
+            from .reader_bridge import extend_online_bridge_novel
+            from .reader_db import get_reader_db
+
+            db = get_reader_db(self.root)
+            br_res = extend_online_bridge_novel(
+                self.root,
+                db,
+                nid,
+                after_one_based_index=after_ch,
+                batch_chapters=max(35, batch_size),
+                fetch_online=True,
+            )
+            added_chapters = int(br_res.get("added_chapters") or 0)
+            fetched_warning = str(br_res.get("warning") or "").strip()
+        except Exception as exc:
+            fetched_warning = f"书源在线续拉失败：{exc}"
+            _logger.warning("Deferred online extend failed for session=%s novel=%s: %s", sid, nid, exc)
+
+        with self._store_lock():
+            try:
+                session = self.get_session(sid)
+            except Exception:
+                return
+            if not isinstance(session, dict):
+                return
+            sc = session.get("scenario")
+            if not isinstance(sc, dict):
+                return
+            acts = sc.get("acts") or []
+            changed = False
+            if added_chapters > 0:
+                try:
+                    from .direct_read import extend_direct_read_acts
+
+                    ext_res = extend_direct_read_acts(
+                        self,
+                        sc,
+                        nid,
+                        batch_size=batch_size,
+                        fetch_online=False,
+                    )
+                    if isinstance(ext_res, list) and ext_res:
+                        acts = sc.get("acts") or acts
+                        cur_act = next((a for a in acts if a.get("status") == "active"), None)
+                        if cur_act is None:
+                            for a in acts:
+                                if a.get("status") == "pending":
+                                    a["status"] = "active"
+                                    break
+                        changed = True
+                except Exception as exc:
+                    sc["last_extend_error"] = f"在线续拉后切幕失败：{exc}"
+                    changed = True
+            elif fetched_warning:
+                sc["last_extend_error"] = fetched_warning
+                changed = True
+
+            # If still no active act after online attempt and all acts are done, allow AI free-continue fallback
+            cur_act = next((a for a in acts if a.get("status") == "active"), None)
+            if cur_act is None and acts and all(a.get("status") == "done" for a in acts) and pending.get("allow_free_fallback"):
+                try:
+                    from .direct_read import append_free_continue_act
+
+                    append_free_continue_act(
+                        self,
+                        sc,
+                        goal=str(pending.get("free_goal") or ""),
+                        hints=str(pending.get("free_hints") or ""),
+                        location=str(pending.get("location") or ""),
+                        time=str(pending.get("time") or ""),
+                        activate=True,
+                    )
+                    changed = True
+                except Exception as exc:
+                    _logger.warning("Deferred AI free-continue fallback failed: %s", exc)
+            if changed:
+                self.save_session(session)
 
     def _commit_turn_unlocked(
         self,
@@ -2114,6 +2209,7 @@ class TavernStore:
         user_api_content: str | None = None,
         assistant_api_content: str | None = None,
         usage: dict[str, Any] | None = None,
+        _pending_online_extend: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         session = self.get_session(session_id=session_id, conv_id=conv_id)
         pending_chk = session.pop("pending_check", None)
@@ -2488,11 +2584,13 @@ class TavernStore:
                     try:
                         from .direct_read import extend_direct_read_acts
 
+                        # Never perform blocking online HTTP fetch while holding `_store_lock()`.
                         ext_res = extend_direct_read_acts(
                             self,
                             sc,
                             src_novel_ref,
                             batch_size=40,
+                            fetch_online=False,
                         )
                         if isinstance(ext_res, list) and ext_res:
                             acts = sc.get("acts") or acts
@@ -2504,8 +2602,35 @@ class TavernStore:
                                             a["status"] = "active"
                                             cur_act = a
                                             break
-                        elif sc.get("last_extend_error"):
-                            extend_warning = str(sc.get("last_extend_error") or "").strip()
+                        else:
+                            if sc.get("last_extend_error"):
+                                extend_warning = str(sc.get("last_extend_error") or "").strip()
+                            if (
+                                _pending_online_extend is not None
+                                and src_novel_ref.startswith("rdr_")
+                                and bool(sc.get("has_more_acts", False))
+                            ):
+                                _pending_online_extend.update(
+                                    {
+                                        "session_id": session["id"],
+                                        "novel_id": src_novel_ref,
+                                        "after_chapter": int(sc.get("sliced_until_chapter") or 0),
+                                        "batch_size": 40,
+                                        "allow_free_fallback": bool(sc.get("allow_free_continue", True)),
+                                        "free_goal": (
+                                            f"承接近期剧情进展：{str(summary_update).strip()[:140]}"
+                                            if summary_update and str(summary_update).strip()
+                                            else (
+                                                f"承接「{cleared_act.get('title')}」收束后的局势，按当前蝴蝶效应自由演进。"
+                                                if cleared_act and cleared_act.get("title")
+                                                else ""
+                                            )
+                                        ),
+                                        "free_hints": str(chapter_note or "").strip()[:120],
+                                        "location": str(new_state.get("location") or "").strip(),
+                                        "time": str(new_state.get("time") or "").strip(),
+                                    }
+                                )
                     except Exception as exc:
                         extend_warning = f"自动续幕异常：{exc}"
                         sc["last_extend_error"] = extend_warning
@@ -2517,7 +2642,12 @@ class TavernStore:
                         )
             # If all existing acts are done and the story continues advancing (just cleared last act,
             # or user/director keeps playing after completion), automatically create & activate an AI free-continue act.
-            if cur_act is None and acts and all(a.get("status") == "done" for a in acts):
+            if (
+                cur_act is None
+                and acts
+                and all(a.get("status") == "done" for a in acts)
+                and not (_pending_online_extend and _pending_online_extend.get("novel_id"))
+            ):
                 allow_auto_free = bool(sc.get("allow_free_continue", True))
                 if allow_auto_free and (cleared_act is not None or bool(act_next) or bool(act_done) or bool(str(assistant_reply or "").strip())):
                     try:
@@ -3958,6 +4088,8 @@ class TavernStore:
                     clock_delta_val = int(m["clock_delta"])
                 except (TypeError, ValueError):
                     clock_delta_val = None
+            dual_pending_online: dict[str, Any] = {}
+            dual_should_prefetch = False
             if isinstance(sc, dict) and (act_next or clock_delta_val is not None):
                 acts = sc.get("acts") or []
                 cleared_act: dict[str, Any] | None = None
@@ -3986,6 +4118,105 @@ class TavernStore:
                         custom_map[clk["label"]] = f"{clk['current']}{clk.get('unit', '')}"
                         new_state["custom"] = custom_map
                 cur_act = next((a for a in acts if a.get("status") == "active"), None)
+                extend_warning = ""
+                src_novel_ref = str(sc.get("source_novel_id") or sc.get("source_novel") or "").strip()
+                if (
+                    (bool(sc.get("direct_read_mode")) or bool(sc.get("workshop_prefetch_enabled")) or src_novel_ref.startswith("rdr_"))
+                    and src_novel_ref
+                    and acts
+                    and (sc.get("has_more_acts", True) or cur_act is None)
+                ):
+                    active_idx = next((i for i, a in enumerate(acts) if a.get("status") == "active"), len(acts) - 1)
+                    if cur_act is None or active_idx >= max(0, len(acts) - 2):
+                        try:
+                            from .direct_read import extend_direct_read_acts
+
+                            ext_res = extend_direct_read_acts(
+                                self,
+                                sc,
+                                src_novel_ref,
+                                batch_size=40,
+                                fetch_online=False,
+                            )
+                            if isinstance(ext_res, list) and ext_res:
+                                acts = sc.get("acts") or acts
+                                if cur_act is None:
+                                    cur_act = next((a for a in acts if a.get("status") == "active"), None)
+                                    if cur_act is None:
+                                        for a in acts:
+                                            if a.get("status") == "pending":
+                                                a["status"] = "active"
+                                                cur_act = a
+                                                break
+                            else:
+                                if sc.get("last_extend_error"):
+                                    extend_warning = str(sc.get("last_extend_error") or "").strip()
+                                if src_novel_ref.startswith("rdr_") and bool(sc.get("has_more_acts", False)):
+                                    dual_pending_online.update(
+                                        {
+                                            "session_id": session["id"],
+                                            "novel_id": src_novel_ref,
+                                            "after_chapter": int(sc.get("sliced_until_chapter") or 0),
+                                            "batch_size": 40,
+                                            "allow_free_fallback": bool(sc.get("allow_free_continue", True)),
+                                            "free_goal": (
+                                                f"承接近期剧情进展：{str(summary_val).strip()[:140]}"
+                                                if summary_val and str(summary_val).strip()
+                                                else (
+                                                    f"承接「{cleared_act.get('title')}」收束后的局势，按当前蝴蝶效应自由演进。"
+                                                    if cleared_act and cleared_act.get("title")
+                                                    else ""
+                                                )
+                                            ),
+                                            "free_hints": str(m.get("chapter_note") or "").strip()[:120],
+                                            "location": str(new_state.get("location") or "").strip(),
+                                            "time": str(new_state.get("time") or "").strip(),
+                                        }
+                                    )
+                        except Exception as exc:
+                            extend_warning = f"自动续幕异常：{exc}"
+                            sc["last_extend_error"] = extend_warning
+                            _logger.warning("Dual-channel auto-extend failed for scenario=%s: %s", sc.get("id"), exc)
+                if (
+                    cur_act is None
+                    and acts
+                    and all(a.get("status") == "done" for a in acts)
+                    and not dual_pending_online.get("novel_id")
+                ):
+                    if bool(sc.get("allow_free_continue", True)):
+                        try:
+                            from .direct_read import append_free_continue_act
+
+                            free_goal = ""
+                            if summary_val and str(summary_val).strip():
+                                free_goal = f"承接近期剧情进展：{str(summary_val).strip()[:140]}"
+                            elif cleared_act and cleared_act.get("title"):
+                                free_goal = f"承接「{cleared_act.get('title')}」收束后的局势，按当前蝴蝶效应自由演进。"
+                            free_act = append_free_continue_act(
+                                self,
+                                sc,
+                                goal=free_goal,
+                                hints=str(m.get("chapter_note") or "").strip()[:120],
+                                location=str(new_state.get("location") or "").strip(),
+                                time=str(new_state.get("time") or "").strip(),
+                                activate=True,
+                            )
+                            acts = sc.get("acts") or acts
+                            cur_act = free_act
+                        except Exception as exc:
+                            _logger.warning("Dual-channel auto-append AI free-continue act failed: %s", exc)
+                            if not extend_warning:
+                                extend_warning = f"自动自由续幕失败：{exc}"
+                                sc["last_extend_error"] = extend_warning
+                if cleared_act is not None and cur_act is not None:
+                    next_idx = next((i for i, a in enumerate(acts) if a is cur_act), -1)
+                    if next_idx >= 0:
+                        try:
+                            from .direct_read import commit_pending_act_if_ready
+
+                            commit_pending_act_if_ready(self, session, next_idx)
+                        except Exception:
+                            pass
                 if cur_act:
                     custom_map = dict(new_state.get("custom") or {})
                     custom_map["当前章节"] = cur_act.get("title", "")
@@ -4006,6 +4237,17 @@ class TavernStore:
                         )
                     except Exception:
                         consolidated_info = None
+                    try:
+                        self.maybe_trigger_worldline_diff_check(
+                            session["id"],
+                            branch_id=str(session.get("active_branch") or "main"),
+                            current_floor=int(target_floor),
+                            act_cleared=True,
+                        )
+                    except Exception:
+                        pass
+                    if sc.get("direct_read_mode") and (sc.get("source_novel_id") or sc.get("source_novel")):
+                        dual_should_prefetch = True
                     node["act_clear"] = {
                         "cleared_id": str(cleared_act.get("id") or ""),
                         "cleared_title": str(cleared_act.get("title") or "阶段章节"),
@@ -4082,7 +4324,14 @@ class TavernStore:
                 )
 
             self.save_session(session)
-            return {
+            if dual_should_prefetch:
+                try:
+                    from .direct_read import trigger_act_prefetch
+
+                    trigger_act_prefetch(self, session["id"])
+                except Exception:
+                    pass
+            res_payload = {
                 "applied": True,
                 "stale": False,
                 "node_id": expected_node_id,
@@ -4090,6 +4339,9 @@ class TavernStore:
                 "state": new_state,
                 "choices": list(node.get("choices") or []),
             }
+        if dual_pending_online.get("novel_id") and dual_pending_online.get("session_id"):
+            self._complete_deferred_online_extend(dual_pending_online)
+        return res_payload
 
     def update_session_memory(
         self,

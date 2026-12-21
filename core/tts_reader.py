@@ -20,6 +20,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -435,8 +436,10 @@ def _default_edge_synthesize_with_boundaries(
                 status = 403
             raise EdgeTtsError(msg, status_code=status) from exc
 
-    synth_fn = getattr(_tts_edge, "synthesize", None) or getattr(
-        _tts_edge, "synthesize_edge", None
+    synth_fn = (
+        getattr(_tts_edge, "synthesize_bytes", None)
+        or getattr(_tts_edge, "synthesize", None)
+        or getattr(_tts_edge, "synthesize_edge", None)
     )
     if callable(synth_fn):
         try:
@@ -627,6 +630,76 @@ class HttpTtsConfigManager:
             entry["has_api_key"] = bool(isinstance(api_key, str) and api_key.strip())
             public.append(entry)
         return public
+
+    def get_config(self, config_id: str | None) -> dict[str, Any] | None:
+        """Find a stored HttpTTS config by id (or return None if not found)."""
+        cid = str(config_id or "").strip()
+        if not cid:
+            return None
+        for item in self._load_raw():
+            if str(item.get("id") or "").strip() == cid:
+                return dict(item)
+        return None
+
+    def save_config(self, cfg: dict[str, Any]) -> dict[str, Any]:
+        """Insert or update a single HttpTTS config and persist atomically."""
+        if not isinstance(cfg, dict):
+            raise ValueError("config must be a JSON object")
+        url = str(cfg.get("url") or "").strip()
+        if not url:
+            raise ValueError("HttpTTS config requires a non-empty url")
+        kind = str(cfg.get("kind") or "legado_http").strip().lower()
+        if kind not in ("legado_http", "openai_speech"):
+            raise ValueError(f"Unsupported HttpTTS kind: {kind!r}")
+        check_url = _apply_legado_template(url, "test", 1.0) if kind == "legado_http" else url
+        _validate_http_url(check_url)
+
+        configs = self._load_raw()
+        cid = str(cfg.get("id") or cfg.get("config_id") or "").strip() or f"tts_{uuid.uuid4().hex[:10]}"
+        existing_idx = next(
+            (i for i, item in enumerate(configs) if str(item.get("id") or "").strip() == cid),
+            -1,
+        )
+        existing = configs[existing_idx] if existing_idx >= 0 else {}
+
+        entry: dict[str, Any] = {
+            "id": cid,
+            "name": str(cfg.get("name") or existing.get("name") or "Custom TTS").strip(),
+            "kind": kind,
+            "url": url,
+            "method": str(cfg.get("method") or existing.get("method") or ("POST" if kind == "openai_speech" else "GET")).strip().upper(),
+            "headers": dict(cfg.get("headers") or existing.get("headers") or {}) if isinstance(cfg.get("headers", existing.get("headers")), dict) else {},
+            "body_template": str(cfg.get("body_template") if "body_template" in cfg else existing.get("body_template") or ""),
+            "model": str(cfg.get("model") or existing.get("model") or "tts-1").strip(),
+            "voice": str(cfg.get("voice") or existing.get("voice") or "alloy").strip(),
+            "enabled": bool(cfg.get("enabled", existing.get("enabled", True))),
+        }
+
+        if cfg.get("clear_api_key"):
+            entry["api_key"] = ""
+        elif "api_key" in cfg and str(cfg.get("api_key") or "").strip():
+            entry["api_key"] = str(cfg.get("api_key") or "").strip()
+        elif existing.get("api_key"):
+            entry["api_key"] = str(existing.get("api_key") or "")
+
+        if existing_idx >= 0:
+            configs[existing_idx] = entry
+        else:
+            configs.append(entry)
+        self.save_configs(configs)
+        return dict(entry)
+
+    def delete_config(self, config_id: str) -> bool:
+        """Delete a stored HttpTTS config by id and persist atomically."""
+        cid = str(config_id or "").strip()
+        if not cid:
+            raise ValueError("Missing config id")
+        configs = self._load_raw()
+        kept = [item for item in configs if str(item.get("id") or "").strip() != cid]
+        if len(kept) == len(configs):
+            return False
+        self.save_configs(kept)
+        return True
 
 
 def _validate_http_url(url: str) -> str:

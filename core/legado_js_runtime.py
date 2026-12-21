@@ -159,6 +159,10 @@ class LegadoJsRuntime:
         state_vars: dict[str, Any],
         src_data: dict[str, Any],
         book_data: dict[str, Any],
+        rule_eval: Callable[[str, bool], Any] | None = None,
+        string_list_eval: Callable[[str, bool], list[str]] | None = None,
+        elements_eval: Callable[[str], list[Any]] | None = None,
+        content_setter: Callable[[Any, str], None] | None = None,
     ) -> Any:
         if not _NODE_BIN:
             raise JsRuntimeError("Neither quickjs nor node is available; JS execution is unavailable.")
@@ -175,16 +179,21 @@ class LegadoJsRuntime:
                     except Exception:
                         pass
 
-        # Spin up an ephemeral loopback HTTP bridge ONLY when the script actually invokes network APIs
+        # Spin up an ephemeral loopback HTTP bridge when the script invokes network or rule callback APIs
         needs_net_bridge = bool(
-            (self.net_fetcher or self.http_request)
-            and re.search(r"\bjava\s*\.\s*(?:ajax|post|connect|head|get\s*\(\s*['\"]?https?)", code)
+            (self.net_fetcher or self.http_request or self.webview_fetcher)
+            and re.search(r"\bjava\s*\.\s*(?:ajax|post|connect|head|webView|get\s*\(\s*['\"]?https?)", code)
         )
+        needs_rule_bridge = bool(
+            (rule_eval or string_list_eval or elements_eval or content_setter)
+            and re.search(r"\bjava\s*\.\s*(?:getString|getStringList|getElements|getElement|setContent)\b", code)
+        )
+        needs_bridge = needs_net_bridge or needs_rule_bridge
         bridge_server = None
         bridge_port = 0
         bridge_token = ""
         ajax_count = 0
-        if needs_net_bridge:
+        if needs_bridge:
             bridge_token = secrets.token_hex(12)
             rt = self
 
@@ -202,23 +211,50 @@ class LegadoJsRuntime:
                     raw_b = self.rfile.read(min(ln, 512 * 1024))
                     try:
                         req_j = json.loads(raw_b.decode("utf-8", errors="replace"))
-                        ajax_count += 1
-                        if ajax_count > rt.max_ajax_calls:
-                            out = {"ok": False, "error": f"ajax limit ({rt.max_ajax_calls})"}
+                        kind = str(req_j.get("kind") or "")
+                        if kind == "rule_get_string":
+                            val = rule_eval(str(req_j.get("rule") or ""), bool(req_j.get("is_url", False))) if rule_eval else ""
+                            out = {"ok": True, "value": "" if val is None else str(val)}
+                        elif kind == "rule_get_string_list":
+                            vals = list(string_list_eval(str(req_j.get("rule") or ""), bool(req_j.get("is_url", False))) or []) if string_list_eval else []
+                            out = {"ok": True, "value": [str(x) for x in vals]}
+                        elif kind == "rule_get_elements":
+                            els = list(elements_eval(str(req_j.get("rule") or "")) or []) if elements_eval else []
+                            out = {"ok": True, "value": [str(x) for x in els]}
+                        elif kind == "rule_set_content":
+                            if content_setter is not None:
+                                content_setter(req_j.get("content"), str(req_j.get("base_url") or ""))
+                            out = {"ok": True}
                         else:
-                            m = str(req_j.get("method") or "GET").upper()
-                            u = str(req_j.get("url") or "")
-                            b = str(req_j.get("body") or "")
-                            h = req_j.get("headers") if isinstance(req_j.get("headers"), dict) else {}
-                            if req_j.get("kind") == "ajax" and rt.net_fetcher is not None:
-                                out = {"ok": True, "body": str(rt.net_fetcher(u)), "url": u, "headers": {}}
-                            elif rt.http_request is not None:
-                                r = rt.http_request(u, method=m, body=b, headers=h)
-                                out = {"ok": True, **(r if isinstance(r, dict) else {"body": str(r)})}
-                            elif rt.net_fetcher is not None:
-                                out = {"ok": True, "body": str(rt.net_fetcher(u)), "url": u, "headers": {}}
+                            ajax_count += 1
+                            if ajax_count > rt.max_ajax_calls:
+                                out = {"ok": False, "error": f"ajax limit ({rt.max_ajax_calls})"}
                             else:
-                                out = {"ok": False, "error": "no net_fetcher"}
+                                m = str(req_j.get("method") or "GET").upper()
+                                u = str(req_j.get("url") or "")
+                                b = str(req_j.get("body") or "")
+                                h = req_j.get("headers") if isinstance(req_j.get("headers"), dict) else {}
+                                if kind == "webview":
+                                    if rt.webview_fetcher is not None:
+                                        html_res = rt.webview_fetcher(
+                                            html_s=str(req_j.get("html") or ""),
+                                            url=u,
+                                            web_js=str(req_j.get("js") or ""),
+                                        )
+                                        out = {"ok": True, "body": str(html_res or ""), "url": u, "headers": {}}
+                                    elif rt.net_fetcher is not None and u:
+                                        out = {"ok": True, "body": str(rt.net_fetcher(u)), "url": u, "headers": {}}
+                                    else:
+                                        out = {"ok": True, "body": str(req_j.get("html") or ""), "url": u, "headers": {}}
+                                elif kind == "ajax" and rt.net_fetcher is not None:
+                                    out = {"ok": True, "body": str(rt.net_fetcher(u)), "url": u, "headers": {}}
+                                elif rt.http_request is not None:
+                                    r = rt.http_request(u, method=m, body=b, headers=h)
+                                    out = {"ok": True, **(r if isinstance(r, dict) else {"body": str(r)})}
+                                elif rt.net_fetcher is not None:
+                                    out = {"ok": True, "body": str(rt.net_fetcher(u)), "url": u, "headers": {}}
+                                else:
+                                    out = {"ok": False, "error": "no net_fetcher"}
                     except Exception as exc:
                         out = {"ok": False, "error": str(exc)[:300]}
                     data = json.dumps(out, ensure_ascii=False).encode("utf-8")
@@ -358,6 +394,54 @@ function fmtDate(ts, fmt, sh) {
     .replace('ss', pad(d.getUTCSeconds()));
 }
 
+function _toBuf(val, encodingHint) {
+  if (Buffer.isBuffer(val)) return val;
+  if (Array.isArray(val) || ArrayBuffer.isView(val)) return Buffer.from(val);
+  const s = String(val == null ? '' : val);
+  if (encodingHint === 'base64') return Buffer.from(s, 'base64');
+  if (encodingHint === 'hex') return Buffer.from(s.replace(/\s+/g, ''), 'hex');
+  return Buffer.from(s, 'utf8');
+}
+function _aesResolve(keyBuf, transformation, ivVal) {
+  const tr = String(transformation || 'AES/ECB/PKCS5Padding').toUpperCase();
+  let mode = 'ecb';
+  if (tr.includes('CBC')) mode = 'cbc';
+  else if (tr.includes('CFB')) mode = 'cfb';
+  else if (tr.includes('OFB')) mode = 'ofb';
+  else if (tr.includes('CTR')) mode = 'ctr';
+  const noPad = tr.includes('NOPADDING');
+  let bits = keyBuf.length * 8;
+  if (bits !== 128 && bits !== 192 && bits !== 256) {
+    bits = bits <= 16 ? 128 : (bits <= 24 ? 192 : 256);
+    const fixed = Buffer.alloc(bits / 8);
+    keyBuf.copy(fixed, 0, 0, Math.min(keyBuf.length, fixed.length));
+    keyBuf = fixed;
+  }
+  const algo = `aes-${bits}-${mode}`;
+  let ivBuf = null;
+  if (mode !== 'ecb') {
+    const rawIv = _toBuf(ivVal == null ? '' : ivVal, 'utf8');
+    ivBuf = Buffer.alloc(16);
+    rawIv.copy(ivBuf, 0, 0, Math.min(rawIv.length, 16));
+  }
+  return { algo, keyBuf, ivBuf, noPad };
+}
+function _aesDecryptBuf(data, key, transformation, iv, inputEncoding) {
+  const enc = inputEncoding || (typeof data === 'string' ? 'base64' : 'raw');
+  const raw = _toBuf(data, enc === 'raw' ? undefined : enc);
+  const { algo, keyBuf, ivBuf, noPad } = _aesResolve(_toBuf(key, 'utf8'), transformation, iv);
+  const decipher = crypto.createDecipheriv(algo, keyBuf, ivBuf);
+  decipher.setAutoPadding(!noPad);
+  return Buffer.concat([decipher.update(raw), decipher.final()]);
+}
+function _aesEncryptBuf(data, key, transformation, iv) {
+  const raw = _toBuf(data, 'utf8');
+  const { algo, keyBuf, ivBuf, noPad } = _aesResolve(_toBuf(key, 'utf8'), transformation, iv);
+  const cipher = crypto.createCipheriv(algo, keyBuf, ivBuf);
+  cipher.setAutoPadding(!noPad);
+  return Buffer.concat([cipher.update(raw), cipher.final()]);
+}
+
 const sandbox = Object.create(null);
 sandbox.result = input.result;
 sandbox.baseUrl = input.baseUrl;
@@ -374,11 +458,25 @@ sandbox.java = {
   post: (u, b, h) => wrapResp(syncBridgeReq({ kind: 'http', method: 'POST', url: String(u || ''), body: b == null ? '' : String(b), headers: h || {} })),
   connect: (u, h) => wrapResp(syncBridgeReq({ kind: 'http', method: 'GET', url: String(u || ''), headers: h || {} })),
   head: (u, h) => wrapResp(syncBridgeReq({ kind: 'http', method: 'HEAD', url: String(u || ''), headers: h || {} })),
+  webView: (html, url, js) => { const r = syncBridgeReq({ kind: 'webview', html: html == null ? '' : String(html), url: String(url || ''), js: String(js || '') }); return r.body || ''; },
   base64Encode: (s) => Buffer.from(String(s || ''), 'utf8').toString('base64'),
   base64Decode: (s) => Buffer.from(String(s || ''), 'base64').toString('utf8'),
   base64DecodeToByteArray: (s) => Array.from(Buffer.from(String(s || ''), 'base64')),
   md5Encode: (s) => crypto.createHash('md5').update(String(s || ''), 'utf8').digest('hex'),
   md5Encode16: (s) => crypto.createHash('md5').update(String(s || ''), 'utf8').digest('hex').slice(8, 24),
+  sha256Encode: (s) => crypto.createHash('sha256').update(String(s || ''), 'utf8').digest('hex'),
+  sha1Encode: (s) => crypto.createHash('sha1').update(String(s || ''), 'utf8').digest('hex'),
+  aesDecodeToString: (data, key, transformation, iv) => _aesDecryptBuf(data, key, transformation, iv, 'base64').toString('utf8'),
+  aesBase64DecodeToString: (data, key, transformation, iv) => _aesDecryptBuf(data, key, transformation, iv, 'base64').toString('utf8'),
+  aesDecodeToByteArray: (data, key, transformation, iv) => Array.from(_aesDecryptBuf(data, key, transformation, iv)),
+  aesEncodeToString: (data, key, transformation, iv) => _aesEncryptBuf(data, key, transformation, iv).toString('base64'),
+  aesEncodeToBase64String: (data, key, transformation, iv) => _aesEncryptBuf(data, key, transformation, iv).toString('base64'),
+  createSymmetricCrypto: (transformation, key, iv) => ({
+    decryptStr: (data) => _aesDecryptBuf(data, key, transformation, iv, 'base64').toString('utf8'),
+    decrypt: (data) => Array.from(_aesDecryptBuf(data, key, transformation, iv)),
+    encryptBase64: (data) => _aesEncryptBuf(data, key, transformation, iv).toString('base64'),
+    encryptHex: (data) => _aesEncryptBuf(data, key, transformation, iv).toString('hex'),
+  }),
   hexDecodeToString: (s) => Buffer.from(String(s || '').replace(/\s+/g, ''), 'hex').toString('utf8'),
   encodeURI: (s) => encodeURIComponent(String(s || '')),
   timeFormat: (ts) => fmtDate(ts, 'yyyy-MM-dd HH:mm:ss', 0),
@@ -392,11 +490,25 @@ sandbox.java = {
   toast: (m) => { if (logs.length < 100) logs.push(String(m).slice(0, 500)); },
   longToast: (m) => { if (logs.length < 100) logs.push(String(m).slice(0, 500)); },
   refreshTocUrl: () => {},
-  getString: () => '',
-  getStringList: () => [],
-  getElements: () => [],
-  getElement: () => '',
-  setContent: () => {},
+  getString: (rule, isUrl) => {
+    const r = syncBridgeReq({ kind: 'rule_get_string', rule: String(rule || ''), is_url: Boolean(isUrl) });
+    return r && r.ok ? String(r.value == null ? '' : r.value) : '';
+  },
+  getStringList: (rule, isUrl) => {
+    const r = syncBridgeReq({ kind: 'rule_get_string_list', rule: String(rule || ''), is_url: Boolean(isUrl) });
+    return r && r.ok && Array.isArray(r.value) ? r.value : [];
+  },
+  getElements: (rule) => {
+    const r = syncBridgeReq({ kind: 'rule_get_elements', rule: String(rule || '') });
+    return r && r.ok && Array.isArray(r.value) ? r.value : [];
+  },
+  getElement: (rule) => {
+    const r = syncBridgeReq({ kind: 'rule_get_elements', rule: String(rule || '') });
+    return r && r.ok && Array.isArray(r.value) && r.value.length ? r.value[0] : '';
+  },
+  setContent: (c, baseUrl) => {
+    syncBridgeReq({ kind: 'rule_set_content', content: c == null ? '' : String(c), base_url: String(baseUrl || '') });
+  },
 };
 sandbox.cookie = {
   getCookie,
@@ -533,6 +645,10 @@ try {
                 state_vars=state_vars,
                 src_data=src_data,
                 book_data=book_data,
+                rule_eval=rule_eval,
+                string_list_eval=string_list_eval,
+                elements_eval=elements_eval,
+                content_setter=content_setter,
             )
 
         ctx = self._create_context()

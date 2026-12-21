@@ -1133,7 +1133,7 @@ def propose_worldline_diffs_llm(
 
         aux_prof = _make_fast_aux_profile(
             profile,
-            max_tokens=max(1024, min(2048, _safe_int(profile.get("max_tokens"), 1536))),
+            max_tokens=max(1024, _safe_int(profile.get("max_tokens"), 1536) or 1536),
             temperature=min(0.2, max(0.0, float(profile.get("temperature", 0.2) or 0.2))),
             timeout=45,
         )

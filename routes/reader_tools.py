@@ -26,6 +26,7 @@ from core.legado_replace import (
 )
 from core.tts_edge import EDGE_VOICES, EdgeTtsError, list_voices
 from core.tts_reader import (
+    DEFAULT_VOICE,
     HttpTtsConfigManager,
     is_edge_circuit_open,
     reset_edge_circuit,
@@ -361,15 +362,29 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         http_config_id = str(body.get("http_config_id") or "").strip() or None
         fmt = str(body.get("format") or "json").strip().lower()
         root = _get_store_root(handler)
+        http_cfg: dict[str, Any] | None = None
+        if http_config_id:
+            http_cfg = HttpTtsConfigManager(root).get_config(http_config_id)
+            if http_cfg is None and engine == "http_tts":
+                handler._send_json(
+                    {"ok": False, "error": f"HttpTTS config not found: {http_config_id}"},
+                    status=404,
+                )
+                return True
+        elif engine in ("http_tts", "auto"):
+            for item in HttpTtsConfigManager(root).list_configs():
+                if item.get("enabled", True) and str(item.get("url") or "").strip():
+                    http_cfg = item
+                    break
         try:
             res = synthesize_smart(
                 text,
                 engine=engine,
-                voice=voice,
+                voice=voice or DEFAULT_VOICE,
                 rate=rate,
                 pitch=pitch,
-                http_config_id=http_config_id,
-                data_dir=root,
+                http_config=http_cfg,
+                root=root,
             )
         except EdgeTtsError as exc:
             if getattr(exc, "circuit_open", False):
@@ -385,7 +400,7 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             return True
 
         audio_bytes = res.get("audio") or res.get("audio_bytes") or b""
-        content_type = str(res.get("content_type") or "audio/mpeg")
+        content_type = str(res.get("mime") or res.get("content_type") or "audio/mpeg")
         duration_ms = int(res.get("duration_ms") or 0)
         used_engine = str(res.get("engine") or engine)
         fallback_from = res.get("fallback_from")

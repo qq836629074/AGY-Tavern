@@ -37,7 +37,8 @@ def _call_quick_llm(store: Any, sys_prompt: str, user_prompt: str, *, profile_id
     if not profile or not str(profile.get("model") or "").strip():
         raise ValueError("请先在「🔌 API 接入」配置可用的大模型与密钥")
     run_prof = dict(profile)
-    run_prof["max_tokens"] = max(2400, min(int(profile.get("max_tokens") or 4096), max_tokens))
+    user_max_tok = int(profile.get("max_tokens") or 0)
+    run_prof["max_tokens"] = max(2400, user_max_tok if user_max_tok > 0 else max_tokens)
     run_prof["temperature"] = 0.72
     run_prof["timeout"] = max(60, min(int(profile.get("timeout") or 120), 120))
     raw_out = "".join(

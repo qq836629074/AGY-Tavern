@@ -23,8 +23,8 @@ from core.reader_migration import migrate_v07_reader_data
 logger = logging.getLogger(__name__)
 
 _INIT_DONE: set[str] = set()
-MAX_IMPORT_SOURCES = 2000
-MAX_IMPORT_TEXT_BYTES = 20 * 1024 * 1024
+MAX_IMPORT_SOURCES = 20000
+MAX_IMPORT_TEXT_BYTES = 64 * 1024 * 1024
 
 
 def _strip_bom(text: str) -> str:
@@ -886,7 +886,7 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
     if path == "/api/legado/sources/check_alive":
         db = _get_db(store)
         keyword = str(body.get("keyword") or "斗破苍穹").strip() or "斗破苍穹"
-        limit = max(1, min(120, _parse_int(body.get("limit"), 60)))
+        limit = max(1, min(500, _parse_int(body.get("limit"), 60)))
         offset = max(0, _parse_int(body.get("offset"), 0))
         max_workers = max(1, min(24, _parse_int(body.get("max_workers"), 18)))
         timeout_sec = max(3.0, min(30.0, _parse_float(body.get("timeout_sec"), 12.0)))
@@ -925,8 +925,15 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         )
         hit_urls = list(dict.fromkeys(stats.get("hit_sources") or []))
         hit_set = set(hit_urls)
+        failed_raw = list(dict.fromkeys(stats.get("failed_sources") or []))
+        timed_out_raw = list(dict.fromkeys(stats.get("timed_out_sources") or []))
+        timed_out_set = set(timed_out_raw)
         checked_all_urls = [str(r.get("source_url") or "") for r in target_rows if r.get("source_url")]
-        dead_urls = [u for u in checked_all_urls if u not in hit_set]
+        # Only sources that actually completed and failed/returned empty are confirmed dead.
+        # Sources not polled or cut off by overall timeout stay untouched (marked as skipped).
+        dead_urls = [u for u in failed_raw if u and u not in hit_set and u not in timed_out_set]
+        dead_set = set(dead_urls)
+        skipped_urls = [u for u in checked_all_urls if u not in hit_set and u not in dead_set]
         ts = now_ms()
         with db.transaction() as conn:
             for u in hit_urls:
@@ -951,9 +958,13 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             {
                 "ok": True,
                 "keyword": keyword,
-                "tested": len(target_rows),
+                "tested": len(hit_urls) + len(dead_urls),
+                "submitted": len(target_rows),
                 "alive_count": len(hit_urls),
                 "dead_count": len(dead_urls),
+                "skipped_count": len(skipped_urls),
+                "skipped_urls": skipped_urls,
+                "timed_out": bool(stats.get("timed_out")),
                 "alive_urls": hit_urls,
                 "disabled_dead": len(dead_urls) if (disable_dead and not delete_dead) else 0,
                 "deleted_dead": len(dead_urls) if delete_dead else 0,
@@ -1128,7 +1139,7 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         max_workers = max(1, min(32, _parse_int(body.get("max_workers"), 24)))
         timeout_sec = max(2.0, min(60.0, _parse_float(body.get("timeout_sec"), 10.0)))
         per_source_timeout = max(2.0, min(15.0, _parse_float(body.get("per_source_timeout"), 4.5)))
-        max_sources = max(1, min(200, _parse_int(body.get("max_sources"), 80)))
+        max_sources = max(1, min(500, _parse_int(body.get("max_sources"), 80)))
         source_offset = max(0, _parse_int(body.get("source_offset"), 0))
         group_filter = str(body.get("group") or "").strip()
         exact_name = str(body.get("exact_name") or "").strip()
@@ -1336,6 +1347,16 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         except Exception as exc:
             return _send_json(handler, {"ok": False, "error": str(exc)}, status=500)
 
+        if not target_chapters:
+            return _send_json(
+                handler,
+                {
+                    "ok": False,
+                    "error": "目标书源目录为空，已中止换源以保护现有章节",
+                },
+                status=422,
+            )
+
         current_index = _parse_int(book.get("dur_chapter_index"), 0)
         current_title = str(book.get("dur_chapter_title") or "")
         current_total = _parse_int(book.get("total_chapters"), 0)
@@ -1362,24 +1383,6 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             extra = {}
         extra["toc_url"] = target_toc_url
 
-        updated_book = db.upsert_book(
-            {
-                **book,
-                "book_id": book_id,
-                "origin": target_source_url,
-                "origin_name": str(src.get("bookSourceName") or src_row.get("source_name") or ""),
-                "book_url": target_book_url,
-                "total_chapters": len(target_chapters),
-                "latest_chapter_title": str(target_chapters[-1].get("title") or "") if target_chapters else "",
-                "dur_chapter_index": matched_index,
-                "dur_chapter_title": matched_title,
-                "extra_json": json.dumps(extra, ensure_ascii=False),
-            }
-        )
-
-        # Replace chapters rows for this book
-        with db.transaction() as conn:
-            conn.execute("DELETE FROM chapters WHERE book_id = ?", (book_id,))
         normalized_chapters = [
             {
                 "chapter_index": idx,
@@ -1390,7 +1393,25 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             }
             for idx, ch in enumerate(target_chapters)
         ]
-        db.upsert_chapters(book_id, normalized_chapters)
+
+        # Atomically update book metadata and replace chapter list in a single transaction
+        with db.transaction() as conn:
+            updated_book = db.upsert_book(
+                {
+                    **book,
+                    "book_id": book_id,
+                    "origin": target_source_url,
+                    "origin_name": str(src.get("bookSourceName") or src_row.get("source_name") or ""),
+                    "book_url": target_book_url,
+                    "total_chapters": len(target_chapters),
+                    "latest_chapter_title": str(target_chapters[-1].get("title") or "") if target_chapters else "",
+                    "dur_chapter_index": matched_index,
+                    "dur_chapter_title": matched_title,
+                    "extra_json": json.dumps(extra, ensure_ascii=False),
+                }
+            )
+            conn.execute("DELETE FROM chapters WHERE book_id = ?", (book_id,))
+            db.upsert_chapters(book_id, normalized_chapters)
 
         return _send_json(
             handler,

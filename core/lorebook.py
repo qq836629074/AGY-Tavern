@@ -343,9 +343,9 @@ def evaluate_lorebooks(
     if budget_chars is None:
         # Honor configured lorebook token_budget (~1.4 chars/token for mixed CJK), clamped cleanly
         if book_token_budgets:
-            effective_budget = max(400, min(40000, int(max(book_token_budgets) * 1.4)))
+            effective_budget = max(400, min(100000, int(max(book_token_budgets) * 1.4)))
         else:
-            effective_budget = 12000
+            effective_budget = 24000
     else:
         effective_budget = int(budget_chars)
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 import difflib
 import json
 import re
+import threading
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from typing import Any, Dict, List, Optional, Set
 from urllib.parse import urljoin
@@ -217,12 +218,13 @@ class LegadoEngine:
                 self.webview_bridge = None
         self.allow_fake_ip = allow_fake_ip
         self.cookie_jar = SourceCookieJar(db=db)
-        self._active_source_url = ""
+        self._tls = threading.local()
 
         def _js_net_fetcher(url: str) -> str:
+            active_src = self._active_source_url
             res = fetch_url(
-                AnalyzeUrl(url, base_url=self._active_source_url),
-                source_url=self._active_source_url,
+                AnalyzeUrl(url, base_url=active_src),
+                source_url=active_src,
                 db=self.db,
                 webview_bridge=self.webview_bridge,
                 allow_fake_ip=self.allow_fake_ip,
@@ -230,15 +232,16 @@ class LegadoEngine:
             return res.text
 
         def _js_http_request(url: str, *, method: str = "GET", body: str = "", headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+            active_src = self._active_source_url
             opts: Dict[str, Any] = {"method": method}
             if body:
                 opts["body"] = body
             if headers:
                 opts["headers"] = headers
-            analyzed = AnalyzeUrl(f"{url},{json.dumps(opts, ensure_ascii=False)}", base_url=self._active_source_url)
+            analyzed = AnalyzeUrl(f"{url},{json.dumps(opts, ensure_ascii=False)}", base_url=active_src)
             res = fetch_url(
                 analyzed,
-                source_url=self._active_source_url,
+                source_url=active_src,
                 db=self.db,
                 webview_bridge=self.webview_bridge,
                 allow_fake_ip=self.allow_fake_ip,
@@ -248,11 +251,12 @@ class LegadoEngine:
         def _js_webview_fetcher(html_s: str = "", url: str = "", web_js: str = "") -> str:
             if not url or self.webview_bridge is None:
                 return html_s
+            active_src = self._active_source_url
             res = self.webview_bridge.fetch(
                 url,
                 web_js=web_js,
                 cookie_jar=self.cookie_jar,
-                source_url=self._active_source_url,
+                source_url=active_src,
                 allow_fake_ip=self.allow_fake_ip,
             )
             return res.html
@@ -263,6 +267,14 @@ class LegadoEngine:
             webview_fetcher=_js_webview_fetcher,
             cookie_jar=self.cookie_jar,
         )
+
+    @property
+    def _active_source_url(self) -> str:
+        return str(getattr(self._tls, "active_source_url", "") or "")
+
+    @_active_source_url.setter
+    def _active_source_url(self, value: str) -> None:
+        self._tls.active_source_url = str(value or "")
 
     def _eval_js_rule_value(
         self,
@@ -312,75 +324,79 @@ class LegadoEngine:
         timeout: float = 15.0,
     ) -> FetchResult:
         src_url = str((source or {}).get("bookSourceUrl") or base_url or "")
+        prev_src_url = self._active_source_url
         self._active_source_url = src_url
-        effective_url_rule = url_rule
-        if isinstance(url_rule, str) and (url_rule.strip().startswith("@js:") or url_rule.strip().lower().startswith("<js>")):
-            try:
-                effective_url_rule = self._eval_js_rule_string(url_rule, base_url=base_url or src_url, key=key, page=page, source=source)
-            except Exception:
-                # Fallback for simple ternary `<js>page==1?'a':'b'</js>` when JS runtime unavailable
-                m_t = re.search(r"page\s*==\s*1\s*\?\s*['\"]([^'\"]+)['\"]\s*:\s*['\"]([^'\"]+)['\"]", url_rule)
-                if m_t:
-                    effective_url_rule = m_t.group(1) if page <= 1 else m_t.group(2)
+        try:
+            effective_url_rule = url_rule
+            if isinstance(url_rule, str) and (url_rule.strip().startswith("@js:") or url_rule.strip().lower().startswith("<js>")):
+                try:
+                    effective_url_rule = self._eval_js_rule_string(url_rule, base_url=base_url or src_url, key=key, page=page, source=source)
+                except Exception:
+                    # Fallback for simple ternary `<js>page==1?'a':'b'</js>` when JS runtime unavailable
+                    m_t = re.search(r"page\s*==\s*1\s*\?\s*['\"]([^'\"]+)['\"]\s*:\s*['\"]([^'\"]+)['\"]", url_rule)
+                    if m_t:
+                        effective_url_rule = m_t.group(1) if page <= 1 else m_t.group(2)
 
-        def _url_js_eval(expr: str) -> Any:
-            return self.js_runtime.eval_js(expr, result="", base_url=base_url or src_url, key=key, page=page, source_ctx=source)
+            def _url_js_eval(expr: str) -> Any:
+                return self.js_runtime.eval_js(expr, result="", base_url=base_url or src_url, key=key, page=page, source_ctx=source)
 
-        analyzed = AnalyzeUrl(effective_url_rule, key=key, page=page, base_url=base_url, js_eval=_url_js_eval)
-        merged_headers: Dict[str, str] = {}
-        if source and source.get("header"):
-            h = source["header"]
-            if isinstance(h, str):
-                hs = h.strip()
-                if hs.startswith(("@js:", "<js>")):
-                    try:
-                        hs = self._eval_js_rule_string(hs, base_url=base_url or src_url, key=key, page=page, source=source).strip()
-                    except Exception:
-                        hs = ""
-                if hs.startswith("{"):
-                    try:
-                        parsed_h = json.loads(hs)
-                        if isinstance(parsed_h, dict):
-                            merged_headers.update({str(k): str(v) for k, v in parsed_h.items()})
-                    except Exception:
-                        pass
-                elif hs:
-                    # Many community sources put a bare User-Agent string in header
-                    merged_headers["User-Agent"] = hs
-            elif isinstance(h, dict):
-                merged_headers.update({str(k): str(v) for k, v in h.items()})
-        if getattr(analyzed, "headers", None):
-            merged_headers.update(analyzed.headers)
-        if getattr(analyzed, "url_js", ""):
-            try:
-                hook_code = (
-                    f"java.url = {json.dumps(analyzed.url, ensure_ascii=False)};"
-                    f"var __hm = {json.dumps(merged_headers, ensure_ascii=False)};"
-                    "java.headerMap = { put: function(k,v){ __hm[String(k)]=String(v); }, get: function(k){ return __hm[String(k)]||''; }, putAll: function(m){ if(m && typeof m==='object'){ Object.assign(__hm, m); } } };"
-                    f"var __ret = (function(){{ {analyzed.url_js} }})();"
-                    "JSON.stringify({ url: (typeof __ret === 'string' && /^https?:\\/\\//i.test(__ret)) ? __ret : java.url, headers: __hm });"
-                )
-                hook_out = self.js_runtime.eval_js(hook_code, result=analyzed.url, base_url=base_url or src_url, key=key, page=page, source_ctx=source)
-                if isinstance(hook_out, str) and hook_out.strip().startswith("{"):
-                    parsed_hook = json.loads(hook_out)
-                    if isinstance(parsed_hook, dict):
-                        if parsed_hook.get("url"):
-                            analyzed.url = str(parsed_hook["url"])
-                        if isinstance(parsed_hook.get("headers"), dict):
-                            merged_headers.update({str(k): str(v) for k, v in parsed_hook["headers"].items()})
-            except Exception:
-                pass
-        analyzed.headers = merged_headers
-        conc_rate = (source or {}).get("concurrentRate")
-        return fetch_url(
-            analyzed,
-            source_url=src_url,
-            db=self.db,
-            timeout=timeout,
-            webview_bridge=self.webview_bridge,
-            concurrent_rate=str(conc_rate) if conc_rate else None,
-            allow_fake_ip=self.allow_fake_ip,
-        )
+            analyzed = AnalyzeUrl(effective_url_rule, key=key, page=page, base_url=base_url, js_eval=_url_js_eval)
+            merged_headers: Dict[str, str] = {}
+            if source and source.get("header"):
+                h = source["header"]
+                if isinstance(h, str):
+                    hs = h.strip()
+                    if hs.startswith(("@js:", "<js>")):
+                        try:
+                            hs = self._eval_js_rule_string(hs, base_url=base_url or src_url, key=key, page=page, source=source).strip()
+                        except Exception:
+                            hs = ""
+                    if hs.startswith("{"):
+                        try:
+                            parsed_h = json.loads(hs)
+                            if isinstance(parsed_h, dict):
+                                merged_headers.update({str(k): str(v) for k, v in parsed_h.items()})
+                        except Exception:
+                            pass
+                    elif hs:
+                        # Many community sources put a bare User-Agent string in header
+                        merged_headers["User-Agent"] = hs
+                elif isinstance(h, dict):
+                    merged_headers.update({str(k): str(v) for k, v in h.items()})
+            if getattr(analyzed, "headers", None):
+                merged_headers.update(analyzed.headers)
+            if getattr(analyzed, "url_js", ""):
+                try:
+                    hook_code = (
+                        f"java.url = {json.dumps(analyzed.url, ensure_ascii=False)};"
+                        f"var __hm = {json.dumps(merged_headers, ensure_ascii=False)};"
+                        "java.headerMap = { put: function(k,v){ __hm[String(k)]=String(v); }, get: function(k){ return __hm[String(k)]||''; }, putAll: function(m){ if(m && typeof m==='object'){ Object.assign(__hm, m); } } };"
+                        f"var __ret = (function(){{ {analyzed.url_js} }})();"
+                        "JSON.stringify({ url: (typeof __ret === 'string' && /^https?:\\/\\//i.test(__ret)) ? __ret : java.url, headers: __hm });"
+                    )
+                    hook_out = self.js_runtime.eval_js(hook_code, result=analyzed.url, base_url=base_url or src_url, key=key, page=page, source_ctx=source)
+                    if isinstance(hook_out, str) and hook_out.strip().startswith("{"):
+                        parsed_hook = json.loads(hook_out)
+                        if isinstance(parsed_hook, dict):
+                            if parsed_hook.get("url"):
+                                analyzed.url = str(parsed_hook["url"])
+                            if isinstance(parsed_hook.get("headers"), dict):
+                                merged_headers.update({str(k): str(v) for k, v in parsed_hook["headers"].items()})
+                except Exception:
+                    pass
+            analyzed.headers = merged_headers
+            conc_rate = (source or {}).get("concurrentRate")
+            return fetch_url(
+                analyzed,
+                source_url=src_url,
+                db=self.db,
+                timeout=timeout,
+                webview_bridge=self.webview_bridge,
+                concurrent_rate=str(conc_rate) if conc_rate else None,
+                allow_fake_ip=self.allow_fake_ip,
+            )
+        finally:
+            self._active_source_url = prev_src_url
 
     def _parse_book_list(
         self,
@@ -458,11 +474,15 @@ class LegadoEngine:
             ]
         text = str(explore_raw).strip()
         if text.startswith(("@js:", "<js>")):
-            self._active_source_url = str(source.get("bookSourceUrl") or "")
+            prev_src_url = self._active_source_url
+            cur_src_url = str(source.get("bookSourceUrl") or "")
+            self._active_source_url = cur_src_url
             try:
-                text = self._eval_js_rule_string(text, base_url=self._active_source_url, source=source).strip()
+                text = self._eval_js_rule_string(text, base_url=cur_src_url, source=source).strip()
             except Exception:
                 return []
+            finally:
+                self._active_source_url = prev_src_url
         if text.startswith("["):
             try:
                 arr = json.loads(text)
@@ -693,11 +713,27 @@ class LegadoEngine:
         checked = 0
         hit_sources: List[str] = []
         failed_sources: List[str] = []
+        timed_out_sources: List[str] = []
+        overall_timed_out = False
+        completed_urls: set[str] = set()
+        cancel_event = threading.Event()
+        slot_sem = threading.BoundedSemaphore(workers)
+
         def _run_one(src: Dict[str, Any]) -> List[Dict[str, Any]]:
+            if cancel_event.is_set():
+                raise TimeoutError("search cancelled")
+            acquired = slot_sem.acquire(timeout=src_timeout)
+            if not acquired:
+                raise TimeoutError("search concurrency slot timed out")
             try:
-                return self.search_books(src, keyword, page, timeout=src_timeout)
-            except TypeError:
-                return self.search_books(src, keyword)
+                if cancel_event.is_set():
+                    raise TimeoutError("search cancelled")
+                try:
+                    return self.search_books(src, keyword, page, timeout=src_timeout)
+                except TypeError:
+                    return self.search_books(src, keyword)
+            finally:
+                slot_sem.release()
 
         pool = ThreadPoolExecutor(max_workers=workers)
         try:
@@ -710,8 +746,14 @@ class LegadoEngine:
                     src = future_map[fut]
                     s_url = str(src.get("bookSourceUrl") or "")
                     checked += 1
+                    if s_url:
+                        completed_urls.add(s_url)
                     try:
                         results = fut.result(timeout=0.5)
+                    except (FuturesTimeoutError, TimeoutError):
+                        if s_url:
+                            timed_out_sources.append(s_url)
+                        continue
                     except Exception:
                         if s_url:
                             failed_sources.append(s_url)
@@ -750,12 +792,23 @@ class LegadoEngine:
                         break
             except (FuturesTimeoutError, TimeoutError):
                 # Graceful degradation: return results collected from responsive sources
-                pass
+                overall_timed_out = True
+            finally:
+                cancel_event.set()
+            for fut, src in future_map.items():
+                if not fut.done():
+                    fut.cancel()
+                s_url = str(src.get("bookSourceUrl") or "")
+                if s_url and s_url not in completed_urls and s_url not in timed_out_sources:
+                    timed_out_sources.append(s_url)
         finally:
+            cancel_event.set()
             pool.shutdown(wait=False, cancel_futures=True)
         if stats_out is not None:
             stats_out["submitted"] = len(valid_sources)
             stats_out["checked"] = checked
             stats_out["hit_sources"] = hit_sources
             stats_out["failed_sources"] = failed_sources
+            stats_out["timed_out_sources"] = timed_out_sources
+            stats_out["timed_out"] = overall_timed_out
         return list(aggregated.values())

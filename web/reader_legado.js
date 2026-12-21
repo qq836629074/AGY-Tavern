@@ -123,6 +123,81 @@
     });
   }
 
+  function createFilterableSourcePicker(opts) {
+    const MAX_OPTS = 80;
+    const allSources = Array.isArray(opts.sources) ? opts.sources : [];
+    const labelFn = typeof opts.labelFn === "function" ? opts.labelFn : ((s) => s.source_name || s.source_url);
+    let currentUrl = String(opts.selectedUrl || (allSources[0] ? allSources[0].source_url : ""));
+    let queryText = "";
+
+    const selectEl = h("select", {
+      cls: "legado-select",
+      id: opts.id || undefined,
+      on: {
+        change: (e) => {
+          currentUrl = e.target.value;
+          if (typeof opts.onSelect === "function") opts.onSelect(currentUrl);
+        },
+      },
+    });
+    const hintEl = h("div", { cls: "entity-sub hidden", style: { marginTop: "4px" } });
+
+    const renderOptions = () => {
+      const q = queryText.trim().toLowerCase();
+      const matched = q
+        ? allSources.filter((s) => {
+            const hay = (String(s.source_name || "") + " " + String(s.source_group || "") + " " + String(s.source_url || "")).toLowerCase();
+            return hay.includes(q);
+          })
+        : allSources;
+      const shown = matched.slice(0, MAX_OPTS);
+      if (currentUrl && !shown.some((s) => s.source_url === currentUrl)) {
+        const pinned = allSources.find((s) => s.source_url === currentUrl);
+        if (pinned) shown.unshift(pinned);
+      }
+      selectEl.innerHTML = "";
+      if (!shown.length) {
+        selectEl.append(h("option", { value: "" }, "未匹配到书源"));
+      } else {
+        shown.forEach((s) => {
+          selectEl.append(h("option", { value: s.source_url, selected: s.source_url === currentUrl }, labelFn(s)));
+        });
+      }
+      if (matched.length > MAX_OPTS) {
+        hintEl.textContent = "已渲染前 " + MAX_OPTS + " / 共 " + matched.length + " 个书源，输入关键词可快速筛选";
+        hintEl.classList.remove("hidden");
+      } else if (q && matched.length > 0) {
+        hintEl.textContent = "匹配到 " + matched.length + " 个书源";
+        hintEl.classList.remove("hidden");
+      } else {
+        hintEl.classList.add("hidden");
+      }
+    };
+
+    const children = [];
+    if (allSources.length > 30) {
+      const searchInp = h("input", {
+        cls: "field-input",
+        type: "search",
+        placeholder: opts.placeholder || ("🔍 搜索筛选书源（共 " + allSources.length + " 个）…"),
+        style: { marginBottom: "6px" },
+        on: {
+          input: (e) => {
+            queryText = e.target.value || "";
+            renderOptions();
+          },
+        },
+      });
+      children.push(searchInp);
+    }
+    children.push(selectEl, hintEl);
+    renderOptions();
+    return {
+      wrap: h("div", { style: { display: "flex", flexDirection: "column", gap: "2px" } }, ...children),
+      select: selectEl,
+    };
+  }
+
   function showToast(msg, ms) {
     const box = $("readerToast");
     if (!box) return;
@@ -1348,13 +1423,15 @@
         }
 
         // Sub-tab 3: 5-Entry Step Debugger
-        const srcSelect = h("select", {
-          cls: "legado-select",
+        const debugPicker = createFilterableSourcePicker({
           id: "legadoDebugSourceSelect",
-          on: { change: (e) => { debugSourceUrl = e.target.value; } },
-        },
-          ...L.sources.map((s) => h("option", { value: s.source_url, selected: s.source_url === debugSourceUrl }, s.source_name + " (" + s.health_level + ")"))
-        );
+          sources: L.sources,
+          selectedUrl: debugSourceUrl,
+          labelFn: (s) => s.source_name + " (" + s.health_level + ")",
+          placeholder: "🔍 搜索书源名 / 分组 / 网址（共 " + L.sources.length + " 个）…",
+          onSelect: (val) => { debugSourceUrl = val; },
+        });
+        const srcSelect = debugPicker.select;
         const qInp = h("input", {
           cls: "field-input",
           id: "legadoDebugQueryInput",
@@ -1408,7 +1485,7 @@
         body.append(
           h("div", { cls: "legado-card" },
             h("div", { cls: "set-label" }, "目标书源（严格按 source_url 调用）"),
-            L.sources.length ? srcSelect : h("div", { cls: "entity-sub" }, "当前没有书源，请先导入或恢复内置示例源。"),
+            L.sources.length ? debugPicker.wrap : h("div", { cls: "entity-sub" }, "当前没有书源，请先导入或恢复内置示例源。"),
             h("div", { cls: "set-label" }, "5 入口语法：关键词 / 名称::发现URL / https://详情URL / ++目录URL / --正文URL"),
             qInp,
             presets,
@@ -2026,17 +2103,20 @@
       return;
     }
 
-    const srcSelect = h("select", {
-      cls: "legado-select",
+    const explorePicker = createFilterableSourcePicker({
       id: "legadoExploreSourceSelect",
-      on: { change: (e) => loadExploreCategories(e.target.value) },
-    }, ...L.sources.map((s) => h("option", { value: s.source_url, selected: s.source_url === L.exploreSourceUrl }, s.source_name + (s.source_group ? " · " + s.source_group : ""))));
+      sources: L.sources,
+      selectedUrl: L.exploreSourceUrl,
+      labelFn: (s) => s.source_name + (s.source_group ? " · " + s.source_group : ""),
+      placeholder: "🔍 筛选发现书源（共 " + L.sources.length + " 个）…",
+      onSelect: (val) => { if (val) loadExploreCategories(val); },
+    });
     exploreCard.append(
       h("div", { cls: "legado-row-between" },
         h("span", { cls: "set-label" }, "选择书源"),
         h("button", { cls: "legado-btn-sm", type: "button", on: { click: () => loadExploreCategories(L.exploreSourceUrl) } }, "↻ 刷新分类")
       ),
-      srcSelect
+      explorePicker.wrap
     );
 
     if (L.exploreCategories.length) {
@@ -2808,6 +2888,7 @@
                   target_toc_url: tu,
                 });
                 await refreshShelfBooks();
+                clearBookMemCache(bk.book_id);
                 const updatedBk = normBook(swRes.book || { ...bk, origin: su, origin_name: sn, book_url: bu });
                 closeSheet();
                 showToast("已切换至「" + sn + "」· 匹配到：" + (swRes.matched_title || ("第 " + (Number(swRes.matched_index || 0) + 1) + " 章")), 3000);

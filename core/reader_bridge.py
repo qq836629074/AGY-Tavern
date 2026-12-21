@@ -37,14 +37,35 @@ def _novels_dir(root: Path) -> Path:
     return root / "data" / "novels"
 
 
-def _read_local_chapter_file(novel_dir: Path, chapter_index: int) -> str | None:
+def _detect_chapter_index_base(chapter_rows: list[dict[str, Any]]) -> int:
+    """Detect whether chapter rows in reader.db are 0-based (default) or legacy 1-based."""
+    indices: list[int] = []
+    for row in chapter_rows:
+        if not isinstance(row, dict) or row.get("chapter_index") is None:
+            continue
+        try:
+            indices.append(int(row["chapter_index"]))
+        except (TypeError, ValueError):
+            continue
+    if not indices:
+        return 0
+    return 1 if min(indices) == 1 else 0
+
+
+def _read_local_chapter_file(novel_dir: Path, chapter_index: int, *, base: int = 0) -> str | None:
+    zero_idx = max(0, int(chapter_index) - int(base))
+    one_idx = zero_idx + 1
     candidates = [
-        novel_dir / f"ch_{chapter_index:04d}.txt",
-        novel_dir / f"ch_{chapter_index:05d}.txt",
-        novel_dir / f"{chapter_index:04d}.txt",
-        novel_dir / f"{chapter_index}.txt",
-        novel_dir / "chapters" / f"ch_{chapter_index:04d}.txt",
-        novel_dir / "chapters" / f"{chapter_index}.txt",
+        novel_dir / "chapters" / f"ch_{one_idx:04d}.txt",
+        novel_dir / "chapters" / f"{one_idx:04d}.txt",
+        novel_dir / f"ch_{one_idx:04d}.txt",
+        novel_dir / f"ch_{one_idx:05d}.txt",
+        novel_dir / f"ch_{zero_idx:04d}.txt",
+        novel_dir / f"ch_{zero_idx:05d}.txt",
+        novel_dir / f"{zero_idx:04d}.txt",
+        novel_dir / f"{zero_idx}.txt",
+        novel_dir / "chapters" / f"ch_{zero_idx:04d}.txt",
+        novel_dir / "chapters" / f"{zero_idx}.txt",
     ]
     for path in candidates:
         if path.is_file():
@@ -55,7 +76,7 @@ def _read_local_chapter_file(novel_dir: Path, chapter_index: int) -> str | None:
     manifest_path = novel_dir / "manifest.json"
     if manifest_path.is_file():
         try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
             chapters = manifest.get("chapters") or []
             if isinstance(chapters, list):
                 entry = next(
@@ -64,11 +85,11 @@ def _read_local_chapter_file(novel_dir: Path, chapter_index: int) -> str | None:
                         for item in chapters
                         if isinstance(item, dict)
                         and (
-                            item.get("chapter_index") == chapter_index
-                            or item.get("index") == chapter_index + 1
+                            item.get("chapter_index") == zero_idx
+                            or item.get("index") == one_idx
                         )
                     ),
-                    chapters[chapter_index] if 0 <= chapter_index < len(chapters) else None,
+                    chapters[zero_idx] if 0 <= zero_idx < len(chapters) else None,
                 )
                 if isinstance(entry, dict):
                     rel = entry.get("file") or entry.get("path")
@@ -121,9 +142,24 @@ def ensure_chapter_window(
     root_path = _normalize_root(root)
     book = db.get_book(book_id) or {"book_id": book_id}
     chapter_rows = _get_chapter_list(db, book_id)
+    base = _detect_chapter_index_base(chapter_rows)
 
-    total = len(chapter_rows)
-    if total > 0:
+    row_by_zero_idx: dict[int, dict[str, Any]] = {}
+    db_idx_by_zero: dict[int, int] = {}
+    for pos, row in enumerate(chapter_rows):
+        if isinstance(row, dict):
+            try:
+                raw_idx = int(row.get("chapter_index", pos + base))
+            except (TypeError, ValueError):
+                raw_idx = pos + base
+            zero_idx = max(0, raw_idx - base)
+            row_by_zero_idx[zero_idx] = row
+            db_idx_by_zero[zero_idx] = raw_idx
+
+    total = len(row_by_zero_idx) or len(chapter_rows)
+    if row_by_zero_idx:
+        upper = max(row_by_zero_idx.keys())
+    elif total > 0:
         upper = total - 1
     else:
         upper = max(0, int(center_index) + max(0, int(forward)))
@@ -133,12 +169,6 @@ def ensure_chapter_window(
     center = max(0, int(center_index))
     window_start = max(0, center - max(0, int(back)))
     window_end = min(upper, center + max(0, int(forward))) if upper >= 0 else -1
-
-    row_by_index: dict[int, dict[str, Any]] = {}
-    for pos, row in enumerate(chapter_rows):
-        if isinstance(row, dict):
-            idx = int(row.get("chapter_index", pos))
-            row_by_index[idx] = row
 
     local_novel_id = str(book.get("local_novel_id") or "").strip()
     local_dir = _novels_dir(root_path) / local_novel_id if local_novel_id else None
@@ -152,28 +182,32 @@ def ensure_chapter_window(
         for idx in range(window_start, window_end + 1):
             if max_index is not None and idx > int(max_index):
                 break
-            meta = row_by_index.get(idx) or {}
+            meta = row_by_zero_idx.get(idx) or {}
+            db_idx = db_idx_by_zero.get(idx, idx + base)
             title = str(meta.get("title") or f"第{idx + 1}章")
             content: str | None = None
 
-            # 1) Cache in reader.db
-            try:
-                cached = db.get_chapter_content(book_id, idx)
-                if isinstance(cached, dict):
-                    content = cached.get("content") or cached.get("text")
-                    if cached.get("title"):
-                        title = str(cached["title"])
-                elif isinstance(cached, str) and cached:
-                    content = cached
-            except Exception:
-                content = None
+            # 1) Cache in reader.db (try canonical db_idx first, then 0-based fallback)
+            for probe_idx in (db_idx, idx) if db_idx != idx else (db_idx,):
+                try:
+                    cached = db.get_chapter_content(book_id, probe_idx)
+                    if isinstance(cached, dict):
+                        content = cached.get("content") or cached.get("text")
+                        if cached.get("title"):
+                            title = str(cached["title"])
+                    elif isinstance(cached, str) and cached:
+                        content = cached
+                except Exception:
+                    content = None
+                if content:
+                    break
 
             # 2) Local novel fallback
             if not content and local_dir is not None and local_dir.is_dir():
-                content = _read_local_chapter_file(local_dir, idx)
+                content = _read_local_chapter_file(local_dir, idx, base=0)
                 if content:
                     try:
-                        db.put_chapter_content(book_id, idx, content, title=title)
+                        db.put_chapter_content(book_id, db_idx, content, title=title)
                     except Exception:
                         pass
 
@@ -195,7 +229,7 @@ def ensure_chapter_window(
                             elif fetched is not None:
                                 content = str(fetched)
                             if content:
-                                db.put_chapter_content(book_id, idx, content, title=title)
+                                db.put_chapter_content(book_id, db_idx, content, title=title)
                     except Exception as exc:
                         missing.append({"chapter_index": idx, "title": title, "error": str(exc)})
                         continue
@@ -246,23 +280,25 @@ def _list_cached_chapters_from_db(
     0-based `contiguous_from` and stops immediately at the first missing/uncached gap.
     """
     rows = _get_chapter_list(db, book_id)
-    row_by_idx: dict[int, dict[str, Any]] = {}
+    base = _detect_chapter_index_base(rows)
+    row_by_zero: dict[int, tuple[int, dict[str, Any]]] = {}
     for pos, row in enumerate(rows):
         if not isinstance(row, dict):
             continue
         try:
-            idx = int(row.get("chapter_index", pos))
+            raw_idx = int(row.get("chapter_index", pos + base))
         except (TypeError, ValueError):
-            idx = pos
-        row_by_idx[idx] = row
+            raw_idx = pos + base
+        zero_idx = max(0, raw_idx - base)
+        row_by_zero[zero_idx] = (raw_idx, row)
 
-    def _read_cached_row(idx: int, row: dict[str, Any]) -> dict[str, Any] | None:
+    def _read_cached_row(zero_idx: int, raw_idx: int, row: dict[str, Any]) -> dict[str, Any] | None:
         if not row.get("cached_path"):
             return None
-        title = str(row.get("title") or f"第{idx + 1}章")
+        title = str(row.get("title") or f"第{zero_idx + 1}章")
         content: str | None = None
         try:
-            cached = db.get_chapter_content(book_id, idx)
+            cached = db.get_chapter_content(book_id, raw_idx)
             if isinstance(cached, dict):
                 content = cached.get("content") or cached.get("text")
                 if cached.get("title"):
@@ -273,7 +309,7 @@ def _list_cached_chapters_from_db(
             content = None
         if not content:
             return None
-        return {"chapter_index": idx, "title": title, "content": content}
+        return {"chapter_index": zero_idx, "db_chapter_index": raw_idx, "title": title, "content": content}
 
     out: list[dict[str, Any]] = []
     if contiguous_from is not None:
@@ -283,22 +319,24 @@ def _list_cached_chapters_from_db(
                 break
             if limit is not None and len(out) >= limit:
                 break
-            row = row_by_idx.get(cursor)
-            if row is None:
+            pair = row_by_zero.get(cursor)
+            if pair is None:
                 break
-            item = _read_cached_row(cursor, row)
+            raw_idx, row = pair
+            item = _read_cached_row(cursor, raw_idx, row)
             if item is None:
                 break
             out.append(item)
             cursor += 1
         return out
 
-    for idx in sorted(row_by_idx.keys()):
-        if idx < min_index:
+    for zero_idx in sorted(row_by_zero.keys()):
+        if zero_idx < min_index:
             continue
-        if max_index is not None and idx > max_index:
+        if max_index is not None and zero_idx > max_index:
             continue
-        item = _read_cached_row(idx, row_by_idx[idx])
+        raw_idx, row = row_by_zero[zero_idx]
+        item = _read_cached_row(zero_idx, raw_idx, row)
         if item is not None:
             out.append(item)
             if limit is not None and len(out) >= limit:
@@ -579,14 +617,16 @@ def extend_online_bridge_novel(
 
     book = db.get_book(book_id) or {"book_id": book_id, "title": old_manifest.get("title") or novel_id}
     all_rows = _get_chapter_list(db, book_id)
-    row_by_idx: dict[int, dict[str, Any]] = {}
+    base = _detect_chapter_index_base(all_rows)
+    row_by_zero: dict[int, tuple[int, dict[str, Any]]] = {}
     for pos, row in enumerate(all_rows):
         if isinstance(row, dict):
             try:
-                ridx = int(row.get("chapter_index", pos))
+                raw_idx = int(row.get("chapter_index", pos + base))
             except (TypeError, ValueError):
-                ridx = pos
-            row_by_idx[ridx] = row
+                raw_idx = pos + base
+            zero_idx = max(0, raw_idx - base)
+            row_by_zero[zero_idx] = (raw_idx, row)
 
     existing_by_idx: dict[int, dict[str, Any]] = {}
     ch_dir = novel_dir / "chapters"
@@ -594,16 +634,20 @@ def extend_online_bridge_novel(
         if not isinstance(item, dict):
             continue
         raw_cidx = item.get("chapter_index")
-        if raw_cidx is not None:
+        raw_one = item.get("index")
+        cidx: int | None = None
+        if raw_one is not None:
             try:
-                cidx = int(raw_cidx)
+                cidx = max(0, int(raw_one) - 1)
+            except (TypeError, ValueError):
+                cidx = None
+        if cidx is None and raw_cidx is not None:
+            try:
+                cidx = max(0, int(raw_cidx))
             except (TypeError, ValueError):
                 continue
-        else:
-            try:
-                cidx = max(0, int(item.get("index", 1)) - 1)
-            except (TypeError, ValueError):
-                continue
+        if cidx is None:
+            continue
         rel = str(item.get("file") or f"ch_{cidx + 1:04d}.txt")
         content = ""
         for p in (ch_dir / rel, novel_dir / rel):
@@ -619,7 +663,7 @@ def extend_online_bridge_novel(
             "content": content,
         }
 
-    # `after_one_based_index` is 1-based max sliced chapter; next 0-based chapter index equals `after_one_based_index`.
+    # `after_one_based_index` is 1-based max sliced chapter; next canonical 0-based index equals `after_one_based_index`.
     min_zero_based = max(0, int(after_one_based_index))
     eff_batch = max(1, int(batch_chapters or 35))
 
@@ -646,11 +690,11 @@ def extend_online_bridge_novel(
 
     # If the contiguous run stopped early (or started at a gap) and online fetch is permitted,
     # fetch a small contiguous batch starting right at `next_expected` to bridge the gap.
-    if added == 0 and fetch_online and row_by_idx:
+    if added == 0 and fetch_online and row_by_zero:
         fetch_candidates: list[int] = []
         cursor = next_expected
         fetch_cap = min(eff_batch, 12)
-        while len(fetch_candidates) < fetch_cap and cursor in row_by_idx:
+        while len(fetch_candidates) < fetch_cap and cursor in row_by_zero:
             if cursor not in existing_by_idx:
                 fetch_candidates.append(cursor)
             cursor += 1
@@ -658,9 +702,9 @@ def extend_online_bridge_novel(
             active_engine = engine
             source_obj = None
             fetch_errors: list[str] = []
-            for ridx in fetch_candidates:
-                meta = row_by_idx[ridx]
-                title = str(meta.get("title") or f"第{ridx + 1}章")
+            for zidx in fetch_candidates:
+                db_idx, meta = row_by_zero[zidx]
+                title = str(meta.get("title") or f"第{zidx + 1}章")
                 chapter_url = str(meta.get("url") or meta.get("chapter_url") or "").strip()
                 if not chapter_url:
                     break
@@ -670,7 +714,7 @@ def extend_online_bridge_novel(
                     if source_obj is None:
                         source_obj = _extract_source(db, book)
                     if source_obj is None:
-                        warning_msg = f"第 {ridx + 1} 章尚未离线缓存且未找到对应书源配置，请先在阅读器缓存后续章节或切换书源"
+                        warning_msg = f"第 {zidx + 1} 章尚未离线缓存且未找到对应书源配置，请先在阅读器缓存后续章节或切换书源"
                         break
                     fetched = active_engine.get_chapter_content(source_obj, chapter_url, book_ctx=book)
                     text = ""
@@ -680,17 +724,17 @@ def extend_online_bridge_novel(
                         text = str(fetched)
                     if text:
                         try:
-                            db.put_chapter_content(book_id, ridx, text, title=title)
+                            db.put_chapter_content(book_id, db_idx, text, title=title)
                         except Exception:
                             pass
-                        existing_by_idx[ridx] = {
-                            "chapter_index": ridx,
+                        existing_by_idx[zidx] = {
+                            "chapter_index": zidx,
                             "title": title,
                             "content": text,
                         }
                         added += 1
                     else:
-                        warning_msg = f"第 {ridx + 1} 章正文拉取为空，已停止在连续章节边界"
+                        warning_msg = f"第 {zidx + 1} 章正文拉取为空，已停止在连续章节边界"
                         break
                 except Exception as exc:
                     fetch_errors.append(str(exc))

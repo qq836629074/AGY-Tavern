@@ -446,8 +446,36 @@ def _prune_tombstones(
     return kept
 
 
+_ALLOWED_SYNC_TABLES: frozenset[str] = frozenset(
+    {
+        "books",
+        "bookmarks",
+        "replace_rules",
+        "txt_toc_rules",
+        "reading_stats_daily",
+        "book_sources",
+        "ai_virtual_chapters",
+    }
+)
+_BOOKS_PROGRESS_COL_SET: frozenset[str] = frozenset(BOOKS_PROGRESS_COLS)
+
+
+def _get_table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+    if table not in _ALLOWED_SYNC_TABLES:
+        raise ValueError(f"Disallowed sync table: {table!r}")
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return {str(r[1]) for r in rows if len(r) > 1 and r[1]}
+
+
 def _fetch_table_rows(conn: sqlite3.Connection, table: str, cols: Iterable[str] | None = None) -> list[dict[str, Any]]:
-    col_sql = ", ".join(cols) if cols else "*"
+    allowed_cols = _get_table_columns(conn, table)
+    if cols:
+        safe_cols = [c for c in cols if c in allowed_cols]
+        if not safe_cols:
+            return []
+        col_sql = ", ".join(safe_cols)
+    else:
+        col_sql = "*"
     cur = conn.execute(f"SELECT {col_sql} FROM {table}")
     names = [d[0] for d in cur.description or []]
     return [dict(zip(names, row)) for row in cur.fetchall()]
@@ -456,13 +484,19 @@ def _fetch_table_rows(conn: sqlite3.Connection, table: str, cols: Iterable[str] 
 def _upsert_row(conn: sqlite3.Connection, table: str, row: dict[str, Any], pk_cols: tuple[str, ...]) -> None:
     if not row:
         return
-    cols = list(row.keys())
+    allowed_cols = _get_table_columns(conn, table)
+    safe_pk_cols = tuple(c for c in pk_cols if c in allowed_cols)
+    if len(safe_pk_cols) != len(pk_cols):
+        raise ValueError(f"Invalid primary key columns for table {table!r}: {pk_cols!r}")
+    cols = [c for c in row.keys() if c in allowed_cols]
+    if not cols or any(pk not in cols for pk in safe_pk_cols):
+        return
     placeholders = ", ".join("?" for _ in cols)
     col_sql = ", ".join(cols)
-    update_cols = [c for c in cols if c not in pk_cols]
+    update_cols = [c for c in cols if c not in safe_pk_cols]
     if update_cols:
         set_sql = ", ".join(f"{c}=excluded.{c}" for c in update_cols)
-        conflict = ", ".join(pk_cols)
+        conflict = ", ".join(safe_pk_cols)
         sql = f"INSERT INTO {table} ({col_sql}) VALUES ({placeholders}) ON CONFLICT({conflict}) DO UPDATE SET {set_sql}"
     else:
         sql = f"INSERT OR IGNORE INTO {table} ({col_sql}) VALUES ({placeholders})"
@@ -590,12 +624,13 @@ def _merge_progress_into_db(conn: sqlite3.Connection, raw: bytes) -> int:
         merged = merge_progress_record(local_map.get(bid), rrow)
         if merged and merged != local_map.get(bid):
             if bid in local_map:
-                set_cols = [c for c in merged.keys() if c != "book_id"]
-                set_sql = ", ".join(f"{c} = ?" for c in set_cols)
-                conn.execute(
-                    f"UPDATE books SET {set_sql} WHERE book_id = ?",
-                    [merged[c] for c in set_cols] + [bid],
-                )
+                set_cols = [c for c in merged.keys() if c != "book_id" and c in _BOOKS_PROGRESS_COL_SET]
+                if set_cols:
+                    set_sql = ", ".join(f"{c} = ?" for c in set_cols)
+                    conn.execute(
+                        f"UPDATE books SET {set_sql} WHERE book_id = ?",
+                        [merged[c] for c in set_cols] + [bid],
+                    )
             else:
                 insert_row = dict(merged)
                 insert_row.setdefault("name", "")
@@ -667,9 +702,15 @@ def _merge_ai_chapters_into_db(conn: sqlite3.Connection, root: Path, zip_raw: by
                 arc_name = f"chapters/{vid}.txt"
                 content_path = str(merged.get("content_path") or "").strip()
                 if arc_name in zf.namelist() and content_path and merged.get("deleted_at") is None:
-                    dest = Path(content_path) if Path(content_path).is_absolute() else (root / content_path)
+                    root_resolved = root.resolve()
+                    dest = (Path(content_path) if Path(content_path).is_absolute() else (root_resolved / content_path)).resolve()
+                    if not dest.is_relative_to(root_resolved):
+                        continue
+                    chapter_bytes = zf.read(arc_name)
+                    if len(chapter_bytes) > MAX_AI_CHAPTER_BYTES:
+                        continue
                     dest.parent.mkdir(parents=True, exist_ok=True)
-                    dest.write_bytes(zf.read(arc_name))
+                    dest.write_bytes(chapter_bytes)
     return merged_count
 
 

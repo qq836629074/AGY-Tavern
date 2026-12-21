@@ -797,7 +797,10 @@ def fetch_url(
     )
     opener = urllib.request.build_opener(redirect_handler)
 
-    with _GLOBAL_SEMAPHORE:
+    acquired = _GLOBAL_SEMAPHORE.acquire(timeout=max(1.0, float(timeout)))
+    if not acquired:
+        raise NetworkFetchError(f"Concurrency semaphore timed out fetching '{target_url}'")
+    try:
         try:
             with opener.open(request, timeout=timeout) as resp:
                 final_url = resp.geturl() or target_url
@@ -835,6 +838,8 @@ def fetch_url(
             )
         except Exception as exc:
             raise NetworkFetchError(f"Failed to fetch '{target_url}': {exc}") from exc
+    finally:
+        _GLOBAL_SEMAPHORE.release()
 
     text, encoding = _decode_bytes(raw_bytes, resp_headers, req_obj.charset)
     return FetchResult(
@@ -882,7 +887,10 @@ def fetch_image_proxy(
     )
     opener = urllib.request.build_opener(redirect_handler)
 
-    with _GLOBAL_SEMAPHORE:
+    acquired = _GLOBAL_SEMAPHORE.acquire(timeout=max(1.0, float(timeout)))
+    if not acquired:
+        raise NetworkFetchError(f"Concurrency semaphore timed out fetching image '{target_url}'")
+    try:
         try:
             with opener.open(request, timeout=timeout) as resp:
                 content_type = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
@@ -899,3 +907,5 @@ def fetch_image_proxy(
             raise
         except Exception as exc:
             raise NetworkFetchError(f"Failed to fetch image '{target_url}': {exc}") from exc
+    finally:
+        _GLOBAL_SEMAPHORE.release()

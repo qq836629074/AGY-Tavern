@@ -3010,6 +3010,7 @@ async function extendScenarioNextAct(mode = "auto", btnEl = null) {
     const res = await api("/api/session/extend_act", {
       session_id: sid,
       mode: mode || "auto",
+      use_llm: true,
     });
     if (res && res.ok) {
       const msg = res.message

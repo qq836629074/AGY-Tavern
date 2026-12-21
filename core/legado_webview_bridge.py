@@ -260,11 +260,26 @@ class WebViewBridge:
             ws_url = ""
             while time.monotonic() < deadline:
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/new", timeout=1.0) as resp:
+                    new_tab_req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/json/new",
+                        method="PUT",
+                    )
+                    with urllib.request.urlopen(new_tab_req, timeout=1.0) as resp:
                         info = json.loads(resp.read().decode("utf-8"))
                         ws_url = str(info.get("webSocketDebuggerUrl") or "")
                         if ws_url:
                             break
+                except urllib.error.HTTPError as exc:
+                    if exc.code == 405:
+                        try:
+                            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/new", timeout=1.0) as resp:
+                                info = json.loads(resp.read().decode("utf-8"))
+                                ws_url = str(info.get("webSocketDebuggerUrl") or "")
+                                if ws_url:
+                                    break
+                        except Exception:
+                            pass
+                    time.sleep(0.15)
                 except Exception:
                     time.sleep(0.15)
             if not ws_url:

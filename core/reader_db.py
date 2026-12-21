@@ -504,7 +504,7 @@ class ReaderDB:
             return 0
         ts = now_ms()
         rows_to_write: list[tuple[Any, ...]] = []
-        for idx, ch in enumerate(chapters, start=1):
+        for idx, ch in enumerate(chapters, start=0):
             chapter_index = int(ch.get("chapter_index", ch.get("index", idx)))
             rows_to_write.append(
                 (

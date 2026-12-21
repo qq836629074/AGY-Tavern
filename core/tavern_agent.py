@@ -543,6 +543,22 @@ def _prepare_agent_attachments(
     return "\n\n".join(text_blocks), images, has_png_card
 
 
+_UNEXECUTED_WRITE_CLAIM_RE = re.compile(
+    r"(?:已(?:经)?(?:为|帮)?(?:您|你)?(?:成功)?(?:修改|更新|保存|创建|写入|删除|移除|添加|调整|补全|重置|替换|改好|写好|落盘|生效))"
+    r"|(?:(?:修改|更新|保存|创建|写入|删除|添加|同步)(?:完成|成功|完毕|已生效|已落盘))"
+    r"|(?:(?:角色卡|世界书|剧本|人设|预设|存档|会话|记忆|配置|设定)(?:已|已经)(?:更新|修改|保存|写入|创建|删除|生效|落盘))"
+)
+
+
+def _looks_like_unexecuted_write_claim(text: str) -> bool:
+    s = str(text or "").strip()
+    if not s:
+        return False
+    if re.search(r"尚未(?:修改|保存|写入|执行)|未(?:实际)?(?:修改|保存|写入|执行)|是否需要我|确认后再", s):
+        return False
+    return bool(_UNEXECUTED_WRITE_CLAIM_RE.search(s))
+
+
 def run_tavern_agent_stream(
     store: TavernStore,
     profile: dict[str, Any],
@@ -592,6 +608,8 @@ def run_tavern_agent_stream(
     executed_log: list[dict[str, Any]] = []
     last_step_had_visible_reply = False
     parse_retry_count = 0
+    write_claim_retry_count = 0
+    unexecuted_write_warning = False
 
     def _accumulate_step_usage(step_u: dict[str, Any]) -> None:
         if usage_out is None:
@@ -664,6 +682,31 @@ def run_tavern_agent_stream(
                 )
                 last_step_had_visible_reply = False
                 continue
+            if (
+                not executed_log
+                and not any_mutated
+                and vis_text
+                and _looks_like_unexecuted_write_claim(vis_text)
+            ):
+                if write_claim_retry_count < 1 and step < max_steps:
+                    if step == 1 and user_msg_obj.pop("images", None):
+                        user_msg_obj["content"] += "\n\n[图片已于第1步审阅]"
+                    write_claim_retry_count += 1
+                    messages.append({"role": "assistant", "content": vis_text})
+                    messages.append(
+                        {
+                            "role": "user",
+                            "content": (
+                                "[系统校验拦截：你刚才声称已经修改/保存/创建了内容，但本轮实际工具调用次数为 0，"
+                                "磁盘与存档未发生任何改动！严禁口头假装完成操作。请立即输出合法的 "
+                                "`<agent_action>{\"tool\":...,\"args\":{...}}</agent_action>` 实际执行修改，"
+                                "或者诚实告知用户你尚未执行任何修改。]"
+                            ),
+                        }
+                    )
+                    last_step_had_visible_reply = False
+                    continue
+                unexecuted_write_warning = True
             last_step_had_visible_reply = bool(vis_text)
             break
 
@@ -757,9 +800,25 @@ def run_tavern_agent_stream(
     final_reply = sanitize_copilot_text("\n\n".join(p for p in final_visible_parts if p))
     if not final_reply and executed_log:
         final_reply = _build_fallback_report(executed_log, any_mutated)
+    if (
+        not executed_log
+        and not any_mutated
+        and (unexecuted_write_warning or _looks_like_unexecuted_write_claim(final_reply))
+    ):
+        unexecuted_write_warning = True
+        warn_banner = (
+            "\n\n> ⚠️ **系统防幻觉提示**：本轮管家实际工具调用次数为 `0`，上述「已修改 / 已保存」仅属口头回复，"
+            "**设定与存档尚未发生任何实际改动**。如需落盘生效，请回复「请直接调用工具落盘修改」重试。"
+        )
+        if "系统防幻觉提示" not in final_reply:
+            final_reply = (final_reply + warn_banner).strip()
+            yield {"type": "delta", "text": warn_banner, "step": max_steps + 2}
 
-    yield {
+    done_evt: dict[str, Any] = {
         "type": "done",
         "mutated": any_mutated,
         "reply": final_reply,
     }
+    if unexecuted_write_warning:
+        done_evt["unexecuted_write_warning"] = True
+    yield done_evt

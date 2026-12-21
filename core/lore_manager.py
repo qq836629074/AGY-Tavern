@@ -158,7 +158,7 @@ def get_lore_manager_overview(
             "id": book.get("id"),
             "name": book.get("name") or book.get("id"),
             "scan_depth": int(book.get("scan_depth", 4)),
-            "token_budget": int(book.get("token_budget", 2400)),
+            "token_budget": int(book.get("token_budget", 8000)),
             "mounted_in_session": str(book.get("id")) in mounted_ids,
             "count_label": f"{counts['enabled_entries']}/{counts['total_entries']} 已启用",
             **counts,

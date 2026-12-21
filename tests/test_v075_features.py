@@ -169,7 +169,7 @@ class TestV075Features(unittest.TestCase):
         self.assertTrue(res["ok"])
         self.assertEqual(res["status"], "ready")
 
-        pending_path = self.root / "data" / "novels" / novel_id / "pending_acts" / "act_1.json"
+        pending_path = self.root / "data" / "novels" / novel_id / "pending_acts" / sid / "act_1.json"
         self.assertTrue(pending_path.is_file())
         self.assertIn(spoiler, pending_path.read_text(encoding="utf-8"))
 
@@ -290,9 +290,9 @@ class TestV075Features(unittest.TestCase):
         self.assertEqual(llm_calls["count"], 1)
         snap = TASK_MANAGER.get_status(task_id)
         self.assertEqual(snap["status"], "done")
-        pending_payload = _read_pending_act_payload(self.root, novel_id, 1)
+        pending_payload = _read_pending_act_payload(self.root, novel_id, 1, session_id=sid)
         self.assertTrue(_is_pending_act_valid(pending_payload, act_id=act2_id))
-        self.assertTrue(_pending_act_file_path(self.root, novel_id, 1).is_file())
+        self.assertTrue(_pending_act_file_path(self.root, novel_id, 1, session_id=sid).is_file())
 
     def test_qa3_worldline_branch_isolation_suppress_and_snapshot_rollback(self) -> None:
         """QA3: Branch isolation, override/suppress canon entries, and snapshot rollback."""

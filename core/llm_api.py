@@ -670,7 +670,7 @@ class LLMApiManager:
                 "frequency_penalty": fp_val,
                 "presence_penalty": pp_val,
                 "force_min_p": force_min_p,
-                "context_turns": max(6, min(80, int(data.get("context_turns", 16)))),
+                "context_turns": max(6, min(80, int(data.get("context_turns", 24)))),
                 "timeout": max(15, min(600, int(data.get("timeout", 120)))),
                 "reasoning_effort": str(data.get("reasoning_effort") or "").strip().lower(),
                 "enable_meta_sync": bool(data.get("enable_meta_sync", True)),
@@ -1906,12 +1906,26 @@ def _open_keepalive_stream(
     raise RuntimeError("API 重定向次数过多")
 
 
+def _normalize_finish_reason(raw: Any) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    up = s.upper()
+    if up in ("LENGTH", "MAX_TOKENS", "MAX_TOKEN", "MODEL_CONTEXT_WINDOW_EXCEEDED"):
+        return "LENGTH"
+    if up in ("STOP", "END_TURN", "STOP_SEQUENCE"):
+        return "STOP"
+    if up in ("CONTENT_FILTER", "SAFETY", "PROHIBITED_CONTENT"):
+        return up
+    return up
+
+
 def _update_usage_from_chunk(
     provider: str,
     chunk: dict[str, Any],
     usage_out: dict[str, Any] | None,
 ) -> None:
-    """Extract prompt/cache token counts from OpenAI/DeepSeek/GLM, Anthropic, or Gemini chunks."""
+    """Extract prompt/cache token counts and unified finish_reason from OpenAI/DeepSeek/GLM, Anthropic, or Gemini chunks."""
     if usage_out is None or not isinstance(chunk, dict):
         return
     if provider == "gemini":
@@ -1927,7 +1941,7 @@ def _update_usage_from_chunk(
         if isinstance(cands, list) and cands and isinstance(cands[0], dict):
             fr = str(cands[0].get("finishReason") or "").strip()
             if fr:
-                usage_out["finish_reason"] = fr
+                usage_out["finish_reason"] = _normalize_finish_reason(fr)
             fm = str(cands[0].get("finishMessage") or "").strip()
             if fm:
                 usage_out["finish_message"] = fm
@@ -1948,6 +1962,15 @@ def _update_usage_from_chunk(
                 usage_out["reasoning_tokens"] = int(rt)
         return
     if provider == "anthropic":
+        sr = ""
+        if isinstance(chunk.get("delta"), dict) and chunk["delta"].get("stop_reason"):
+            sr = str(chunk["delta"].get("stop_reason") or "").strip()
+        elif isinstance(chunk.get("message"), dict) and chunk["message"].get("stop_reason"):
+            sr = str(chunk["message"].get("stop_reason") or "").strip()
+        elif chunk.get("stop_reason"):
+            sr = str(chunk.get("stop_reason") or "").strip()
+        if sr:
+            usage_out["finish_reason"] = _normalize_finish_reason(sr)
         u = None
         if chunk.get("type") == "message_start" and isinstance(chunk.get("message"), dict):
             u = chunk["message"].get("usage")
@@ -1967,6 +1990,11 @@ def _update_usage_from_chunk(
                 usage_out["completion_tokens"] = int(ot)
         return
     # OpenAI / DeepSeek / GLM compatible
+    choices = chunk.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        fr = str(choices[0].get("finish_reason") or "").strip()
+        if fr:
+            usage_out["finish_reason"] = _normalize_finish_reason(fr)
     u = chunk.get("usage")
     if isinstance(u, dict):
         pt = u.get("prompt_tokens")
@@ -2090,10 +2118,11 @@ def format_empty_response_reason(
         return f"模型输出被安全策略拦截（finishReason={finish_reason}）{extra}，请尝试调整表述或更换模型后重试。"
     if fr_up == "RECITATION":
         return "模型触发了原著版权/复述拦截（finishReason=RECITATION），建议在右侧「📖 原著细节」适当调低原著注入档位或换个切入点重试。"
-    if fr_up == "MAX_TOKENS":
+    if fr_up in ("MAX_TOKENS", "LENGTH"):
+        tag = "LENGTH/MAX_TOKENS" if fr_up == "LENGTH" else finish_reason
         if thinking_chars > 0:
-            return f"模型思考过程已耗尽全部 max_tokens（finishReason=MAX_TOKENS，共思考 {thinking_chars} 字）导致未输出正文，请在「🔌 API 接入」中将「最大输出 Tokens」调大至 8192 或调低思考深度后重试！"
-        return "模型在输出正文前即达到上限（finishReason=MAX_TOKENS），请在「🔌 API 接入」中调大「最大输出 Tokens」后重试。"
+            return f"模型思考过程已耗尽全部 max_tokens（finishReason={tag}，共思考 {thinking_chars} 字）导致未输出正文，请在「🔌 API 接入」中将「最大输出 Tokens」调大至 8192 或调低思考深度后重试！"
+        return f"模型在输出正文前即达到上限（finishReason={tag}），请在「🔌 API 接入」中调大「最大输出 Tokens」后重试。"
     if finish_reason and fr_up not in ("STOP", "END_TURN"):
         extra = f"（{finish_msg}）" if finish_msg else ""
         return f"模型异常中断且未输出正文（finishReason={finish_reason}）{extra}。"

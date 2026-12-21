@@ -229,7 +229,7 @@ def build_memoirs_from_evicted_facts(
     return memoirs
 
 
-def merge_summary_safely(old_summary: str, incoming_summary: str, max_chars: int = 2600) -> str:
+def merge_summary_safely(old_summary: str, incoming_summary: str, max_chars: int = 8000) -> str:
     """Protect long-running memory_summary from being wiped by a short/lazy model summary_update."""
     old_s = str(old_summary or "").strip()
     new_s = str(incoming_summary or "").strip()
@@ -389,7 +389,7 @@ def recall_older_floors(
     exclude_recent: int = 10,
     top_k: int = 5,
     min_score: float = 2.2,
-    max_chars_per_hit: int = 280,
+    max_chars_per_hit: int = 600,
     entities: dict[str, dict[str, Any]] | None = None,
     raw_facts: list[Any] | None = None,
 ) -> list[dict[str, Any]]:

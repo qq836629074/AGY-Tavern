@@ -849,7 +849,7 @@
             const pct = totalNow > 0 ? Math.min(100, Math.round((cachedNow / totalNow) * 100)) : 0;
             cacheSummaryEl.textContent = "当前已离线缓存：" + cachedNow + " / " + (totalNow || "?") + " 章（" + pct + "%）" + (failedSum ? (" · 失败 " + failedSum + " 章") : "");
           }
-          return { proceed: true, cached: cachedNow, total: totalNow, failed: failedSum };
+          return { proceed: true, skipped: preCacheSkipped, cached: cachedNow, total: totalNow, failed: failedSum };
         }
 
         const personaSel = h("select", { cls: "field-input" },
@@ -959,7 +959,7 @@
                     statusEl.textContent = "已取消前置缓存，可重新调整策略后开局。";
                     return;
                   }
-                  effectiveStrategy = "full";
+                  effectiveStrategy = (cacheRes.skipped || preCacheSkipped) ? "all_cached" : "full";
                 }
                 goBtn.textContent = "正在构建剧本并开局…";
                 statusEl.textContent = "正在根据你的二步调配创建世界线并启动剧本…";
