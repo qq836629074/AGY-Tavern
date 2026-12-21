@@ -8,14 +8,63 @@ APK assets into `writable_root_str` (`filesDir/agy_tavern_home`).
 
 from __future__ import annotations
 
+import json
 import os
 import socket
 import threading
 from pathlib import Path
+from typing import Any
 
 _SERVER_LOCK = threading.Lock()
 _SERVER = None
 _ACTIVE_PORT: int = 0
+
+
+def register_android_bridges(bridge_obj: Any) -> bool:
+    """Wire Android native offscreen WebView + V8 JS evaluator into Legado engine."""
+    if bridge_obj is None:
+        return False
+    ok = False
+    try:
+        from core.legado_webview_bridge import register_android_webview_handler
+
+        def _webview_fetch(
+            url: str,
+            headers: dict[str, str],
+            web_js: str,
+            source_regex: str,
+            timeout_sec: float,
+        ) -> dict[str, Any]:
+            raw_json = str(
+                bridge_obj.fetchPageJson(
+                    str(url or ""),
+                    json.dumps(headers or {}, ensure_ascii=False),
+                    str(web_js or ""),
+                    str(source_regex or ""),
+                    float(timeout_sec or 12.0),
+                )
+            )
+            data = json.loads(raw_json) if raw_json else {}
+            return data if isinstance(data, dict) else {}
+
+        register_android_webview_handler(_webview_fetch)
+        ok = True
+    except Exception:
+        pass
+
+    try:
+        from core.legado_js_runtime import register_android_js_handler
+
+        def _eval_js(wrapped_expr: str, timeout_sec: float = 4.0) -> dict[str, Any]:
+            raw_json = str(bridge_obj.evalJsJson(str(wrapped_expr or ""), float(timeout_sec or 4.0)))
+            data = json.loads(raw_json) if raw_json else {}
+            return data if isinstance(data, dict) else {}
+
+        register_android_js_handler(_eval_js)
+        ok = True
+    except Exception:
+        pass
+    return ok
 
 
 def _find_free_port(preferred: int = 8765) -> int:
@@ -54,6 +103,7 @@ def start_server(writable_root_str: str, preferred_port: int = 8765) -> int:
         web_ui.WEB_DIR = writable_root / "web"
 
         port = _find_free_port(int(preferred_port or 8765))
+        web_ui.ThreadingHTTPServer.allow_reuse_address = True
         srv = web_ui.ThreadingHTTPServer(("127.0.0.1", port), web_ui.TavernRequestHandler)
         srv.daemon_threads = True
 

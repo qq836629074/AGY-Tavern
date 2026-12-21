@@ -2407,6 +2407,9 @@
   }
 
   function getSavedPageMode() {
+    if (window.__agyReaderPrefs && typeof window.__agyReaderPrefs.getPageMode === "function") {
+      return window.__agyReaderPrefs.getPageMode();
+    }
     try {
       const p = JSON.parse(localStorage.getItem("agy_reader_prefs_v1") || "null");
       if (p && ["scroll", "slide", "cover", "none"].includes(p.pageMode)) return p.pageMode;
@@ -2415,6 +2418,10 @@
   }
 
   function savePageModePref(mode) {
+    if (window.__agyReaderPrefs && typeof window.__agyReaderPrefs.setPageMode === "function") {
+      window.__agyReaderPrefs.setPageMode(mode);
+      return;
+    }
     try {
       const p = JSON.parse(localStorage.getItem("agy_reader_prefs_v1") || "{}") || {};
       p.pageMode = mode;
@@ -2833,11 +2840,12 @@
       if (window.ReaderPager) {
         const mode = getSavedPageMode();
         window.ReaderPager.setActive(true);
-        window.ReaderPager.setMode(mode);
         if (mode !== "scroll") {
           const targetPage = options.targetPage === "last" ? "last" : (typeof options.targetPage === "number" ? options.targetPage : "first");
+          window.ReaderPager.setMode(mode, targetPage === "last" ? 1 : (typeof targetPage === "number" ? targetPage : 0));
           requestAnimationFrame(() => window.ReaderPager.layout(targetPage));
         } else {
+          window.ReaderPager.setMode("scroll", 0);
           window.scrollTo(0, 0);
         }
       } else {

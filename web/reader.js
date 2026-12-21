@@ -76,10 +76,48 @@
     S.toastTimer = setTimeout(() => box.classList.add("hidden"), ms || 2400);
   }
 
+  function readPersistentItem(key) {
+    try {
+      const bridge = window.AgyAndroid;
+      if (bridge && typeof bridge.getSharedPref === "function") {
+        const nativeVal = String(bridge.getSharedPref(key) || "");
+        if (nativeVal) {
+          try { localStorage.setItem(key, nativeVal); } catch (_) {}
+          return nativeVal;
+        }
+      }
+    } catch (_) {}
+    try {
+      const localVal = localStorage.getItem(key);
+      if (localVal) {
+        try {
+          const bridge = window.AgyAndroid;
+          if (bridge && typeof bridge.setSharedPref === "function") {
+            bridge.setSharedPref(key, localVal);
+          }
+        } catch (_) {}
+        return localVal;
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function writePersistentItem(key, value) {
+    const strVal = String(value == null ? "" : value);
+    try { localStorage.setItem(key, strVal); } catch (_) {}
+    try {
+      const bridge = window.AgyAndroid;
+      if (bridge && typeof bridge.setSharedPref === "function") {
+        bridge.setSharedPref(key, strVal);
+      }
+    } catch (_) {}
+  }
+
   function loadPrefs() {
     S.prefs.fontSize = defaultFontSize();
     try {
-      const p = JSON.parse(localStorage.getItem(PREFS_KEY) || "null");
+      const raw = readPersistentItem(PREFS_KEY);
+      const p = JSON.parse(raw || "null");
       if (p && typeof p === "object") {
         S.prefs.customFontSize = Boolean(p.customFontSize);
         if (S.prefs.customFontSize) S.prefs.fontSize = clampNum(p.fontSize, 14, 36, S.prefs.fontSize);
@@ -112,10 +150,24 @@
     root.style.setProperty("--reader-dim-opacity", totalDim.toFixed(3));
     if (S.prefs.eyeCare) root.dataset.eyeCare = "1";
     else delete root.dataset.eyeCare;
-    try { localStorage.setItem(PREFS_KEY, JSON.stringify(S.prefs)); } catch (_) {}
+    writePersistentItem(PREFS_KEY, JSON.stringify(S.prefs));
     syncNativeSystemBars();
     if (window.ReaderPager && S.view === "novel") window.ReaderPager.relayoutPreserve();
   }
+
+  window.__agyReaderPrefs = {
+    getPageMode() {
+      return PAGE_MODES.some((m) => m.id === S.prefs.pageMode) ? S.prefs.pageMode : "scroll";
+    },
+    setPageMode(mode) {
+      if (!PAGE_MODES.some((m) => m.id === mode)) return S.prefs.pageMode;
+      S.prefs.pageMode = mode;
+      writePersistentItem(PREFS_KEY, JSON.stringify(S.prefs));
+      return S.prefs.pageMode;
+    },
+    readItem: readPersistentItem,
+    writeItem: writePersistentItem,
+  };
 
   function syncNativeSystemBars() {
     const themeId = getCurrentTheme();
@@ -147,7 +199,7 @@
 
   function getCurrentTheme() {
     try {
-      const t = localStorage.getItem(THEME_KEY);
+      const t = readPersistentItem(THEME_KEY);
       if (t && THEMES.some((x) => x.id === t)) return t;
     } catch (_) {}
     return "midnight";
@@ -160,10 +212,8 @@
     else document.documentElement.dataset.theme = themeId;
     if (found.night) S.prefs.lastNightTheme = themeId;
     else S.prefs.lastDayTheme = themeId;
-    try {
-      localStorage.setItem(THEME_KEY, themeId);
-      localStorage.setItem(PREFS_KEY, JSON.stringify(S.prefs));
-    } catch (_) {}
+    writePersistentItem(THEME_KEY, themeId);
+    writePersistentItem(PREFS_KEY, JSON.stringify(S.prefs));
     syncNativeSystemBars();
     if (S.view === "novel") renderReaderBottomBar();
   }
@@ -1502,7 +1552,12 @@
         openSheet,
         closeSheet,
         getMeta: () => S.view === "novel" && S.novel
-          ? { bookTitle: getNovelDisplayTitle(S.novel.novel_id, S.novel.title), chapterTitle: S.novel.chapter_title }
+          ? {
+              bookId: S.novel.novel_id,
+              chapterIndex: Number(S.novel.chapter_index || 0),
+              bookTitle: getNovelDisplayTitle(S.novel.novel_id, S.novel.title),
+              chapterTitle: S.novel.chapter_title,
+            }
           : { bookTitle: "AGY-Tavern", chapterTitle: $("readerTitle") ? $("readerTitle").textContent : "互动剧场" },
         onChapterEnd: () => {
           if (S.view === "novel" && S.novel && S.novel.next_index !== null && S.novel.next_index !== undefined) {

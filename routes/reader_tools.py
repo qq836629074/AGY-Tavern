@@ -6,6 +6,10 @@ from __future__ import annotations
 
 import base64
 import json
+import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from urllib.parse import ParseResult, parse_qs
@@ -24,7 +28,7 @@ from core.legado_replace import (
     soft_delete_txt_toc_rule,
     upsert_replace_rule,
 )
-from core.tts_edge import EDGE_VOICES, EdgeTtsError, list_voices
+from core.tts_edge import EDGE_VOICES, EdgeTtsError, list_voices, synthesize_bytes as edge_synthesize_bytes
 from core.tts_reader import (
     DEFAULT_VOICE,
     HttpTtsConfigManager,
@@ -70,6 +74,103 @@ def _parse_import_items(body: dict[str, Any], key: str = "rules") -> list[dict[s
     if isinstance(raw, list):
         return [item for item in raw if isinstance(item, dict)]
     return []
+
+
+_TTS_PREFETCH_LOCK = threading.Lock()
+_TTS_PREFETCH_STATE: dict[str, dict[str, Any]] = {}
+_TTS_SPEAKABLE_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_TTS_SPLIT_RE = re.compile(r"([。！？；!?;…]+)")
+
+
+def _split_tts_prefetch_segments(text: str, max_len: int = 150) -> list[str]:
+    segs: list[str] = []
+    for raw_para in (text or "").splitlines():
+        clean = re.sub(r"\s+", " ", raw_para).strip()
+        if not clean or not _TTS_SPEAKABLE_RE.search(clean):
+            continue
+        if len(clean) <= max_len:
+            segs.append(clean)
+            continue
+        parts = _TTS_SPLIT_RE.split(clean)
+        buf = ""
+        for piece in parts:
+            if not piece:
+                continue
+            if len(buf) + len(piece) <= max_len:
+                buf += piece
+            else:
+                if buf.strip() and _TTS_SPEAKABLE_RE.search(buf):
+                    segs.append(buf.strip())
+                if len(piece) > max_len:
+                    for j in range(0, len(piece), max_len):
+                        sub = piece[j : j + max_len].strip()
+                        if sub and _TTS_SPEAKABLE_RE.search(sub):
+                            segs.append(sub)
+                    buf = ""
+                else:
+                    buf = piece
+        if buf.strip() and _TTS_SPEAKABLE_RE.search(buf):
+            segs.append(buf.strip())
+    return segs
+
+
+def _load_chapter_texts_for_tts_prefetch(handler: Any, book_id: str, start_idx: int, count: int) -> list[str]:
+    texts: list[str] = []
+    # 1) Try local novels under data/novels/<book_id> first (manifest.json or chapters.json)
+    try:
+        novel_dir = _get_store_root(handler) / "data" / "novels" / book_id
+        for meta_name in ("manifest.json", "chapters.json"):
+            idx_file = novel_dir / meta_name
+            if not idx_file.is_file():
+                continue
+            meta = json.loads(idx_file.read_text(encoding="utf-8"))
+            ch_list = meta if isinstance(meta, list) else (meta.get("chapters") or [])
+            for offset in range(count):
+                idx = start_idx + offset
+                if 0 <= idx < len(ch_list):
+                    item = ch_list[idx]
+                    title = str(item.get("title") or "")
+                    fname = str(item.get("file") or f"ch_{idx + 1:04d}.txt")
+                    cand_paths = [novel_dir / "chapters" / fname, novel_dir / fname]
+                    for fp in cand_paths:
+                        if fp.is_file():
+                            body_txt = fp.read_text(encoding="utf-8", errors="replace")
+                            if body_txt.strip():
+                                texts.append((title + "\n" + body_txt).strip())
+                            break
+            if texts:
+                break
+    except Exception:
+        pass
+    if texts:
+        return texts
+
+    # 2) Fallback to ReaderDB online / unified book
+    try:
+        db = ensure_reader_db(handler.store)
+        conn = db._get_conn()
+        for offset in range(count):
+            idx = start_idx + offset
+            row = conn.execute(
+                "SELECT title, content_path, cached FROM chapters WHERE book_id = ? AND chapter_index = ? AND deleted_at IS NULL LIMIT 1",
+                (book_id, idx),
+            ).fetchone()
+            if not row:
+                continue
+            title = str(row["title"] or "") if hasattr(row, "keys") else str(row[0] or "")
+            cpath = str(row["content_path"] or "") if hasattr(row, "keys") else str(row[1] or "")
+            if cpath:
+                p = Path(cpath)
+                if not p.is_absolute():
+                    p = _get_store_root(handler) / p
+                if p.is_file():
+                    body_txt = p.read_text(encoding="utf-8", errors="replace")
+                    if body_txt.strip():
+                        texts.append((title + "\n" + body_txt).strip())
+                        continue
+    except Exception:
+        pass
+    return texts
 
 
 def _get_circuit_status() -> tuple[bool, float]:
@@ -169,6 +270,24 @@ def handle_get(handler: Any, path: str, parsed: ParseResult) -> bool:
         seed_default_txt_toc_rules_if_empty(db)
         rules = list_txt_toc_rules(db)
         handler._send_json({"ok": True, "rules": rules}, status=200)
+        return True
+
+    if path == "/api/reader/tts/prefetch_status":
+        book_id = str(qs.get("book_id", [""])[0] or "").strip()
+        with _TTS_PREFETCH_LOCK:
+            st = dict(_TTS_PREFETCH_STATE.get(book_id) or {})
+        handler._send_json(
+            {
+                "ok": True,
+                "book_id": book_id,
+                "cached_segments": int(st.get("cached_segments") or 0),
+                "total_segments": int(st.get("total_segments") or 0),
+                "done": bool(st.get("done", False)),
+                "running": bool(st.get("running", False)),
+                "error": str(st.get("error") or ""),
+            },
+            status=200,
+        )
         return True
 
     if path == "/api/reader/tts/voices":
@@ -459,6 +578,88 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             handler._send_json({"ok": False, "error": str(exc)}, status=400)
             return True
         handler._send_json({"ok": True, "configs": mgr.get_public_configs()}, status=200)
+        return True
+
+    if path == "/api/reader/tts/prefetch_chapters":
+        book_id = str(body.get("book_id") or "").strip()
+        if not book_id:
+            handler._send_json({"ok": False, "error": "Missing book_id"}, status=400)
+            return True
+        try:
+            start_idx = max(0, int(body.get("chapter_index") or 0))
+            count = max(1, min(3, int(body.get("count") or 1)))
+        except (TypeError, ValueError):
+            start_idx, count = 0, 1
+        voice = str(body.get("voice") or DEFAULT_VOICE).strip() or DEFAULT_VOICE
+        rate = body.get("rate", 1.0)
+        texts = _load_chapter_texts_for_tts_prefetch(handler, book_id, start_idx, count)
+        segments: list[str] = []
+        for t in texts:
+            segments.extend(_split_tts_prefetch_segments(t, max_len=150))
+        if not segments:
+            handler._send_json(
+                {"ok": False, "error": "未找到可预缓存的已加载章节正文（在线书请先打开或缓存章节）"},
+                status=404,
+            )
+            return True
+
+        with _TTS_PREFETCH_LOCK:
+            prev = _TTS_PREFETCH_STATE.get(book_id)
+            if prev and prev.get("running"):
+                handler._send_json(
+                    {
+                        "ok": True,
+                        "already_running": True,
+                        "book_id": book_id,
+                        "total_segments": int(prev.get("total_segments") or len(segments)),
+                        "cached_segments": int(prev.get("cached_segments") or 0),
+                    },
+                    status=200,
+                )
+                return True
+            state = {
+                "book_id": book_id,
+                "cached_segments": 0,
+                "total_segments": len(segments),
+                "done": False,
+                "running": True,
+                "error": "",
+                "started_at": time.time(),
+            }
+            _TTS_PREFETCH_STATE[book_id] = state
+
+        def _worker() -> None:
+            errs: list[str] = []
+
+            def _one(seg_text: str) -> None:
+                try:
+                    edge_synthesize_bytes(seg_text, voice=voice, rate=rate)
+                except Exception as exc:
+                    errs.append(str(exc))
+                finally:
+                    with _TTS_PREFETCH_LOCK:
+                        state["cached_segments"] = int(state["cached_segments"]) + 1
+
+            try:
+                with ThreadPoolExecutor(max_workers=2) as pool:
+                    list(pool.map(_one, segments))
+            finally:
+                with _TTS_PREFETCH_LOCK:
+                    state["running"] = False
+                    state["done"] = True
+                    if errs:
+                        state["error"] = errs[0]
+
+        threading.Thread(target=_worker, name=f"tts-pf-{book_id[:10]}", daemon=True).start()
+        handler._send_json(
+            {
+                "ok": True,
+                "book_id": book_id,
+                "total_segments": len(segments),
+                "cached_segments": 0,
+            },
+            status=200,
+        )
         return True
 
     if path == "/api/reader/tts/reset_circuit":

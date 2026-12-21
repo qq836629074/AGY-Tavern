@@ -562,6 +562,8 @@ class LegadoEngine:
         base_url = source.get("bookSourceUrl", "")
         resp = prefetched if prefetched is not None else self._fetch(book_url, base_url=base_url, source=source, timeout=timeout)
         final_url = resp.url or book_url
+        self._tls.last_book_resp = resp
+        self._tls.last_book_req_url = book_url
         rule = source.get("ruleBookInfo") or {}
         if isinstance(rule, str):
             rule = json.loads(rule)
@@ -614,6 +616,8 @@ class LegadoEngine:
         book_ctx: Optional[Dict[str, Any]] = None,
         max_pages: int = 50,
         timeout: float = 15.0,
+        prefetched: Optional[FetchResult] = None,
+        remaining_out: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         rule = source.get("ruleToc") or {}
         if isinstance(rule, str):
@@ -628,8 +632,31 @@ class LegadoEngine:
         ctx_map.setdefault("origin", base_url)
         ctx_map.setdefault("originName", source.get("bookSourceName", ""))
 
+        def _norm_u(u: str) -> str:
+            return (u or "").split(",", 1)[0].strip().rstrip("/")
+
+        reusable_resp: Optional[FetchResult] = prefetched
+        if reusable_resp is None:
+            cand = getattr(self._tls, "last_book_resp", None)
+            cand_req = str(getattr(self._tls, "last_book_req_url", "") or "")
+            if cand is not None and toc_url:
+                t_norm = _norm_u(toc_url)
+                if t_norm and (t_norm == _norm_u(getattr(cand, "url", "")) or t_norm == _norm_u(cand_req)):
+                    reusable_resp = cand
+                    self._tls.last_book_resp = None
+        used_prefetched = False
+
         def _parse_toc_page(target_url: str) -> tuple[List[Dict[str, Any]], List[str]]:
-            resp = self._fetch(target_url, base_url=base_url, source=source, timeout=timeout)
+            nonlocal used_prefetched
+            if (
+                reusable_resp is not None
+                and not used_prefetched
+                and _norm_u(target_url) in {_norm_u(toc_url), _norm_u(getattr(reusable_resp, "url", ""))}
+            ):
+                used_prefetched = True
+                resp = reusable_resp
+            else:
+                resp = self._fetch(target_url, base_url=base_url, source=source, timeout=timeout)
             page_url = resp.url or target_url
             raw_text = resp.text
 
@@ -719,6 +746,8 @@ class LegadoEngine:
                     for nu in next_urls:
                         if nu and nu not in visited and nu not in pending_urls:
                             pending_urls.append(nu)
+        if remaining_out is not None and pending_urls:
+            remaining_out.extend([u for u in pending_urls if u and u not in visited])
         return chapters
 
     def get_chapter_content(

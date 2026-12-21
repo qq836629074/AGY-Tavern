@@ -309,16 +309,72 @@ def _refresh_online_toc(
     if need_info:
         toc_url = _resolve_via_book_info()
 
-    raw_toc = engine.get_toc(source, toc_url, book_ctx=book_ctx, max_pages=max_pages, timeout=timeout)
+    remaining_toc_pages: list[str] = []
+    fast_first_pages = 3 if max_pages > 3 else max_pages
+    raw_toc = engine.get_toc(
+        source,
+        toc_url,
+        book_ctx=book_ctx,
+        max_pages=fast_first_pages,
+        timeout=timeout,
+        remaining_out=remaining_toc_pages,
+    )
     # Fallback: if cached toc_url returned 0 chapters and we haven't tried get_book_info yet, retry via book_info
     if (not raw_toc) and (not need_info) and book_url:
         retry_toc_url = _resolve_via_book_info()
         if retry_toc_url and retry_toc_url != toc_url:
             toc_url = retry_toc_url
-            raw_toc = engine.get_toc(source, toc_url, book_ctx=book_ctx, max_pages=max_pages, timeout=timeout)
+            remaining_toc_pages.clear()
+            raw_toc = engine.get_toc(
+                source,
+                toc_url,
+                book_ctx=book_ctx,
+                max_pages=fast_first_pages,
+                timeout=timeout,
+                remaining_out=remaining_toc_pages,
+            )
 
     normalized = _normalize_toc_items(raw_toc if isinstance(raw_toc, list) else [])
     db.upsert_chapters(book_id, normalized)
+
+    # Background completion for multi-page TOCs so first chapter opens immediately
+    if remaining_toc_pages and max_pages > fast_first_pages:
+        _bg_rem_first = list(remaining_toc_pages)
+        _bg_seed = list(raw_toc)
+        _bg_ctx = dict(book_ctx)
+        _bg_budget = max(1, max_pages - fast_first_pages)
+
+        def _complete_remaining_toc() -> None:
+            try:
+                bg_engine = LegadoEngine(db=db)
+                extra_chs: list[dict[str, Any]] = []
+                seen_u: set[str] = set()
+                for start_u in _bg_rem_first:
+                    if not start_u or start_u in seen_u or _bg_budget <= 0:
+                        continue
+                    seen_u.add(start_u)
+                    part = bg_engine.get_toc(source, start_u, book_ctx=_bg_ctx, max_pages=_bg_budget, timeout=timeout)
+                    if part:
+                        extra_chs.extend(part)
+                    break
+                if extra_chs:
+                    full_norm = _normalize_toc_items(_bg_seed + extra_chs)
+                    if len(full_norm) > len(normalized):
+                        db.upsert_chapters(book_id, full_norm)
+                        bg_latest = ""
+                        for c_item in reversed(full_norm):
+                            if not c_item.get("is_volume") and c_item.get("title"):
+                                bg_latest = str(c_item["title"])
+                                break
+                        with db.transaction() as conn:
+                            conn.execute(
+                                "UPDATE books SET total_chapters = ?, latest_chapter_title = ?, updated_at = ? WHERE book_id = ? AND deleted_at IS NULL",
+                                (len(full_norm), bg_latest or (str(full_norm[-1].get("title") or "") if full_norm else ""), now_ms(), book_id),
+                            )
+            except Exception:
+                pass
+
+        threading.Thread(target=_complete_remaining_toc, name=f"toc-bg-{book_id[:10]}", daemon=True).start()
 
     latest_title = ""
     for ch in reversed(normalized):

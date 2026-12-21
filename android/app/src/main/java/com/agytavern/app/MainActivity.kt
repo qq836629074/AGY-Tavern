@@ -20,6 +20,8 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.MediaStore
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.util.Base64
 import android.view.Gravity
 import android.view.View
@@ -61,6 +63,8 @@ import java.net.URL
 import java.net.URLDecoder
 import java.util.Locale
 import java.util.concurrent.Executors
+import org.json.JSONArray
+import org.json.JSONObject
 
 class MainActivity : AppCompatActivity() {
 
@@ -91,6 +95,9 @@ class MainActivity : AppCompatActivity() {
     private val pollExecutor = Executors.newSingleThreadExecutor()
     private val downloadExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var nativeTts: TextToSpeech? = null
+    @Volatile private var nativeTtsReady: Boolean = false
+    @Volatile private var nativeTtsInitStarted: Boolean = false
 
     companion object {
         private const val MIN_SPLASH_DISPLAY_MS = 650L
@@ -102,6 +109,70 @@ class MainActivity : AppCompatActivity() {
         (value * resources.displayMetrics.density + 0.5f).toInt()
 
     private fun companionPrefs() = getSharedPreferences("agy_tavern_companion", MODE_PRIVATE)
+
+    private fun readerPrefsStore() = getSharedPreferences("agy_tavern_reader_prefs", MODE_PRIVATE)
+
+    private fun isAllowedSharedPrefKey(key: String): Boolean {
+        val k = key.trim()
+        return k.isNotEmpty() && k.length <= 64 &&
+            (k.startsWith("agy_reader_") || k.startsWith("agy_tavern_") || k.startsWith("agy_m_"))
+    }
+
+    private fun ensureNativeTtsInitialized() {
+        if (nativeTtsInitStarted) return
+        nativeTtsInitStarted = true
+        try {
+            nativeTts = TextToSpeech(applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    try {
+                        nativeTts?.language = Locale.SIMPLIFIED_CHINESE
+                    } catch (_: Exception) {
+                    }
+                    nativeTts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {
+                            dispatchNativeTtsEvent("start", utteranceId ?: "", "")
+                        }
+
+                        override fun onDone(utteranceId: String?) {
+                            dispatchNativeTtsEvent("done", utteranceId ?: "", "")
+                        }
+
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(utteranceId: String?) {
+                            dispatchNativeTtsEvent("error", utteranceId ?: "", "原生朗读引擎报错")
+                        }
+
+                        override fun onError(utteranceId: String?, errorCode: Int) {
+                            dispatchNativeTtsEvent("error", utteranceId ?: "", "原生朗读错误码 $errorCode")
+                        }
+                    })
+                    nativeTtsReady = true
+                } else {
+                    nativeTtsReady = false
+                }
+            }
+        } catch (_: Throwable) {
+            nativeTtsReady = false
+        }
+    }
+
+    private fun dispatchNativeTtsEvent(event: String, utteranceId: String, errorMsg: String) {
+        mainHandler.post {
+            if (!::webView.isInitialized) return@post
+            try {
+                val payload = JSONObject()
+                    .put("event", event)
+                    .put("id", utteranceId)
+                    .put("error", errorMsg)
+                    .toString()
+                webView.evaluateJavascript(
+                    "if(typeof window.__agyNativeTtsEvent==='function'){window.__agyNativeTtsEvent($payload);}",
+                    null
+                )
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     private fun getSavedRemoteHostUrl(): String =
         (companionPrefs().getString("remote_host_url", "") ?: "").trim()
@@ -203,6 +274,9 @@ class MainActivity : AppCompatActivity() {
             }
         }
         super.onCreate(savedInstanceState)
+        AndroidLegadoBridge.init(applicationContext)
+        ensureNativeTtsInitialized()
+        WindowCompat.setDecorFitsSystemWindows(window, false)
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             window.attributes = window.attributes.apply {
@@ -357,19 +431,22 @@ class MainActivity : AppCompatActivity() {
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
             if (isVnFullscreen) {
                 view.setPadding(0, 0, 0, 0)
-            } else if (isImmersiveStatusBar) {
+            } else {
+                val status = insets.getInsets(WindowInsetsCompat.Type.statusBars())
                 val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
                 val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
                 val cutout = insets.displayCutout
-                val topPad = cutout?.safeInsetTop ?: 0
+                val topPad = if (isImmersiveStatusBar) {
+                    cutout?.safeInsetTop ?: 0
+                } else {
+                    maxOf(status.top, cutout?.safeInsetTop ?: 0)
+                }
                 val leftPad = maxOf(nav.left, cutout?.safeInsetLeft ?: 0)
                 val rightPad = maxOf(nav.right, cutout?.safeInsetRight ?: 0)
                 val bottomPad = maxOf(nav.bottom, ime.bottom)
                 view.setPadding(leftPad, topPad, rightPad, bottomPad)
-            } else {
-                view.setPadding(0, 0, 0, 0)
             }
-            insets
+            WindowInsetsCompat.CONSUMED
         }
         applySystemBarStyle(currentSystemBarBgColor, currentSystemBarIsLight)
 
@@ -854,6 +931,139 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun getSharedPref(key: String): String {
+            if (!isAllowedSharedPrefKey(key)) return ""
+            return try {
+                readerPrefsStore().getString(key.trim(), "") ?: ""
+            } catch (_: Exception) {
+                ""
+            }
+        }
+
+        @JavascriptInterface
+        fun setSharedPref(key: String, value: String): Boolean {
+            if (!isAllowedSharedPrefKey(key)) return false
+            return try {
+                readerPrefsStore().edit().putString(key.trim(), value).apply()
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun isNativeTtsAvailable(): Boolean {
+            if (!nativeTtsInitStarted) {
+                mainHandler.post { ensureNativeTtsInitialized() }
+            }
+            return nativeTtsReady && nativeTts != null
+        }
+
+        @JavascriptInterface
+        fun getNativeTtsVoices(): String {
+            val out = JSONObject()
+            val arr = JSONArray()
+            val tts = nativeTts
+            if (!nativeTtsReady || tts == null) {
+                out.put("ok", false).put("ready", false).put("engine", "").put("voices", arr)
+                return out.toString()
+            }
+            try {
+                val enginePkg = try { tts.defaultEngine ?: "" } catch (_: Exception) { "" }
+                val rawVoices = try { tts.voices?.toList() ?: emptyList() } catch (_: Exception) { emptyList() }
+                val sorted = rawVoices.sortedWith(
+                    compareBy<android.speech.tts.Voice>(
+                        { v ->
+                            val loc = v.locale?.toLanguageTag()?.lowercase(Locale.ROOT) ?: ""
+                            when {
+                                loc.startsWith("zh-cn") || loc.startsWith("zh_cn") || loc == "zh" -> 0
+                                loc.startsWith("zh") -> 1
+                                else -> 5
+                            }
+                        },
+                        { v -> if (v.isNetworkConnectionRequired) 1 else 0 },
+                        { v -> -v.quality },
+                        { v -> v.name ?: "" }
+                    )
+                )
+                for (v in sorted.take(120)) {
+                    val locTag = v.locale?.toLanguageTag() ?: ""
+                    val dispLoc = try { v.locale?.getDisplayName(Locale.SIMPLIFIED_CHINESE) ?: locTag } catch (_: Exception) { locTag }
+                    val item = JSONObject()
+                        .put("name", v.name ?: "")
+                        .put("locale", locTag)
+                        .put("displayLocale", dispLoc)
+                        .put("quality", v.quality)
+                        .put("latency", v.latency)
+                        .put("networkRequired", v.isNetworkConnectionRequired)
+                    arr.put(item)
+                }
+                out.put("ok", true).put("ready", true).put("engine", enginePkg).put("voices", arr)
+            } catch (e: Exception) {
+                out.put("ok", false).put("ready", nativeTtsReady).put("error", e.message ?: "failed").put("voices", arr)
+            }
+            return out.toString()
+        }
+
+        @JavascriptInterface
+        fun speakNativeTts(text: String, voiceName: String, rate: Float, utteranceId: String): Boolean {
+            val tts = nativeTts
+            if (!nativeTtsReady || tts == null) return false
+            val clean = text.trim()
+            if (clean.isEmpty()) return false
+            return try {
+                val clampedRate = rate.coerceIn(0.5f, 2.5f)
+                tts.setSpeechRate(clampedRate)
+                if (voiceName.isNotBlank()) {
+                    val matched = tts.voices?.firstOrNull { it.name == voiceName }
+                    if (matched != null) {
+                        tts.voice = matched
+                    }
+                }
+                val params = Bundle().apply {
+                    putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
+                }
+                val res = tts.speak(clean, TextToSpeech.QUEUE_FLUSH, params, utteranceId)
+                res == TextToSpeech.SUCCESS
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun stopNativeTts(): Boolean {
+            return try {
+                nativeTts?.stop()
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun openSystemTtsSettings(): Boolean {
+            return try {
+                mainHandler.post {
+                    try {
+                        val intent = Intent("com.android.settings.TTS_SETTINGS").apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
+                    } catch (_: Exception) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "请在系统设置中搜索「文字转语音」选择离线语音引擎（如 MultiTTS / SherpaTTS）",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+                true
+            } catch (_: Exception) {
+                false
+            }
+        }
+
+        @JavascriptInterface
         fun getRemoteHostUrl(): String {
             return activeRemoteUrl.ifBlank { getSavedRemoteHostUrl() }
         }
@@ -1162,8 +1372,8 @@ class MainActivity : AppCompatActivity() {
         try {
             window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
             window.setBackgroundDrawable(ColorDrawable(bgColor))
-            window.statusBarColor = if (isImmersiveStatusBar && !isVnFullscreen) Color.TRANSPARENT else bgColor
-            window.navigationBarColor = bgColor
+            window.statusBarColor = Color.TRANSPARENT
+            window.navigationBarColor = Color.TRANSPARENT
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 window.isStatusBarContrastEnforced = false
                 window.isNavigationBarContrastEnforced = false
@@ -1190,13 +1400,11 @@ class MainActivity : AppCompatActivity() {
         isImmersiveStatusBar = hidden
         if (isVnFullscreen) return
         try {
-            WindowCompat.setDecorFitsSystemWindows(window, !hidden)
             window.setBackgroundDrawable(ColorDrawable(currentSystemBarBgColor))
-            window.statusBarColor = if (hidden) Color.TRANSPARENT else currentSystemBarBgColor
-            window.navigationBarColor = currentSystemBarBgColor
+            window.statusBarColor = Color.TRANSPARENT
+            window.navigationBarColor = Color.TRANSPARENT
             if (::rootContainer.isInitialized) {
                 rootContainer.setBackgroundColor(currentSystemBarBgColor)
-                if (!hidden) rootContainer.setPadding(0, 0, 0, 0)
             }
             val targetView = if (::rootContainer.isInitialized) rootContainer else window.decorView
             val controller = WindowCompat.getInsetsController(window, targetView)
@@ -1227,7 +1435,6 @@ class MainActivity : AppCompatActivity() {
         val targetView = if (::rootContainer.isInitialized) rootContainer else window.decorView
         val controller = WindowCompat.getInsetsController(window, targetView)
         if (enabled) {
-            WindowCompat.setDecorFitsSystemWindows(window, false)
             if (::rootContainer.isInitialized) rootContainer.setPadding(0, 0, 0, 0)
             controller.systemBarsBehavior =
                 WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -1235,6 +1442,9 @@ class MainActivity : AppCompatActivity() {
         } else {
             controller.show(WindowInsetsCompat.Type.navigationBars())
             applyImmersiveStatusBar(isImmersiveStatusBar)
+        }
+        if (::rootContainer.isInitialized) {
+            ViewCompat.requestApplyInsets(rootContainer)
         }
     }
 
@@ -1245,6 +1455,13 @@ class MainActivity : AppCompatActivity() {
         if (::splashContainer.isInitialized) {
             splashContainer.animate().cancel()
         }
+        try {
+            nativeTts?.stop()
+            nativeTts?.shutdown()
+        } catch (_: Exception) {
+        }
+        nativeTts = null
+        nativeTtsReady = false
         pollExecutor.shutdownNow()
         downloadExecutor.shutdownNow()
         webView.destroy()

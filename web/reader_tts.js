@@ -91,10 +91,79 @@
     edgeFallbackNotified: false,
     extFallbackNotified: false,
     lastError: "",
+    nativeVoiceName: "",
+    nativeUttId: "",
+    nativeToken: 0,
+    prefetchPollTimer: null,
+    prefetchBusy: false,
     hooks: null,
   };
 
   const $ = (id) => document.getElementById(id);
+
+  function readPersistent(key) {
+    if (window.__agyReaderPrefs && typeof window.__agyReaderPrefs.readItem === "function") {
+      return window.__agyReaderPrefs.readItem(key);
+    }
+    try {
+      const b = window.AgyAndroid;
+      if (b && typeof b.getSharedPref === "function") {
+        const nv = String(b.getSharedPref(key) || "");
+        if (nv) {
+          try { localStorage.setItem(key, nv); } catch (_) {}
+          return nv;
+        }
+      }
+    } catch (_) {}
+    try { return localStorage.getItem(key); } catch (_) { return null; }
+  }
+
+  function writePersistent(key, val) {
+    if (window.__agyReaderPrefs && typeof window.__agyReaderPrefs.writeItem === "function") {
+      window.__agyReaderPrefs.writeItem(key, val);
+      return;
+    }
+    const s = String(val == null ? "" : val);
+    try { localStorage.setItem(key, s); } catch (_) {}
+    try {
+      const b = window.AgyAndroid;
+      if (b && typeof b.setSharedPref === "function") b.setSharedPref(key, s);
+    } catch (_) {}
+  }
+
+  function isAndroidNativeTts() {
+    try {
+      const b = window.AgyAndroid;
+      return Boolean(b && typeof b.isNativeTtsAvailable === "function" && b.isNativeTtsAvailable());
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function getAndroidNativeTtsInfo() {
+    try {
+      const b = window.AgyAndroid;
+      if (!b || typeof b.getNativeTtsVoices !== "function") return { ok: false, ready: false, engine: "", voices: [] };
+      const parsed = JSON.parse(String(b.getNativeTtsVoices() || "{}"));
+      return {
+        ok: Boolean(parsed && parsed.ok),
+        ready: Boolean(parsed && parsed.ready),
+        engine: String((parsed && parsed.engine) || ""),
+        voices: Array.isArray(parsed && parsed.voices) ? parsed.voices : [],
+      };
+    } catch (_) {
+      return { ok: false, ready: false, engine: "", voices: [] };
+    }
+  }
+
+  function formatAndroidVoiceLabel(v) {
+    if (!v || !v.name) return "系统默认离线声";
+    const name = String(v.name);
+    const hit = VOICE_LABELS.find(([re]) => re.test(name));
+    if (hit) return hit[1];
+    const compact = name.replace(/^(cmn|zh)[-_](cn|hans|hant|tw|hk)[-_]/i, "").replace(/[-_](local|network)$/i, "");
+    return compact || name;
+  }
 
   function showMsg(msg, ms) {
     if (T.hooks && typeof T.hooks.showToast === "function") {
@@ -104,34 +173,34 @@
 
   function loadPrefs() {
     try {
-      const p = JSON.parse(localStorage.getItem(TTS_PREFS_KEY) || "null");
+      const p = JSON.parse(readPersistent(TTS_PREFS_KEY) || "null");
       if (p && typeof p === "object") {
         if (ENGINES.includes(p.engine)) T.engine = p.engine;
         if (RATES.includes(Number(p.rate))) T.rate = Number(p.rate);
         if (typeof p.voiceURI === "string") T.voiceURI = p.voiceURI;
         if (typeof p.edgeVoice === "string" && p.edgeVoice.trim()) T.edgeVoice = p.edgeVoice.trim();
+        if (typeof p.nativeVoiceName === "string") T.nativeVoiceName = p.nativeVoiceName;
       }
     } catch (_) {}
     if (!T.voiceURI) {
       try {
-        const tp = JSON.parse(localStorage.getItem(TAVERN_TTS_KEY) || "null");
+        const tp = JSON.parse(readPersistent(TAVERN_TTS_KEY) || "null");
         if (tp && typeof tp.voiceURI === "string" && tp.voiceURI) T.voiceURI = tp.voiceURI;
       } catch (_) {}
     }
   }
 
   function savePrefs() {
-    try {
-      localStorage.setItem(
-        TTS_PREFS_KEY,
-        JSON.stringify({
-          engine: T.engine,
-          edgeVoice: T.edgeVoice,
-          rate: T.rate,
-          voiceURI: T.voiceURI,
-        })
-      );
-    } catch (_) {}
+    writePersistent(
+      TTS_PREFS_KEY,
+      JSON.stringify({
+        engine: T.engine,
+        edgeVoice: T.edgeVoice,
+        rate: T.rate,
+        voiceURI: T.voiceURI,
+        nativeVoiceName: T.nativeVoiceName,
+      })
+    );
   }
 
   function getAudioEl() {
@@ -213,6 +282,11 @@
       clearTimeout(T.speechTimer);
       T.speechTimer = null;
     }
+    T.nativeUttId = "";
+    try {
+      const b = window.AgyAndroid;
+      if (b && typeof b.stopNativeTts === "function") b.stopNativeTts();
+    } catch (_) {}
     if (!window.speechSynthesis) return false;
     const active = Boolean(window.speechSynthesis.speaking || window.speechSynthesis.pending);
     if (!active) {
@@ -462,7 +536,105 @@
   }
 
   function isSystemSpeechSupported() {
+    if (isAndroidNativeTts()) return true;
     return Boolean(window.speechSynthesis && typeof window.SpeechSynthesisUtterance === "function");
+  }
+
+  window.__agyNativeTtsEvent = function (payload) {
+    if (!payload || typeof payload !== "object") return;
+    const ev = String(payload.event || "");
+    const id = String(payload.id || "");
+    if (!id || id !== T.nativeUttId) return;
+    const tok = T.nativeToken;
+    if (ev === "done") {
+      T.nativeUttId = "";
+      onSegmentFinished(tok);
+    } else if (ev === "error") {
+      T.nativeUttId = "";
+      if (tok !== T.token || !T.playing) return;
+      stopWithError(String(payload.error || "手机原生离线朗读异常"), 4800);
+    }
+  };
+
+  function getActiveBookContextForPrefetch() {
+    if (window.ReaderOnlineBridge && typeof window.ReaderOnlineBridge.getReadingContext === "function") {
+      const ctx = window.ReaderOnlineBridge.getReadingContext();
+      if (ctx && ctx.book_id) {
+        return { book_id: String(ctx.book_id), chapter_index: Number(ctx.chapter_index || 0) };
+      }
+    }
+    if (T.hooks && typeof T.hooks.getMeta === "function") {
+      const m = T.hooks.getMeta() || {};
+      if (m.bookId) return { book_id: String(m.bookId), chapter_index: Number(m.chapterIndex || 0) };
+    }
+    return null;
+  }
+
+  async function triggerChapterAudioPrefetch(count, statusEl) {
+    const ctx = getActiveBookContextForPrefetch();
+    if (!ctx || !ctx.book_id) {
+      showMsg("请先打开任意小说章节再预缓存语音", 2600);
+      return;
+    }
+    if (T.prefetchBusy) {
+      showMsg("语音预缓存任务正在后台运行中…", 2000);
+      return;
+    }
+    T.prefetchBusy = true;
+    if (statusEl) statusEl.textContent = "正在启动语音离线预缓存…";
+    try {
+      const resp = await fetch("/api/reader/tts/prefetch_chapters", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          book_id: ctx.book_id,
+          chapter_index: ctx.chapter_index,
+          count: Math.max(1, Math.min(3, Number(count || 1))),
+          voice: T.edgeVoice || DEFAULT_EDGE_VOICE,
+          rate: T.rate || 1.0,
+          engine: "edge",
+        }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok || data.ok === false) {
+        throw new Error((data && data.error) || ("HTTP " + resp.status));
+      }
+      showMsg("📥 已启动后台语音预缓存（共 " + (data.total_segments || 0) + " 段）", 2600);
+      if (T.prefetchPollTimer) clearInterval(T.prefetchPollTimer);
+      const poll = async () => {
+        try {
+          const stResp = await fetch("/api/reader/tts/prefetch_status?book_id=" + encodeURIComponent(ctx.book_id), { credentials: "same-origin" });
+          const st = await stResp.json().catch(() => ({}));
+          const doneSeg = Number(st.cached_segments || 0);
+          const totalSeg = Math.max(1, Number(st.total_segments || 0));
+          const pct = Math.min(100, Math.round((doneSeg / totalSeg) * 100));
+          if (statusEl) {
+            statusEl.textContent = st.done
+              ? ("✅ 离线语音缓存完成：" + doneSeg + "/" + totalSeg + " 段（播放零延迟）")
+              : ("⏳ 正在后台缓存语音：" + doneSeg + "/" + totalSeg + " 段 (" + pct + "%)");
+          }
+          if (st.done || !st.running) {
+            clearInterval(T.prefetchPollTimer);
+            T.prefetchPollTimer = null;
+            T.prefetchBusy = false;
+            if (st.error) showMsg("⚠️ 语音预缓存部分失败：" + st.error, 3600);
+            else if (st.done) showMsg("✅ 本批章节语音已离线缓存完毕，畅听零延迟！", 2600);
+          }
+        } catch (_) {
+          clearInterval(T.prefetchPollTimer);
+          T.prefetchPollTimer = null;
+          T.prefetchBusy = false;
+        }
+      };
+      poll();
+      T.prefetchPollTimer = setInterval(poll, 1400);
+    } catch (err) {
+      T.prefetchBusy = false;
+      const msg = (err && err.message) || "启动失败";
+      if (statusEl) statusEl.textContent = "⚠️ 预缓存失败：" + msg;
+      showMsg("语音预缓存失败：" + msg, 3200);
+    }
   }
 
   function formatAudioPlayError(err) {
@@ -615,10 +787,22 @@
           "div",
           "entity-sub",
           T.engine === "auto"
-            ? "自动模式优先使用后端 Edge 神经网络高清音频流（手机端无需系统语音包）；仅在 Edge 不可用且浏览器支持系统语音时临时降级。"
-            : "强制使用后端微软 Edge 神经网络高清朗读（无需手机本地语音包，接口异常时会直接提示具体原因）。"
+            ? "自动模式优先使用后端 Edge 神经网络高清音频流；可点击下方提前离线缓存整章语音，听书零延迟！"
+            : "强制使用后端微软 Edge 神经网络高清朗读（已内置 28+ 中文/方言音色，支持提前离线缓存整章音频）。"
         )
       );
+      const pfRow = mk("div", "tts-dock-pills");
+      pfRow.style.margin = "8px 0 6px";
+      const pfStatus = mk("div", "entity-sub", "");
+      pfStatus.style.marginBottom = "6px";
+      const pf1 = mk("button", "tts-pill", "📥 缓存本章语音");
+      pf1.type = "button";
+      pf1.addEventListener("click", () => triggerChapterAudioPrefetch(1, pfStatus));
+      const pf3 = mk("button", "tts-pill active", "📥 缓存后3章语音");
+      pf3.type = "button";
+      pf3.addEventListener("click", () => triggerChapterAudioPrefetch(3, pfStatus));
+      pfRow.append(pf1, pf3);
+      body.append(pfRow, pfStatus);
       T.edgeVoices.forEach((v) => {
         const vName = v.name || v.short_name;
         const isCur = T.edgeVoice === vName;
@@ -676,6 +860,67 @@
         playCurrent();
       });
       list.append(applyBtn);
+      body.append(list);
+      return;
+    }
+
+    if (isAndroidNativeTts()) {
+      const info = getAndroidNativeTtsInfo();
+      const topBar = mk("div", "tts-dock-pills");
+      topBar.style.margin = "6px 0 8px";
+      const openSysBtn = mk("button", "tts-pill active", "⚙️ 切换手机离线引擎（MultiTTS / SherpaTTS）");
+      openSysBtn.type = "button";
+      openSysBtn.addEventListener("click", () => {
+        try { window.AgyAndroid.openSystemTtsSettings(); } catch (_) {}
+      });
+      topBar.append(openSysBtn);
+      body.append(
+        mk("div", "entity-sub", "⚡ 安卓原生离线听书（<50ms 零延迟）：可直接调用手机系统语音及 MultiTTS / SherpaTTS / 讯飞等第三方离线高拟真语音包！" + (info.engine ? (" 当前引擎：" + info.engine) : "")),
+        topBar
+      );
+
+      const addNativeRow = (label, sub, badge, voiceName) => {
+        const isCur = T.nativeVoiceName === voiceName;
+        const row = mk("div", "voice-row" + (isCur ? " active" : ""));
+        const pickBtn = mk("button", "voice-pick-btn");
+        pickBtn.type = "button";
+        const main = mk("div", "toc-item-main");
+        main.append(mk("span", "toc-item-title", label), mk("span", "toc-item-sub", sub));
+        pickBtn.append(main);
+        if (badge) pickBtn.append(mk("span", "toc-item-badge", badge));
+        pickBtn.addEventListener("click", () => {
+          T.nativeVoiceName = voiceName;
+          T.engine = "system";
+          T.lastError = "";
+          savePrefs();
+          if (T.hooks.closeSheet) T.hooks.closeSheet();
+          showMsg("⚡ 已切换手机离线音色：" + label, 1800);
+          if (T.playing || T.open) playCurrent();
+          else renderDock();
+        });
+        const testBtn = mk("button", "voice-test-btn", "▶ 试听");
+        testBtn.type = "button";
+        testBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (T.playing) pause();
+          try {
+            window.AgyAndroid.speakNativeTts("你好呀，这是手机原生离线零延迟语音的试听效果。", voiceName, Number(T.rate || 1.0), "preview_" + Date.now());
+          } catch (_) {}
+        });
+        row.append(pickBtn, testBtn);
+        list.append(row);
+      };
+
+      addNativeRow("⚡ 系统当前默认离线音色", "跟随手机「文字转语音」默认引擎与音色", "零延迟", "");
+      info.voices.slice(0, 60).forEach((v) => {
+        const badge = v.networkRequired ? "☁️ 在线" : "⚡ 离线";
+        addNativeRow(
+          formatAndroidVoiceLabel(v),
+          (v.displayLocale || v.locale || "中文") + " · " + v.name,
+          badge,
+          String(v.name || "")
+        );
+      });
       body.append(list);
       return;
     }
@@ -968,6 +1213,30 @@
 
   function speakSystem(seg, token, delayAfterCancel, opts) {
     const options = opts || {};
+    if (isAndroidNativeTts()) {
+      const startNative = () => {
+        if (token !== T.token || !T.playing) return;
+        const uttId = "agy_ntts_" + token + "_" + T.idx + "_" + Date.now();
+        T.nativeUttId = uttId;
+        T.nativeToken = token;
+        try {
+          const ok = window.AgyAndroid.speakNativeTts(seg.text, T.nativeVoiceName || "", Number(T.rate || 1.0), uttId);
+          if (!ok) {
+            T.nativeUttId = "";
+            stopWithError("手机原生 TTS 启动失败，请检查系统文字转语音引擎", 4800);
+          }
+        } catch (err) {
+          T.nativeUttId = "";
+          stopWithError("手机原生 TTS 异常：" + ((err && err.message) || "未知错误"), 4800);
+        }
+      };
+      if (delayAfterCancel) {
+        T.speechTimer = setTimeout(() => { T.speechTimer = null; startNative(); }, 30);
+      } else {
+        startNative();
+      }
+      return;
+    }
     if (!isSystemSpeechSupported()) {
       const msg = options.fallbackReason
         ? options.fallbackReason
@@ -1361,7 +1630,12 @@
     if (T.engine === "auto" || T.engine === "edge") {
       voiceLabel = "🗣️ " + shortEdgeVoiceName(T.edgeVoice);
     } else if (T.engine === "system") {
-      voiceLabel = "🗣️ " + shortVoiceName(pickChineseVoice());
+      if (isAndroidNativeTts()) {
+        const lbl = T.nativeVoiceName ? formatAndroidVoiceLabel({ name: T.nativeVoiceName }) : "离线声";
+        voiceLabel = "⚡ " + (lbl.length > 6 ? lbl.slice(0, 6) : lbl);
+      } else {
+        voiceLabel = "🗣️ " + shortVoiceName(pickChineseVoice());
+      }
     }
 
     const engineBadge =

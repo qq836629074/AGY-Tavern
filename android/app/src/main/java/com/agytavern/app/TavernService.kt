@@ -49,8 +49,13 @@ class TavernService : Service() {
                 if (!Python.isStarted()) {
                     Python.start(AndroidPlatform(this))
                 }
+                AndroidLegadoBridge.init(applicationContext)
                 val py = Python.getInstance()
                 val mod = py.getModule("android_entry")
+                try {
+                    mod.callAttr("register_android_bridges", AndroidLegadoBridge)
+                } catch (_: Throwable) {
+                }
                 val port = mod.callAttr("start_server", writableDir.absolutePath, 8765).toInt()
                 activePort = port
                 val nm = getSystemService(NotificationManager::class.java)

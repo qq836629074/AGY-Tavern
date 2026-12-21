@@ -24,6 +24,7 @@ except ImportError:  # pragma: no cover
     quickjs = None
 
 _NODE_BIN: str | None = shutil.which("node")
+_ANDROID_JS_HANDLER: Callable[[str, float], dict[str, Any]] | None = None
 _JS_CACHE_LOCK = threading.Lock()
 _JS_CACHE_STORE: dict[str, tuple[Any, float]] = {}
 
@@ -193,9 +194,15 @@ _RISK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+def register_android_js_handler(fn: Callable[[str, float], dict[str, Any]] | None) -> None:
+    """Register (or clear) the Android native offscreen WebView V8 JS evaluator."""
+    global _ANDROID_JS_HANDLER
+    _ANDROID_JS_HANDLER = fn
+
+
 def quickjs_available() -> bool:
-    """Return True if either `quickjs` or a local sandboxed Node.js VM runtime is available."""
-    return quickjs is not None or _NODE_BIN is not None
+    """Return True if quickjs, Node.js VM, or Android native WebView V8 is available."""
+    return quickjs is not None or _NODE_BIN is not None or _ANDROID_JS_HANDLER is not None
 
 
 def detect_js_risks(code: str) -> list[str]:
@@ -258,6 +265,145 @@ class LegadoJsRuntime:
         if hasattr(ctx, "set_memory_limit"):
             ctx.set_memory_limit(self.memory_limit_bytes)
         return ctx
+
+    def _eval_via_android_webview(
+        self,
+        code: str,
+        *,
+        result: Any,
+        base_url: str,
+        key: str,
+        page: int,
+        src: Any,
+        state_vars: dict[str, Any],
+        src_data: dict[str, Any],
+        book_data: dict[str, Any],
+    ) -> Any:
+        if _ANDROID_JS_HANDLER is None:
+            raise JsRuntimeError("Android WebView JS handler is not registered.")
+
+        cookie_map: dict[str, str] = {}
+        if self.cookie_jar is not None:
+            for u in (base_url, str(src_data.get("bookSourceUrl") or "")):
+                if u:
+                    try:
+                        hdr = self.cookie_jar.get_cookie_header(u)
+                        if hdr:
+                            cookie_map[u] = hdr
+                    except Exception:
+                        pass
+
+        payload = {
+            "code": code,
+            "result": result,
+            "baseUrl": base_url,
+            "key": key,
+            "page": page,
+            "src": src if src != "" else result,
+            "stateVars": dict(state_vars),
+            "source": src_data,
+            "book": book_data,
+            "cookieMap": cookie_map,
+        }
+        payload_json = json.dumps(payload, ensure_ascii=False)
+        wrapped = f"""(function(){{
+  var P = {payload_json};
+  var stateVars = Object.assign({{}}, P.stateVars || {{}});
+  var result = P.result;
+  var baseUrl = P.baseUrl || "";
+  var key = P.key || "";
+  var page = P.page || 1;
+  var src = P.src !== undefined ? P.src : result;
+  var source = Object.assign({{}}, P.source || {{}}, {{
+    getKey: function(){{ return String((P.source && P.source.bookSourceUrl) || ""); }},
+    getVariable: function(){{ return String((P.source && P.source.variable) || ""); }},
+    setVariable: function(v){{ if (P.source) P.source.variable = String(v == null ? "" : v); return v; }},
+    bookSourceUrl: String((P.source && P.source.bookSourceUrl) || ""),
+    bookSourceName: String((P.source && P.source.bookSourceName) || "")
+  }});
+  var book = Object.assign({{}}, P.book || {{}}, {{
+    getVariable: function(k){{ return String(stateVars["book:" + String(k || "")] || ""); }},
+    putVariable: function(k, v){{ stateVars["book:" + String(k || "")] = v; return v; }}
+  }});
+  var cookie = {{
+    getCookie: function(u){{ return String((P.cookieMap && P.cookieMap[String(u || baseUrl)]) || ""); }},
+    getKey: function(u, k){{
+      var raw = String((P.cookieMap && P.cookieMap[String(u || baseUrl)]) || "");
+      var parts = raw.split(";");
+      for (var i = 0; i < parts.length; i++) {{
+        var p = parts[i].trim();
+        var eq = p.indexOf("=");
+        if (eq > 0 && p.slice(0, eq).trim() === String(k || "")) return p.slice(eq + 1).trim();
+      }}
+      return "";
+    }},
+    setCookie: function(){{ return ""; }},
+    removeCookie: function(){{ return ""; }}
+  }};
+  var cache = {{
+    get: function(k){{ return String(stateVars["cache:" + String(k || "")] || ""); }},
+    put: function(k, v){{ stateVars["cache:" + String(k || "")] = v; return v; }},
+    delete: function(k){{ delete stateVars["cache:" + String(k || "")]; }}
+  }};
+  var java = {{
+    put: function(k, v){{ stateVars[String(k)] = v; return v; }},
+    get: function(k){{ var v = stateVars[String(k)]; return v == null ? "" : String(v); }},
+    base64Decode: function(s){{ try {{ return decodeURIComponent(escape(atob(String(s || "")))); }} catch(e) {{ try {{ return atob(String(s || "")); }} catch(e2) {{ return ""; }} }} }},
+    base64Encode: function(s){{ try {{ return btoa(unescape(encodeURIComponent(String(s || "")))); }} catch(e) {{ return ""; }} }},
+    hexDecodeToString: function(s){{
+      var h = String(s || "").replace(/\\s+/g, "");
+      var bytes = [];
+      for (var i = 0; i < h.length; i += 2) bytes.push(parseInt(h.slice(i, i + 2), 16));
+      try {{ return new TextDecoder("utf-8").decode(new Uint8Array(bytes)); }} catch(e) {{ return String.fromCharCode.apply(null, bytes); }}
+    }},
+    encodeURI: function(s){{ return encodeURIComponent(String(s || "")); }},
+    timeFormat: function(ts){{
+      var n = Number(ts || 0); if (n < 1e12) n *= 1000;
+      var d = new Date(n);
+      var pad = function(x){{ return (x < 10 ? "0" : "") + x; }};
+      return d.getUTCFullYear() + "-" + pad(d.getUTCMonth()+1) + "-" + pad(d.getUTCDate()) + " " + pad(d.getUTCHours()) + ":" + pad(d.getUTCMinutes()) + ":" + pad(d.getUTCSeconds());
+    }},
+    log: function(){{ return ""; }},
+    toast: function(){{ return ""; }},
+    longToast: function(){{ return ""; }}
+  }};
+  try {{
+    var __fn = new Function("result","baseUrl","key","page","src","java","cookie","source","book","cache",
+      "var __out = undefined;\\n" + String(P.code || "") + "\\nreturn (typeof __out !== 'undefined') ? __out : result;"
+    );
+    var __val;
+    try {{
+      var __exprFn = new Function("result","baseUrl","key","page","src","java","cookie","source","book","cache",
+        "return (function(){{ " + String(P.code || "") + " }})();"
+      );
+      __val = __exprFn(result, baseUrl, key, page, src, java, cookie, source, book, cache);
+      if (typeof __val === "undefined") {{
+        __val = __fn(result, baseUrl, key, page, src, java, cookie, source, book, cache);
+      }}
+    }} catch (_e1) {{
+      __val = eval(String(P.code || ""));
+    }}
+    return JSON.stringify({{ ok: true, value: __val === undefined ? result : __val, stateVars: stateVars }});
+  }} catch (err) {{
+    return JSON.stringify({{ ok: false, error: String(err && err.message ? err.message : err) }});
+  }}
+}})()"""
+        resp = _ANDROID_JS_HANDLER(wrapped, max(1.0, self.timeout_ms / 1000.0 + 1.5))
+        if not isinstance(resp, dict) or not resp.get("ok"):
+            raise JsRuntimeError(str((resp or {}).get("error") or "Android WebView JS failed"))
+        raw_str = str(resp.get("raw") or "").strip()
+        if not raw_str:
+            return ""
+        try:
+            unwrapped = json.loads(raw_str)
+            parsed = json.loads(unwrapped) if isinstance(unwrapped, str) else unwrapped
+        except Exception as exc:
+            raise JsRuntimeError(f"Invalid Android WebView JS JSON: {exc}") from exc
+        if not isinstance(parsed, dict) or not parsed.get("ok"):
+            raise JsRuntimeError(str((parsed or {}).get("error") or "Android WebView JS execution error"))
+        if isinstance(parsed.get("stateVars"), dict):
+            state_vars.update(parsed["stateVars"])
+        return parsed.get("value", "")
 
     def _eval_via_node_vm(
         self,
@@ -842,21 +988,35 @@ if (process.env.AGY_NODE_DAEMON === '1') {
         code = _compose_with_js_lib(code, src_data)
 
         if quickjs is None:
-            return self._eval_via_node_vm(
-                code,
-                result=result,
-                base_url=base_url,
-                key=key,
-                page=page,
-                src=src,
-                state_vars=state_vars,
-                src_data=src_data,
-                book_data=book_data,
-                rule_eval=rule_eval,
-                string_list_eval=string_list_eval,
-                elements_eval=elements_eval,
-                content_setter=content_setter,
-            )
+            if _NODE_BIN:
+                return self._eval_via_node_vm(
+                    code,
+                    result=result,
+                    base_url=base_url,
+                    key=key,
+                    page=page,
+                    src=src,
+                    state_vars=state_vars,
+                    src_data=src_data,
+                    book_data=book_data,
+                    rule_eval=rule_eval,
+                    string_list_eval=string_list_eval,
+                    elements_eval=elements_eval,
+                    content_setter=content_setter,
+                )
+            if _ANDROID_JS_HANDLER is not None:
+                return self._eval_via_android_webview(
+                    code,
+                    result=result,
+                    base_url=base_url,
+                    key=key,
+                    page=page,
+                    src=src,
+                    state_vars=state_vars,
+                    src_data=src_data,
+                    book_data=book_data,
+                )
+            raise JsRuntimeError("Neither quickjs, node, nor Android WebView JS is available.")
 
         ctx = self._create_context()
         ajax_count = 0

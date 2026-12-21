@@ -1457,7 +1457,7 @@
     openSheet("🧰 阅读工具箱", (body) => {
       const renderTab = () => {
         clearEl(body);
-        const tabRow = h("div", { cls: "legado-mode-tabs" },
+        const tabRow = h("div", { cls: "legado-mode-tabs toolbox-mode-tabs" },
           ...[
             { id: "purify", label: "🧹 净化" },
             { id: "toc", label: "📑 TXT目录" },

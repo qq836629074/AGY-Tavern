@@ -9,7 +9,16 @@
   <script>
     (function () {
       try {
-        var t = localStorage.getItem("agy_tavern_theme_v1");
+        var readPref = function (k) {
+          try {
+            if (window.AgyAndroid && typeof window.AgyAndroid.getSharedPref === "function") {
+              var nv = window.AgyAndroid.getSharedPref(k);
+              if (nv) { try { localStorage.setItem(k, nv); } catch (_) {} return nv; }
+            }
+          } catch (_) {}
+          return localStorage.getItem(k);
+        };
+        var t = readPref("agy_tavern_theme_v1");
         if (t && t !== "midnight") document.documentElement.dataset.theme = t;
         var bgMap = { midnight: ["#0c0e17", false], dusk: ["#1c1f2b", false], parchment: ["#f3ede0", true], daylight: ["#f2f5fb", true], matcha: ["#e8f0e7", true] };
         var barInfo = bgMap[t || "midnight"] || bgMap.midnight;
@@ -18,7 +27,7 @@
         if (window.AgyAndroid && typeof window.AgyAndroid.setSystemBarStyle === "function") {
           window.AgyAndroid.setSystemBarStyle(barInfo[0], barInfo[1]);
         }
-        var raw = localStorage.getItem("agy_reader_prefs_v1");
+        var raw = readPref("agy_reader_prefs_v1");
         if (raw) {
           var p = JSON.parse(raw);
           var root = document.documentElement;
@@ -44,7 +53,7 @@
     })();
   </script>
   <link rel="stylesheet" href="/reader.css?v=10" />
-  <link rel="stylesheet" href="/reader_legado.css?v=6" />
+  <link rel="stylesheet" href="/reader_legado.css?v=7" />
 </head>
 <body>
   <!-- Software Brightness & Eye-Care Overlay (never blocks clicks) -->
@@ -160,11 +169,11 @@
   <div id="readerToast" class="reader-toast hidden" role="status" aria-live="polite"></div>
 
   <script src="/reader_pager.js?v=2"></script>
-  <script src="/reader_tts.js?v=4"></script>
+  <script src="/reader_tts.js?v=5"></script>
   <script src="/reader_api.js?v=5"></script>
   <script src="/task_resume.js?v=1"></script>
-  <script src="/reader_tools_ui.js?v=9"></script>
-  <script src="/reader.js?v=16"></script>
-  <script src="/reader_legado.js?v=18"></script>
+  <script src="/reader_tools_ui.js?v=10"></script>
+  <script src="/reader.js?v=17"></script>
+  <script src="/reader_legado.js?v=19"></script>
 </body>
 </html>

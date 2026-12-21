@@ -3,11 +3,13 @@ from __future__ import annotations
 import ast
 import codecs
 import html
+import http.client
 import ipaddress
 import json
 import os
 import re
 import socket
+import ssl
 import threading
 import time
 import urllib.error
@@ -832,88 +834,166 @@ def fetch_url(
             # Graceful fallback to normal HTTP fetch when headless WebView is unavailable or fails
             pass
 
+    parsed_target = urllib.parse.urlsplit(target_url)
+    default_referer = f"{parsed_target.scheme}://{parsed_target.netloc}/" if parsed_target.netloc else ""
     headers = {
         "User-Agent": (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
         ),
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         "Accept-Encoding": "gzip, deflate",
     }
+    if default_referer:
+        headers["Referer"] = default_referer
     headers.update(req_obj.headers)
     cookie_hdr = jar.get_cookie_header(target_url, source_url=source_url)
     if cookie_hdr and "Cookie" not in headers and "cookie" not in headers:
         headers["Cookie"] = cookie_hdr
 
-    request = urllib.request.Request(
-        target_url,
-        data=req_obj.body_bytes if req_obj.method != "GET" else None,
-        headers=headers,
-        method=req_obj.method,
-    )
     redirect_handler = _SafeRedirectHandler(
         cookie_jar=jar,
         source_url=source_url,
         allow_fake_ip=allow_fake_ip,
     )
-    opener = urllib.request.build_opener(redirect_handler)
+
+    def _is_retryable_exc(exc: Exception) -> bool:
+        if isinstance(exc, (TimeoutError, socket.timeout, ConnectionResetError, ConnectionAbortedError, BrokenPipeError, http.client.RemoteDisconnected)):
+            return True
+        if isinstance(exc, urllib.error.URLError):
+            reason = getattr(exc, "reason", None)
+            if isinstance(reason, (TimeoutError, socket.timeout, ConnectionResetError, ConnectionAbortedError, ssl.SSLError, http.client.RemoteDisconnected)):
+                return True
+            msg = str(reason or exc).lower()
+            return any(k in msg for k in ("timed out", "reset by peer", "remote end closed", "eof occurred", "certificate verify failed", "ssl"))
+        if isinstance(exc, ssl.SSLError):
+            return True
+        return False
+
+    def _is_ssl_cert_error(exc: Exception) -> bool:
+        if isinstance(exc, ssl.SSLCertVerificationError):
+            return True
+        if isinstance(exc, urllib.error.URLError) and isinstance(getattr(exc, "reason", None), ssl.SSLError):
+            return True
+        return "certificate verify failed" in str(exc).lower()
+
+    def _looks_like_challenge(status_code: int, body_text: str) -> bool:
+        if status_code not in (403, 503):
+            return False
+        low = (body_text or "")[:4096].lower()
+        return any(sig in low for sig in ("cloudflare", "cf-browser-verification", "just a moment", "ddos-guard", "verify you are human", "__cf_chl"))
 
     acquired = _GLOBAL_SEMAPHORE.acquire(timeout=max(1.0, float(timeout)))
     if not acquired:
         raise NetworkFetchError(f"Concurrency semaphore timed out fetching '{target_url}'")
+    max_attempts = 2 if req_obj.method == "GET" else 1
+    relaxed_ssl = False
     try:
-        try:
-            with opener.open(request, timeout=timeout) as resp:
-                final_url = resp.geturl() or target_url
-                status = getattr(resp, "status", resp.getcode())
-                resp_headers = dict(resp.headers.items())
-                resp_cookies = _extract_response_cookies(resp.headers)
-                jar.set_cookies_from_headers(final_url, resp.headers, source_url=source_url)
-                raw_bytes = _read_bounded_stream(
-                    resp,
-                    content_encoding=resp.headers.get("Content-Encoding", ""),
-                    max_bytes=max_bytes,
-                    max_decompressed_bytes=max_decompressed_bytes,
-                )
-        except SSRFError:
-            raise
-        except urllib.error.HTTPError as exc:
-            final_url = exc.geturl() or target_url
-            resp_headers = dict(exc.headers.items()) if exc.headers else {}
-            resp_cookies = _extract_response_cookies(exc.headers) if exc.headers else {}
-            if exc.headers:
-                jar.set_cookies_from_headers(final_url, exc.headers, source_url=source_url)
-            raw_bytes = exc.read(min(max_bytes, 256 * 1024)) if hasattr(exc, "read") else b""
-            enc_hdr = (resp_headers.get("Content-Encoding") or resp_headers.get("content-encoding") or "").lower()
-            if raw_bytes and ("gzip" in enc_hdr or raw_bytes[:2] == b"\x1f\x8b"):
-                try:
-                    raw_bytes = zlib.decompress(raw_bytes, 16 + zlib.MAX_WBITS)
-                except Exception:
-                    pass
-            text, encoding = _decode_bytes(raw_bytes, resp_headers, req_obj.charset)
-            return FetchResult(
-                url=final_url,
-                status=int(exc.code),
-                headers=resp_headers,
-                raw_bytes=raw_bytes,
-                text=text,
-                encoding=encoding,
-                cookies=resp_cookies,
+        last_exc: Exception | None = None
+        for attempt in range(max_attempts + 1):
+            request = urllib.request.Request(
+                target_url,
+                data=req_obj.body_bytes if req_obj.method != "GET" else None,
+                headers=headers,
+                method=req_obj.method,
             )
-        except Exception as exc:
-            raise NetworkFetchError(f"Failed to fetch '{target_url}': {exc}") from exc
+            if relaxed_ssl:
+                ctx = ssl.create_default_context()
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+                opener = urllib.request.build_opener(redirect_handler, urllib.request.HTTPSHandler(context=ctx))
+            else:
+                opener = urllib.request.build_opener(redirect_handler)
+            try:
+                with opener.open(request, timeout=timeout) as resp:
+                    final_url = resp.geturl() or target_url
+                    status = getattr(resp, "status", resp.getcode())
+                    resp_headers = dict(resp.headers.items())
+                    resp_cookies = _extract_response_cookies(resp.headers)
+                    jar.set_cookies_from_headers(final_url, resp.headers, source_url=source_url)
+                    raw_bytes = _read_bounded_stream(
+                        resp,
+                        content_encoding=resp.headers.get("Content-Encoding", ""),
+                        max_bytes=max_bytes,
+                        max_decompressed_bytes=max_decompressed_bytes,
+                    )
+                text, encoding = _decode_bytes(raw_bytes, resp_headers, req_obj.charset)
+                return FetchResult(
+                    url=final_url,
+                    status=int(status),
+                    headers=resp_headers,
+                    raw_bytes=raw_bytes,
+                    text=text,
+                    encoding=encoding,
+                    cookies=resp_cookies,
+                )
+            except SSRFError:
+                raise
+            except urllib.error.HTTPError as exc:
+                code = int(exc.code)
+                if code in (429, 502, 503, 504) and attempt < max_attempts:
+                    time.sleep(0.25 * (attempt + 1))
+                    continue
+                final_url = exc.geturl() or target_url
+                resp_headers = dict(exc.headers.items()) if exc.headers else {}
+                resp_cookies = _extract_response_cookies(exc.headers) if exc.headers else {}
+                if exc.headers:
+                    jar.set_cookies_from_headers(final_url, exc.headers, source_url=source_url)
+                raw_bytes = exc.read(min(max_bytes, 256 * 1024)) if hasattr(exc, "read") else b""
+                enc_hdr = (resp_headers.get("Content-Encoding") or resp_headers.get("content-encoding") or "").lower()
+                if raw_bytes and ("gzip" in enc_hdr or raw_bytes[:2] == b"\x1f\x8b"):
+                    try:
+                        raw_bytes = zlib.decompress(raw_bytes, 16 + zlib.MAX_WBITS)
+                    except Exception:
+                        pass
+                text, encoding = _decode_bytes(raw_bytes, resp_headers, req_obj.charset)
+                if webview_bridge is not None and _looks_like_challenge(code, text):
+                    try:
+                        wv_res = webview_bridge.fetch(
+                            final_url,
+                            headers=req_obj.headers,
+                            web_js=req_obj.web_js,
+                            source_regex=req_obj.source_regex,
+                            timeout_sec=min(timeout, 20.0),
+                            cookie_jar=jar,
+                            source_url=source_url,
+                            allow_fake_ip=allow_fake_ip,
+                        )
+                        if wv_res and getattr(wv_res, "html", ""):
+                            raw_html = wv_res.html.encode("utf-8", errors="replace")
+                            return FetchResult(
+                                url=wv_res.url or final_url,
+                                status=200,
+                                headers={"Content-Type": "text/html; charset=utf-8"},
+                                raw_bytes=raw_html,
+                                text=wv_res.html,
+                                encoding="utf-8",
+                                from_webview=True,
+                            )
+                    except Exception:
+                        pass
+                return FetchResult(
+                    url=final_url,
+                    status=code,
+                    headers=resp_headers,
+                    raw_bytes=raw_bytes,
+                    text=text,
+                    encoding=encoding,
+                    cookies=resp_cookies,
+                )
+            except Exception as exc:
+                last_exc = exc
+                if _is_ssl_cert_error(exc) and not relaxed_ssl and attempt < max_attempts:
+                    relaxed_ssl = True
+                    continue
+                if attempt < max_attempts and _is_retryable_exc(exc):
+                    time.sleep(0.25 * (attempt + 1))
+                    continue
+                raise NetworkFetchError(f"Failed to fetch '{target_url}': {exc}") from exc
+        raise NetworkFetchError(f"Failed to fetch '{target_url}': {last_exc}") from last_exc
     finally:
         _GLOBAL_SEMAPHORE.release()
-
-    text, encoding = _decode_bytes(raw_bytes, resp_headers, req_obj.charset)
-    return FetchResult(
-        url=final_url,
-        status=int(status),
-        headers=resp_headers,
-        raw_bytes=raw_bytes,
-        text=text,
-        encoding=encoding,
-        cookies=resp_cookies,
-    )
 
 
 def fetch_image_proxy(
