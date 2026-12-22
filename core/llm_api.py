@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import http.client
 import json
+import logging
 import os
 import re
 import ssl
@@ -18,6 +19,8 @@ from typing import Any, Iterator
 
 from .models import slugify
 from .session import TavernStore
+
+logger = logging.getLogger(__name__)
 
 # Community Free Trial Proxy (Cloudflare Workers - see tools/cf_trial_proxy/)
 # Leave empty until your Cloudflare Worker proxy is deployed; never embed real upstream API keys in code.
@@ -1664,6 +1667,13 @@ def _build_stream_request(
         elif effort in ("none", "minimal", "low", "medium", "high", "max"):
             payload["reasoning_effort"] = effort
 
+    if profile.get("_force_non_stream") and isinstance(payload, dict):
+        if "stream" in payload:
+            payload["stream"] = False
+        payload.pop("stream_options", None)
+        if ":streamGenerateContent" in url:
+            url = url.replace(":streamGenerateContent?alt=sse", ":generateContent").replace(":streamGenerateContent", ":generateContent")
+
     return urllib.request.Request(
         url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -2096,6 +2106,19 @@ def build_prompt_inspection(
     }
 
 
+def _empty_diag_suffix(info: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if "stream_chunks" in info:
+        parts.append(f"收到数据块 {int(info.get('stream_chunks') or 0)} 个")
+    if info.get("input_tokens_est"):
+        parts.append(f"输入约 {int(info.get('input_tokens_est') or 0)} tokens")
+    fr = str(info.get("finish_reason") or "").strip()
+    parts.append(f"finish_reason={fr or '无'}")
+    if info.get("empty_retry"):
+        parts.append(f"已自动重试（{info.get('empty_retry')}）")
+    return "（诊断：" + "，".join(parts) + "）"
+
+
 def format_empty_response_reason(
     usage_out: dict[str, Any] | None,
     *,
@@ -2135,7 +2158,10 @@ def format_empty_response_reason(
         return f"模型异常中断且未输出正文（finishReason={finish_reason}）{extra}。"
     if thinking_chars > 0:
         return f"推理模型思考过程已消耗全部 max_tokens（共思考 {thinking_chars} 字）导致未输出正文，请在「🔌 API 接入」中将「最大输出 Tokens」调大至 6144 或 8192 后重试！"
-    return "模型返回了空内容，请检查 API 配置或模型名称"
+    hint = ""
+    if "stream_chunks" in info and int(info.get("stream_chunks") or 0) == 0:
+        hint = "；服务端未推送任何数据，多为中转商额度/模型名错误或输入过长被静默丢弃"
+    return "模型返回了空内容，请检查 API 配置或模型名称" + hint + _empty_diag_suffix(info)
 
 
 def _resp_header(resp: Any, name: str) -> str:
@@ -2149,7 +2175,82 @@ def _resp_header(resp: Any, name: str) -> str:
     return ""
 
 
+def _raise_embedded_stream_error(chunk: Any) -> None:
+    """Raise the real upstream error when an HTTP 200 SSE stream carries an inline error object."""
+    if not isinstance(chunk, dict):
+        return
+    err = chunk.get("error")
+    if not err and str(chunk.get("type") or "").lower() == "error":
+        err = chunk.get("message") or chunk
+    if err:
+        if isinstance(err, dict):
+            msg = err.get("message") or err.get("msg") or err.get("error") or json.dumps(err, ensure_ascii=False)[:400]
+            code = err.get("code") or err.get("type") or err.get("status") or ""
+        else:
+            msg, code = str(err), ""
+        tag = f"[{code}] " if code else ""
+        raise RuntimeError(f"API 流式返回错误（HTTP 200 内嵌）：{tag}{msg}")
+    base_resp = chunk.get("base_resp")
+    if isinstance(base_resp, dict):
+        try:
+            sc = int(base_resp.get("status_code") or 0)
+        except (TypeError, ValueError):
+            sc = 0
+        if sc != 0:
+            raise RuntimeError(f"API 流式返回错误（HTTP 200 内嵌）：[{sc}] {base_resp.get('status_msg') or ''}")
+
+
+def _is_safety_empty(info: dict[str, Any]) -> bool:
+    if str(info.get("block_reason") or "").strip():
+        return True
+    fr = str(info.get("finish_reason") or "").strip().upper()
+    return fr in ("SAFETY", "PROHIBITED_CONTENT", "SPII", "BLOCKLIST", "RECITATION", "CONTENT_FILTER", "LENGTH", "MAX_TOKENS")
+
+
 def stream_llm_events(
+    profile: dict[str, Any],
+    system_prompt: str,
+    messages: list[dict[str, str]],
+    usage_out: dict[str, Any] | None = None,
+) -> Iterator[tuple[str, str]]:
+    """Yield ('thinking'|'content', delta) events; silently retry once when the stream yields 0 chars.
+
+    Retry strategy (only when nothing was yielded and no safety/length stop was reported):
+    1) OpenAI-compatible endpoints still sending stream_options -> strip stream_options and retry streaming;
+    2) otherwise -> retry once as a non-streaming request.
+    On a still-empty result, usage_out carries stream_chunks / input_tokens_est / finish_reason for diagnosis.
+    """
+    info: dict[str, Any] = usage_out if isinstance(usage_out, dict) else {}
+    try:
+        input_est = _estimate_tokens_fast(system_prompt or "") + sum(
+            _estimate_tokens_fast(str(m.get("content") or "")) for m in (messages or []) if isinstance(m, dict)
+        )
+    except Exception:
+        input_est = 0
+    info["input_tokens_est"] = input_est
+    yielded = 0
+    for ev in _stream_llm_events_once(profile, system_prompt, messages, info):
+        yielded += 1
+        yield ev
+    if yielded or _is_safety_empty(info):
+        return
+    provider = str(profile.get("provider") or "openai_compat").lower()
+    retry_prof = copy.deepcopy(profile)
+    if provider not in ("gemini", "anthropic") and not profile.get("_no_stream_options") and not is_koboldcpp_endpoint(profile):
+        retry_prof["_no_stream_options"] = True
+        info["empty_retry"] = "剥离 stream_options"
+    else:
+        retry_prof["_force_non_stream"] = True
+        info["empty_retry"] = "切非流式"
+    first_chunks = int(info.get("stream_chunks") or 0)
+    info.pop("finish_reason", None)
+    logger.warning("LLM stream returned 0 chars (chunks=%s, input~%s tok); retrying once via %s", first_chunks, input_est, info["empty_retry"])
+    for ev in _stream_llm_events_once(retry_prof, system_prompt, messages, info):
+        yield ev
+    info["stream_chunks"] = first_chunks + int(info.get("stream_chunks") or 0)
+
+
+def _stream_llm_events_once(
     profile: dict[str, Any],
     system_prompt: str,
     messages: list[dict[str, str]],
@@ -2157,6 +2258,8 @@ def stream_llm_events(
 ) -> Iterator[tuple[str, str]]:
     """Yield ('thinking'|'content', delta) events from OpenAI-compat, Gemini, or Anthropic SSE streams."""
     provider = str(profile.get("provider") or "openai_compat").lower()
+    if isinstance(usage_out, dict):
+        usage_out["stream_chunks"] = 0
     timeout = int(profile.get("timeout", 120))
     active_prof = profile
     conn_key: tuple[str, str, int, int] | None = None
@@ -2296,6 +2399,9 @@ def stream_llm_events(
             raw = resp.read().decode("utf-8", errors="replace")
             fully_read = True
             obj = json.loads(raw)
+            if isinstance(usage_out, dict):
+                usage_out["stream_chunks"] = int(usage_out.get("stream_chunks") or 0) + 1
+            _raise_embedded_stream_error(obj)
             if isinstance(obj, dict) and obj.get("error"):
                 err = obj["error"]
                 msg = err.get("message") if isinstance(err, dict) else str(err)
@@ -2319,6 +2425,9 @@ def stream_llm_events(
                 continue
             if line.startswith("data:"):
                 data_str = line[5:].strip()
+            elif line.startswith("{"):
+                # Some relays send a bare JSON error line inside an HTTP 200 event-stream
+                data_str = line
             else:
                 continue
             if not data_str or data_str == "[DONE]":
@@ -2327,6 +2436,9 @@ def stream_llm_events(
                 chunk = json.loads(data_str)
             except json.JSONDecodeError:
                 continue
+            if isinstance(usage_out, dict):
+                usage_out["stream_chunks"] = int(usage_out.get("stream_chunks") or 0) + 1
+            _raise_embedded_stream_error(chunk)
             if isinstance(chunk, dict) and chunk.get("error"):
                 err = chunk["error"]
                 msg = err.get("message") if isinstance(err, dict) else str(err)

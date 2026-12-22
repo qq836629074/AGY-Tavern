@@ -1578,11 +1578,66 @@
     return true;
   }
 
+  function abortActiveSearchStream() {
+    if (L.searchAbort) {
+      try { L.searchAbort.abort(); } catch (_) {}
+      L.searchAbort = null;
+    }
+  }
+
   function pauseBackgroundSearch() {
-    if (L.searching) {
+    if (L.searching || L.searchAbort) {
       L.searchRunToken++;
       L.searching = false;
       L.searchPaused = true;
+      abortActiveSearchStream();
+    }
+  }
+
+  async function streamSseSearch(payload, onEvent, signal) {
+    const resp = await fetch("/api/legado/search_stream", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload || {}),
+      signal,
+    });
+    if (!resp.ok) {
+      const txt = await resp.text().catch(() => "");
+      throw new Error(txt || ("HTTP " + resp.status));
+    }
+    if (!resp.body || typeof resp.body.getReader !== "function") {
+      // Fallback for older WebViews without ReadableStream
+      const res = await apiPost("/api/legado/search", payload);
+      if (onEvent) onEvent({ type: "done", ...res, fallback_books: res.books || [] });
+      return;
+    }
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buf = "";
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buf.indexOf("\n\n")) !== -1) {
+          const frame = buf.slice(0, idx);
+          buf = buf.slice(idx + 2);
+          const lines = frame.split("\n");
+          for (const line of lines) {
+            const t = line.trim();
+            if (!t.startsWith("data:")) continue;
+            const raw = t.slice(5).trim();
+            if (!raw || raw === "[DONE]") continue;
+            try {
+              const ev = JSON.parse(raw);
+              if (onEvent) onEvent(ev);
+            } catch (_) {}
+          }
+        }
+      }
+    } finally {
+      try { reader.releaseLock(); } catch (_) {}
     }
   }
 
@@ -2068,6 +2123,7 @@
     const q = String(keyword || "").trim();
     if (!q) { showToast("请输入书名或作者关键词"); return; }
     const append = Boolean(options.append);
+    abortActiveSearchStream();
     const runToken = ++L.searchRunToken;
     L.searchKeyword = q;
     L.discoverMode = "search";
@@ -2082,6 +2138,48 @@
     let offset = append && L.searchMeta ? Number(L.searchMeta.next_offset || 0) : 0;
     let scannedTotal = append && L.searchMeta ? Number(L.searchMeta.scanned || 0) : 0;
     let hitTotal = append && L.searchMeta ? Number(L.searchMeta.hit_sources || 0) : 0;
+    let lastRenderAt = 0;
+    let renderTimer = null;
+    const scheduleRender = (force) => {
+      const now = Date.now();
+      if (force || now - lastRenderAt >= 120) {
+        if (renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
+        lastRenderAt = now;
+        if (runToken === L.searchRunToken && L.discoverActive) renderDiscoverPane();
+      } else if (!renderTimer) {
+        renderTimer = setTimeout(() => {
+          renderTimer = null;
+          lastRenderAt = Date.now();
+          if (runToken === L.searchRunToken && L.discoverActive) renderDiscoverPane();
+        }, 120);
+      }
+    };
+    const mergeBatchBooks = (batch) => {
+      if (!Array.isArray(batch) || !batch.length) return false;
+      batch.forEach((b) => {
+        const k = normTitleKey(b.name) + "::" + normTitleKey(b.author);
+        const existing = byKey.get(k);
+        if (!existing) {
+          byKey.set(k, b);
+          L.searchBooks.push(b);
+        } else {
+          if (!existing.cover_url && b.cover_url) existing.cover_url = b.cover_url;
+          if (!existing.intro && b.intro) existing.intro = b.intro;
+          if (!existing.latest_chapter && b.latest_chapter) existing.latest_chapter = b.latest_chapter;
+          const existSources = Array.isArray(existing.sources) ? existing.sources : [];
+          const seenPair = new Set(existSources.map((s) => (s.source_url || "") + "::" + (s.book_url || "")));
+          const newSources = Array.isArray(b.sources) ? b.sources : [];
+          newSources.forEach((s) => {
+            const pair = (s.source_url || "") + "::" + (s.book_url || "");
+            if (!seenPair.has(pair)) { seenPair.add(pair); existSources.push(s); }
+          });
+          existing.sources = existSources;
+          existing.source_count = Math.max(Number(existing.source_count || 1), existSources.length);
+        }
+      });
+      sortSearchBooksByRelevance(L.searchBooks, q);
+      return true;
+    };
     renderDiscoverPane();
     try {
       while (runToken === L.searchRunToken && L.discoverActive && !L.searchPaused) {
@@ -2091,63 +2189,78 @@
           aggregate: true,
           page: 1,
           source_offset: offset,
-          max_sources: isFirstBatch ? 28 : 80,
+          max_sources: isFirstBatch ? 40 : 100,
           max_workers: isFirstBatch ? 28 : 32,
-          timeout_sec: isFirstBatch ? 4.5 : 6.5,
-          per_source_timeout: isFirstBatch ? 3.0 : 3.5,
+          per_source_timeout: isFirstBatch ? 3.5 : 4.0,
         };
         if (L.searchGroup) payload.group = L.searchGroup;
-        const res = await apiPost("/api/legado/search", payload);
-        if (runToken !== L.searchRunToken || !L.discoverActive) break;
-        const batch = Array.isArray(res.books) ? res.books : [];
-        batch.forEach((b) => {
-          const k = normTitleKey(b.name) + "::" + normTitleKey(b.author);
-          const existing = byKey.get(k);
-          if (!existing) {
-            byKey.set(k, b);
-            L.searchBooks.push(b);
-          } else {
-            if (!existing.cover_url && b.cover_url) existing.cover_url = b.cover_url;
-            if (!existing.intro && b.intro) existing.intro = b.intro;
-            if (!existing.latest_chapter && b.latest_chapter) existing.latest_chapter = b.latest_chapter;
-            const existSources = Array.isArray(existing.sources) ? existing.sources : [];
-            const seenPair = new Set(existSources.map((s) => (s.source_url || "") + "::" + (s.book_url || "")));
-            const newSources = Array.isArray(b.sources) ? b.sources : [];
-            newSources.forEach((s) => {
-              const pair = (s.source_url || "") + "::" + (s.book_url || "");
-              if (!seenPair.has(pair)) { seenPair.add(pair); existSources.push(s); }
-            });
-            existing.sources = existSources;
-            existing.source_count = Math.max(Number(existing.source_count || 1), existSources.length);
+        const ac = new AbortController();
+        L.searchAbort = ac;
+        let batchDone = null;
+        let totalEnabled = L.searchMeta ? Number(L.searchMeta.total_enabled || 0) : 0;
+        let scannedInBatch = 0;
+        let hitsInBatch = 0;
+        await streamSseSearch(payload, (ev) => {
+          if (runToken !== L.searchRunToken || !L.discoverActive || L.searchPaused) return;
+          if (ev.type === "start") {
+            totalEnabled = Number(ev.total_enabled_sources || totalEnabled || 0);
+            L.searchMeta = {
+              scanned: scannedTotal,
+              hit_sources: hitTotal,
+              total_enabled: totalEnabled,
+              next_offset: Number(ev.next_offset || offset),
+              has_more: Boolean(ev.has_more_sources),
+            };
+            scheduleRender(true);
+          } else if (ev.type === "result") {
+            scannedInBatch = Number(ev.checked || scannedInBatch + 1);
+            if (ev.hit) hitsInBatch++;
+            const gotBooks = mergeBatchBooks(ev.books);
+            L.searchMeta = {
+              scanned: scannedTotal + scannedInBatch,
+              hit_sources: hitTotal + hitsInBatch,
+              total_enabled: totalEnabled || (scannedTotal + scannedInBatch),
+              next_offset: offset + scannedInBatch,
+              has_more: true,
+            };
+            scheduleRender(gotBooks);
+          } else if (ev.type === "done") {
+            if (Array.isArray(ev.fallback_books)) mergeBatchBooks(ev.fallback_books);
+            batchDone = ev;
           }
-        });
-        sortSearchBooksByRelevance(L.searchBooks, q);
-        const scannedNow = Number(res.scanned_sources || 0);
+        }, ac.signal);
+        if (L.searchAbort === ac) L.searchAbort = null;
+        if (runToken !== L.searchRunToken || !L.discoverActive || L.searchPaused) break;
+        const scannedNow = Number((batchDone && batchDone.scanned_sources) || scannedInBatch || 0);
         scannedTotal += scannedNow;
-        hitTotal += Number(res.hit_sources_count || 0);
-        const nextOff = Number(res.next_offset || (offset + scannedNow));
-        const hasMore = Boolean(res.has_more_sources) && scannedNow > 0 && nextOff > offset;
+        hitTotal += Number((batchDone && batchDone.hit_sources_count) != null ? batchDone.hit_sources_count : hitsInBatch);
+        const nextOff = Number((batchDone && batchDone.next_offset) || (offset + scannedNow));
+        const hasMore = Boolean(batchDone && batchDone.has_more_sources) && scannedNow > 0 && nextOff > offset;
         L.searchMeta = {
           scanned: scannedTotal,
           hit_sources: hitTotal,
-          total_enabled: Number(res.total_enabled_sources || scannedTotal),
+          total_enabled: Number((batchDone && batchDone.total_enabled_sources) || totalEnabled || scannedTotal),
           next_offset: nextOff,
           has_more: hasMore,
         };
         offset = nextOff;
-        renderDiscoverPane();
+        scheduleRender(true);
         if (!hasMore) break;
       }
       if (runToken === L.searchRunToken && !L.searchBooks.length && !L.searchPaused) {
         showToast("已扫完书源，未搜到匹配结果，可尝试换个关键词或检查书源", 3200);
       }
     } catch (err) {
-      if (runToken === L.searchRunToken) {
+      if (err && err.name === "AbortError") {
+        // user stopped or re-searched
+      } else if (runToken === L.searchRunToken) {
         if (!L.searchBooks.length) L.searchBooks = [];
         showToast("搜书失败：" + err.message, 3400);
       }
     } finally {
+      if (renderTimer) { clearTimeout(renderTimer); renderTimer = null; }
       if (runToken === L.searchRunToken) {
+        L.searchAbort = null;
         L.searching = false;
         renderDiscoverPane();
       }
@@ -2292,7 +2405,7 @@
             h("button", {
               cls: "legado-btn-sm danger",
               type: "button",
-              on: { click: () => { L.searchPaused = true; L.searchRunToken++; L.searching = false; renderDiscoverPane(); } },
+              on: { click: () => { pauseBackgroundSearch(); renderDiscoverPane(); } },
             }, "⏹ 停止")
           )
         ));
@@ -2308,7 +2421,7 @@
           ? h("button", {
               cls: "legado-btn-sm danger",
               type: "button",
-              on: { click: () => { L.searchPaused = true; L.searchRunToken++; L.searching = false; renderDiscoverPane(); } },
+              on: { click: () => { pauseBackgroundSearch(); renderDiscoverPane(); } },
             }, "⏹ 停止加载")
           : (meta.has_more ? h("button", {
               cls: "legado-btn-sm primary",
@@ -3251,7 +3364,9 @@
         return true;
       };
 
+      let swAbort = null;
       const runSearch = async () => {
+        if (swAbort) { try { swAbort.abort(); } catch (_) {} swAbort = null; }
         const myToken = ++swToken;
         const kw = qInp.value.trim() || bk.name;
         const targetKey = normTitleKey(kw);
@@ -3262,31 +3377,54 @@
         let scanned = 0;
         let totalEnabled = 0;
         let matchCount = 0;
-        statusEl.textContent = "⏳ 正在自动扫描全部启用书源（仅显示与「" + kw + "」完全同名）…";
+        statusEl.textContent = "⏳ 正在流式扫描全部启用书源（仅显示与「" + kw + "」完全同名）…";
         try {
           while (myToken === swToken && isSheetAlive()) {
-            const res = await apiPost("/api/legado/search", {
+            const ac = new AbortController();
+            swAbort = ac;
+            let batchDone = null;
+            let checkedInBatch = 0;
+            await streamSseSearch({
               keyword: kw,
               exact_name: kw,
               exact_author: bk.author || "",
               aggregate: false,
               page: 1,
               source_offset: offset,
-              max_sources: 80,
-            });
+              max_sources: 120,
+              max_workers: 32,
+              per_source_timeout: 4.0,
+            }, (ev) => {
+              if (myToken !== swToken || !isSheetAlive()) return;
+              if (ev.type === "start") {
+                totalEnabled = Number(ev.total_enabled_sources || totalEnabled || 0);
+              } else if (ev.type === "result") {
+                checkedInBatch = Number(ev.checked || checkedInBatch + 1);
+                const rawItems = Array.isArray(ev.books) ? ev.books : [];
+                rawItems.forEach((cand) => {
+                  if (appendCandidate(cand, targetKey, seenKeys)) matchCount++;
+                });
+                const curScanned = scanned + checkedInBatch;
+                statusEl.textContent = "⏳ 流式扫描中：已扫 " + curScanned + "/" + (totalEnabled || curScanned) + " 源 · 找到 " + matchCount + " 个同名源（可随时直接切换）…";
+              } else if (ev.type === "done") {
+                if (Array.isArray(ev.fallback_books)) {
+                  ev.fallback_books.forEach((cand) => {
+                    if (appendCandidate(cand, targetKey, seenKeys)) matchCount++;
+                  });
+                }
+                batchDone = ev;
+              }
+            }, ac.signal);
+            if (swAbort === ac) swAbort = null;
             if (myToken !== swToken || !isSheetAlive()) break;
-            const rawItems = Array.isArray(res.books) ? res.books : [];
-            rawItems.forEach((cand) => {
-              if (appendCandidate(cand, targetKey, seenKeys)) matchCount++;
-            });
-            const scannedNow = Number(res.scanned_sources || 0);
+            const scannedNow = Number((batchDone && batchDone.scanned_sources) || checkedInBatch || 0);
             scanned += scannedNow;
-            totalEnabled = Number(res.total_enabled_sources || scanned);
-            const nextOff = Number(res.next_offset || (offset + scannedNow));
-            const hasMore = Boolean(res.has_more_sources) && scannedNow > 0 && nextOff > offset;
+            totalEnabled = Number((batchDone && batchDone.total_enabled_sources) || totalEnabled || scanned);
+            const nextOff = Number((batchDone && batchDone.next_offset) || (offset + scannedNow));
+            const hasMore = Boolean(batchDone && batchDone.has_more_sources) && scannedNow > 0 && nextOff > offset;
             offset = nextOff;
             if (hasMore) {
-              statusEl.textContent = "⏳ 自动扫描中：已扫 " + scanned + "/" + totalEnabled + " 个启用源 · 找到 " + matchCount + " 个完全同名源（可随时直接切换）…";
+              statusEl.textContent = "⏳ 流式扫描中：已扫 " + scanned + "/" + totalEnabled + " 个启用源 · 找到 " + matchCount + " 个完全同名源（可随时直接切换）…";
             } else {
               statusEl.textContent = matchCount
                 ? ("✓ 已扫完全部 " + totalEnabled + " 个启用源 · 共找到 " + matchCount + " 个完全同名书源：")
@@ -3295,16 +3433,22 @@
             }
           }
         } catch (err) {
-          if (myToken === swToken && isSheetAlive()) {
+          if (err && err.name === "AbortError") {
+            // user stopped or closed sheet
+          } else if (myToken === swToken && isSheetAlive()) {
             statusEl.textContent = "搜源中断（已扫 " + scanned + " 源，找到 " + matchCount + " 个同名源）：" + err.message;
           }
         } finally {
-          if (myToken === swToken) stopBtn.classList.add("hidden");
+          if (myToken === swToken) {
+            swAbort = null;
+            stopBtn.classList.add("hidden");
+          }
         }
       };
 
       stopBtn.addEventListener("click", () => {
         swToken++;
+        if (swAbort) { try { swAbort.abort(); } catch (_) {} swAbort = null; }
         stopBtn.classList.add("hidden");
         statusEl.textContent = "已手动停止扫描（共显示 " + list.children.length + " 个完全同名源，可点击「重搜」重新全库扫描）。";
       });

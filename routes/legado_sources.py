@@ -32,6 +32,36 @@ def _strip_bom(text: str) -> str:
     return text.lstrip("\ufeff") if text else ""
 
 
+IMPORT_FETCH_TIMEOUT_SEC = 30.0
+
+
+def _unwrap_legado_deeplink(url: str) -> str:
+    """Strip legado:// / yuedu:// import deep-link shells and return the real http(s) URL.
+
+    e.g. legado://import/bookSource?src=https%3A%2F%2Fx.com%2Fa.json -> https://x.com/a.json
+    """
+    s = str(url or "").strip().strip('"').strip("'")
+    for _ in range(3):
+        low = s.lower()
+        if not (low.startswith("legado://") or low.startswith("yuedu://")):
+            break
+        try:
+            parsed_dl = urllib.parse.urlsplit(s)
+            qs = urllib.parse.parse_qs(parsed_dl.query, keep_blank_values=False)
+        except Exception:
+            break
+        src_vals = qs.get("src") or qs.get("url") or []
+        if not src_vals:
+            m = re.search(r"[?&](?:src|url)=([^&#]+)", s, flags=re.I)
+            src_vals = [urllib.parse.unquote(m.group(1))] if m else []
+        if not src_vals:
+            break
+        s = str(src_vals[0]).strip()
+    if "%3a%2f%2f" in s.lower()[:16]:
+        s = urllib.parse.unquote(s)
+    return s
+
+
 def _get_db(store: Any) -> ReaderDB:
     """Return the ReaderDB instance and perform idempotent first-time setup."""
     root = getattr(store, "root", None)
@@ -637,9 +667,16 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                     return _send_json(handler, {"ok": False, "error": f"invalid JSON: {exc}"}, status=400)
             raw_sources = [parsed_json] if isinstance(parsed_json, dict) else (parsed_json if isinstance(parsed_json, list) else [])
         elif body.get("url"):
-            url = str(body["url"]).strip()
+            url = _unwrap_legado_deeplink(str(body["url"]))
+            if not re.match(r"^https?://", url, flags=re.I):
+                return _send_json(handler, {"ok": False, "error": f"无法识别的书源链接：{url[:120]}"}, status=400)
             try:
-                resp = fetch_url(AnalyzeUrl(url))
+                resp = fetch_url(
+                    AnalyzeUrl(url),
+                    timeout=IMPORT_FETCH_TIMEOUT_SEC,
+                    max_bytes=MAX_IMPORT_TEXT_BYTES,
+                    max_decompressed_bytes=MAX_IMPORT_TEXT_BYTES,
+                )
                 text = _strip_bom(resp.text if hasattr(resp, "text") else str(resp))
                 if len(text.encode("utf-8", errors="ignore")) > MAX_IMPORT_TEXT_BYTES:
                     return _send_json(
@@ -1131,6 +1168,206 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                 "items": items,
             },
         )
+
+    if path == "/api/legado/search_stream":
+        from concurrent.futures import ThreadPoolExecutor, as_completed
+
+        keyword = str(body.get("keyword") or "").strip()
+        if not keyword:
+            return _send_json(handler, {"ok": False, "error": "missing keyword"}, status=400)
+        page = max(1, _parse_int(body.get("page"), 1))
+        max_workers = max(1, min(40, _parse_int(body.get("max_workers"), 28)))
+        per_source_timeout = max(2.0, min(15.0, _parse_float(body.get("per_source_timeout"), 4.0)))
+        max_sources = max(1, min(500, _parse_int(body.get("max_sources"), 120)))
+        source_offset = max(0, _parse_int(body.get("source_offset"), 0))
+        group_filter = str(body.get("group") or "").strip()
+        exact_name = str(body.get("exact_name") or "").strip()
+        exact_author = str(body.get("exact_author") or "").strip()
+        aggregate = _parse_bool(body.get("aggregate"), True)
+
+        db = _get_db(store)
+        urls = _collect_source_urls(body)
+        target_rows: list[dict[str, Any]] = []
+        total_enabled_sources = 0
+        if urls:
+            for u in urls:
+                r = _get_source_row(db, u)
+                if r is not None:
+                    target_rows.append(r)
+            total_enabled_sources = len(target_rows)
+        else:
+            where = "deleted_at IS NULL AND enabled = 1 AND raw_json LIKE '%\"searchUrl\"%'"
+            q_params: list[Any] = []
+            if group_filter:
+                where += " AND source_group LIKE ?"
+                q_params.append(f"%{group_filter}%")
+            elif not _parse_bool(body.get("include_non_novel"), False):
+                where += (
+                    " AND COALESCE(book_source_type, 0) = 0"
+                    " AND COALESCE(source_group, '') NOT LIKE '%漫画%'"
+                    " AND COALESCE(source_group, '') NOT LIKE '%影视%'"
+                    " AND COALESCE(source_group, '') NOT LIKE '%游戏%'"
+                    " AND COALESCE(source_group, '') NOT LIKE '%听书%'"
+                    " AND COALESCE(source_group, '') NOT LIKE '%特殊%'"
+                    " AND COALESCE(source_name, '') NOT LIKE '%词典%'"
+                    " AND COALESCE(source_name, '') NOT LIKE '%百度知道%'"
+                    " AND COALESCE(source_name, '') NOT LIKE '%百度图片%'"
+                )
+            cnt_row = db.execute(f"SELECT COUNT(*) AS cnt FROM book_sources WHERE {where}", tuple(q_params)).fetchone()
+            total_enabled_sources = int(cnt_row["cnt"] if cnt_row else 0)
+            rows = db.execute(
+                f"""
+                SELECT * FROM book_sources
+                WHERE {where}
+                ORDER BY weight DESC,
+                         CASE health_level WHEN 'green' THEN 0 WHEN 'yellow' THEN 1 ELSE 2 END ASC,
+                         custom_order ASC,
+                         source_name ASC
+                LIMIT ? OFFSET ?
+                """,
+                tuple(q_params + [max_sources, source_offset]),
+            ).fetchall()
+            target_rows = [_row_to_dict(r) for r in rows]
+
+        sources_objs = [_row_to_source_obj(r) for r in target_rows]
+        exact_key = _norm_exact_title(exact_name)
+        exact_author_key = _norm_exact_title(exact_author)
+        next_offset = source_offset + len(target_rows)
+        has_more = (not urls) and (next_offset < total_enabled_sources)
+
+        handler.send_response(200)
+        handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        handler.send_header("Cache-Control", "no-cache, no-transform")
+        handler.send_header("Connection", "close")
+        handler.send_header("X-Accel-Buffering", "no")
+        handler.end_headers()
+
+        def _sse_send(payload: dict[str, Any]) -> bool:
+            try:
+                raw = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+                handler.wfile.write(raw)
+                handler.wfile.flush()
+                return True
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                return False
+
+        if not _sse_send({
+            "type": "start",
+            "keyword": keyword,
+            "total": len(sources_objs),
+            "scanned_sources": len(target_rows),
+            "total_enabled_sources": total_enabled_sources,
+            "next_offset": next_offset,
+            "has_more_sources": has_more,
+        }):
+            return True
+
+        engine = LegadoEngine(db=db)
+        cancel_event = threading.Event()
+        hit_urls: list[str] = []
+        err_urls: list[str] = []
+        checked = 0
+        stopped = False
+
+        def _run_one(src: dict[str, Any]) -> list[dict[str, Any]]:
+            if cancel_event.is_set():
+                return []
+            try:
+                return engine.search_books(src, keyword, page=page, timeout=per_source_timeout)
+            except TypeError:
+                return engine.search_books(src, keyword)
+
+        if sources_objs:
+            workers = max(1, min(max_workers, len(sources_objs)))
+            pool = ThreadPoolExecutor(max_workers=workers)
+            try:
+                fmap = {pool.submit(_run_one, src): src for src in sources_objs}
+                for fut in as_completed(fmap):
+                    if cancel_event.is_set():
+                        stopped = True
+                        break
+                    src = fmap[fut]
+                    s_url = str(src.get("bookSourceUrl") or "")
+                    s_name = str(src.get("bookSourceName") or s_url)
+                    checked += 1
+                    err_msg = ""
+                    res_list: list[dict[str, Any]] = []
+                    try:
+                        raw_res = fut.result(timeout=0.5)
+                        if isinstance(raw_res, list):
+                            res_list = [it for it in raw_res if isinstance(it, dict)]
+                    except Exception as exc:
+                        err_msg = str(exc)[:180]
+                        if s_url:
+                            err_urls.append(s_url)
+
+                    if exact_key and res_list:
+                        res_list = [it for it in res_list if _norm_exact_title(it.get("name") or it.get("title")) == exact_key]
+                        if exact_author_key:
+                            res_list.sort(
+                                key=lambda it: (
+                                    0 if _norm_exact_title(it.get("author")) == exact_author_key else 1,
+                                    0 if str(it.get("latest_chapter") or it.get("latestChapter") or "").strip() else 1,
+                                )
+                            )
+
+                    if res_list and s_url:
+                        hit_urls.append(s_url)
+                    out_books = (_aggregate_search_results(res_list, keyword=keyword) if aggregate else _flatten_search_results(res_list)) if res_list else []
+                    ok_write = _sse_send({
+                        "type": "result",
+                        "source_url": s_url,
+                        "source_name": s_name,
+                        "checked": checked,
+                        "total": len(sources_objs),
+                        "hit": bool(out_books),
+                        "books": out_books,
+                        "error": err_msg,
+                    })
+                    if not ok_write:
+                        stopped = True
+                        cancel_event.set()
+                        break
+                if stopped:
+                    for f in fmap:
+                        if not f.done():
+                            f.cancel()
+            finally:
+                cancel_event.set()
+                pool.shutdown(wait=False, cancel_futures=True)
+
+        hit_uniq = list(dict.fromkeys(hit_urls))
+        err_uniq = list(dict.fromkeys(u for u in err_urls if u and u not in hit_uniq))
+        if hit_uniq or err_uniq:
+            try:
+                ts = now_ms()
+                with db.transaction() as conn:
+                    for u in hit_uniq:
+                        conn.execute(
+                            "UPDATE book_sources SET weight = MIN(200, MAX(weight, 100) + 10), updated_at = ? WHERE source_url = ?",
+                            (ts, u),
+                        )
+                    for u in err_uniq:
+                        conn.execute(
+                            "UPDATE book_sources SET weight = MAX(-50, weight - 5), updated_at = ? WHERE source_url = ?",
+                            (ts, u),
+                        )
+            except Exception:
+                pass
+
+        if not stopped:
+            _sse_send({
+                "type": "done",
+                "keyword": keyword,
+                "checked_sources": checked,
+                "scanned_sources": len(target_rows),
+                "hit_sources_count": len(hit_uniq),
+                "total_enabled_sources": total_enabled_sources,
+                "next_offset": next_offset,
+                "has_more_sources": has_more,
+                "stopped": False,
+            })
+        return True
 
     if path == "/api/legado/search":
         keyword = str(body.get("keyword") or "").strip()

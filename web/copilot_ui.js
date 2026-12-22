@@ -74,10 +74,51 @@ function toggleCopilotDrawer(forceState = null) {
   }
 }
 
+const COPILOT_HISTORY_KEY = "agy_tavern_copilot_history_v1";
+const COPILOT_MAX_PERSIST = 40;
+
+function _saveCopilotHistory() {
+  try {
+    const clean = COPILOT_HISTORY
+      .filter(m => m && !m.streaming && (m.content || (m.tools && m.tools.length)))
+      .slice(-COPILOT_MAX_PERSIST)
+      .map(m => ({
+        role: m.role === "user" ? "user" : "assistant",
+        content: String(m.content || ""),
+        thinking: m.thinking ? String(m.thinking).slice(0, 4000) : "",
+        tools: Array.isArray(m.tools) ? m.tools.slice(0, 30) : [],
+        attachments: Array.isArray(m.attachments)
+          ? m.attachments.map(a => ({ kind: a.kind, name: a.name, mime: a.mime, size: a.size }))
+          : [],
+      }));
+    localStorage.setItem(COPILOT_HISTORY_KEY, JSON.stringify(clean));
+  } catch (_) {
+    // ignore quota errors
+  }
+}
+
+function _loadCopilotHistory() {
+  try {
+    const raw = localStorage.getItem(COPILOT_HISTORY_KEY);
+    if (!raw) return;
+    const arr = JSON.parse(raw);
+    if (Array.isArray(arr)) {
+      COPILOT_HISTORY = arr
+        .filter(m => m && typeof m === "object" && (m.role === "user" || m.role === "assistant"))
+        .slice(-COPILOT_MAX_PERSIST);
+    }
+  } catch (_) {
+    // ignore corrupt storage
+  }
+}
+
+_loadCopilotHistory();
+
 function clearCopilotChat() {
   if (COPILOT_STREAMING) return;
   COPILOT_HISTORY = [];
   COPILOT_ATTACHMENTS = [];
+  try { localStorage.removeItem(COPILOT_HISTORY_KEY); } catch (_) {}
   _renderCopilotAttachBar();
   renderCopilotMessages();
 }
@@ -474,6 +515,7 @@ async function sendCopilotMessage() {
     }
     COPILOT_STREAMING = false;
     COPILOT_ABORT = null;
+    _saveCopilotHistory();
     _updateCopilotControls();
     renderCopilotMessages();
     if (window.MascotPetUI) window.MascotPetUI.cheer(didMutate ? "✨ 酒馆操作已完成！" : "✨ 回复好啦~");
@@ -499,6 +541,7 @@ async function sendCopilotMessage() {
     }
     COPILOT_STREAMING = false;
     COPILOT_ABORT = null;
+    _saveCopilotHistory();
     if (window.MascotPetUI) window.MascotPetUI.setBusy(false);
     _updateCopilotControls();
     renderCopilotMessages();

@@ -1802,6 +1802,7 @@ class TavernStore:
                 "api_content": n.get("api_content") or _effective_text(n),
             }
             for n in sliced_chain
+            if not n.get("archived_dossier_id")
         ]
 
         entities = self._normalize_entities_map(session.get("entities"))

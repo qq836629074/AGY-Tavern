@@ -1417,8 +1417,8 @@ def archive_early_floors_to_dossier(
             cur = nodes[cur].get("parent")
         chain.reverse()
 
-        keep_n = max(6, _safe_int(keep_recent, 40) or 40)
-        if len(chain) <= keep_n + 2:
+        keep_n = max(1, _safe_int(keep_recent, 40) or 40)
+        if keep_n >= len(chain):
             raise ValueError(f"当前分支共 {len(chain)} 楼，保留最近 {keep_n} 楼后暂无需要归档的早期楼层")
 
         candidates = [n for n in chain[:-keep_n] if not n.get("archived_dossier_id") and _safe_int(n.get("floor"), 0) > 0]

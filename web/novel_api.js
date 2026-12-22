@@ -214,11 +214,12 @@ async function archiveEarlyFloorsDossier() {
   const total = (sess.messages || []).length;
   const keepDefault = total > 80 ? 40 : 24;
   const rawKeep = prompt(
-    `🗜️ 压缩旧剧情（当前会话共 ${total} 楼）\n将旧对话提炼进长期记忆以省 Token，不删除原记录。\n\n请输入希望在下方保持直显的最近楼层数（点「取消」不会做任何改动）：`,
+    `🗜️ 压缩旧剧情（当前会话共 ${total} 楼）\n将旧对话提炼进长期记忆以省 Token，不删除原记录。\n\n请输入希望在下方保持直显的最近楼层数（最少可填 1，建议保留 6 楼以上保证文风连贯；点「取消」不会做任何改动）：`,
     String(keepDefault)
   );
   if (rawKeep === null) return;
-  const keepRecent = Math.max(6, Number(rawKeep) || keepDefault);
+  const parsedKeep = Number(rawKeep);
+  const keepRecent = Number.isFinite(parsedKeep) && parsedKeep >= 1 ? Math.floor(parsedKeep) : keepDefault;
   try {
     const res = await api("/api/session/archive_dossier", {
       session_id: sess.id,

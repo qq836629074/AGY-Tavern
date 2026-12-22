@@ -1002,23 +1002,28 @@ function renderStage(opts = {}) {
     STAGE_SHOW_ALL_FLOORS = false;
   }
   const WINDOW_SIZE = 40;
-  const hiddenCount = (!STAGE_SHOW_ALL_FLOORS && allMsgs.length > WINDOW_SIZE + 5)
-    ? (allMsgs.length - WINDOW_SIZE)
-    : 0;
+  let lastArchivedIdx = -1;
+  for (let i = 0; i < allMsgs.length; i++) {
+    if (allMsgs[i] && allMsgs[i].archived_dossier_id) lastArchivedIdx = i;
+  }
+  const winHidden = allMsgs.length > WINDOW_SIZE + 5 ? (allMsgs.length - WINDOW_SIZE) : 0;
+  const archHidden = lastArchivedIdx >= 0 ? (lastArchivedIdx + 1) : 0;
+  const hiddenCount = !STAGE_SHOW_ALL_FLOORS ? Math.max(winHidden, archHidden) : 0;
   const msgs = hiddenCount > 0 ? allMsgs.slice(hiddenCount) : allMsgs;
   const dossiers = Array.isArray(sess.archived_dossiers) ? sess.archived_dossiers : [];
   const archivedCount = allMsgs.filter(m => Boolean(m.archived_dossier_id)).length;
-  const dossierBtnHtml = allMsgs.length > 26
+  const dossierBtnHtml = allMsgs.length > 2
     ? `<button class="btn sm" title="将旧对话提炼进长期记忆以省 Token，不删除原记录" onclick="if(typeof archiveEarlyFloorsDossier==='function') archiveEarlyFloorsDossier()">🗜️ 压缩旧剧情${dossiers.length ? `（已压 ${dossiers.length} 卷）` : ""}</button>`
     : "";
+  const canToggleExpand = allMsgs.length > WINDOW_SIZE + 5 || archivedCount > 0;
   const expandBar = hiddenCount > 0
     ? `<div style="display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-        <button class="btn sm" onclick="STAGE_SHOW_ALL_FLOORS=true;renderStage({preserveScroll:true});">📜 展开更早的 ${hiddenCount} 楼剧情（共 ${allMsgs.length} 楼${archivedCount ? ` · 含 ${archivedCount} 楼已归卷宗` : ""}）</button>
+        <button class="btn sm" onclick="STAGE_SHOW_ALL_FLOORS=true;renderStage({preserveScroll:true});">📜 展开更早的 ${hiddenCount} 楼剧情（共 ${allMsgs.length} 楼${archivedCount ? ` · 含 ${archivedCount} 楼已压缩` : ""}）</button>
         ${dossierBtnHtml}
       </div>`
-    : ((STAGE_SHOW_ALL_FLOORS && allMsgs.length > WINDOW_SIZE + 5) || dossierBtnHtml
+    : ((STAGE_SHOW_ALL_FLOORS && canToggleExpand) || dossierBtnHtml
       ? `<div style="display:flex;justify-content:center;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
-          ${STAGE_SHOW_ALL_FLOORS && allMsgs.length > WINDOW_SIZE + 5 ? `<button class="btn sm" onclick="STAGE_SHOW_ALL_FLOORS=false;renderStage({preserveScroll:true});">🔼 折叠早期楼层（仅显示最近 ${WINDOW_SIZE} 楼以提速）</button>` : ""}
+          ${STAGE_SHOW_ALL_FLOORS && canToggleExpand ? `<button class="btn sm" onclick="STAGE_SHOW_ALL_FLOORS=false;renderStage({preserveScroll:true});">🔼 折叠早期楼层${archivedCount ? `（隐藏已压缩的 ${archivedCount} 楼）` : `（仅显示最近 ${WINDOW_SIZE} 楼以提速）`}</button>` : ""}
           ${dossierBtnHtml}
         </div>`
       : "");
@@ -1143,6 +1148,7 @@ function renderStage(opts = {}) {
                 ${avatarHtml}
                 <span class="msg-speaker-name" title="${esc(m.speaker)}">${esc(m.speaker)}</span>
                 <span class="tag" style="flex-shrink:0;white-space:nowrap;">F${m.floor}</span>
+                ${m.archived_dossier_id ? `<span class="tag" style="flex-shrink:0;white-space:nowrap;font-size:10.5px;opacity:0.75;" title="已压缩进长期记忆（${esc(String(m.archived_dossier_id))}），不再重复发给 AI">已压缩</span>` : ""}
                 ${summaryBadge}
               </div>
               <div class="msg-actions">
