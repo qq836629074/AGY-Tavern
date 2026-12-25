@@ -392,12 +392,18 @@ def recall_older_floors(
     max_chars_per_hit: int = 600,
     entities: dict[str, dict[str, Any]] | None = None,
     raw_facts: list[Any] | None = None,
+    exclude_floors: set[int] | None = None,
 ) -> list[dict[str, Any]]:
     """Retrieve the top-K most relevant historical floors outside the recent window (alias-aware)."""
-    if not query_text or len(chain) <= exclude_recent:
+    if not query_text:
         return []
 
-    older_nodes = chain[:-exclude_recent] if exclude_recent > 0 else list(chain)
+    if exclude_floors is not None:
+        older_nodes = [n for n in chain if int(n.get("floor", -1)) not in exclude_floors]
+    else:
+        if len(chain) <= exclude_recent:
+            return []
+        older_nodes = chain[:-exclude_recent] if exclude_recent > 0 else list(chain)
     if not older_nodes:
         return []
 

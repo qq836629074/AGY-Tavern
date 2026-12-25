@@ -41,10 +41,29 @@ class TavernService : Service() {
                 lastError = null
                 val writableDir = File(filesDir, "agy_tavern_home").apply { mkdirs() }
 
-                // 1) Always extract fresh web/ static UI assets from APK
-                copyAssetTree(assets, "agy_tavern/web", File(writableDir, "web"), overwrite = true)
-                // 2) Seed default data/ files ONLY if missing (never overwrite user saves/configs!)
-                copyAssetTree(assets, "agy_tavern/data", File(writableDir, "data"), overwrite = false)
+                // 1) Always extract fresh web/ static UI assets from APK.
+                //    On version / lastUpdateTime change, wipe old web/ first so removed/renamed files never linger.
+                val webDir = File(writableDir, "web")
+                val stamp = currentBuildStamp()
+                val stampFile = File(writableDir, ".web_build_stamp")
+                val oldStamp = try { if (stampFile.exists()) stampFile.readText().trim() else "" } catch (_: Exception) { "" }
+                if (stamp.isNotEmpty() && stamp != oldStamp) {
+                    try { webDir.deleteRecursively() } catch (_: Exception) {}
+                }
+                copyAssetTree(assets, "agy_tavern/web", webDir, overwrite = true)
+                if (stamp.isNotEmpty() && stamp != oldStamp) {
+                    try { stampFile.writeText(stamp) } catch (_: Exception) {}
+                }
+                // 2) Seed default data/ files ONLY if missing (never overwrite user saves/configs or resurrect deleted builtins!)
+                val deletedBuiltins = loadDeletedBuiltins(writableDir)
+                copyAssetTree(
+                    assets,
+                    "agy_tavern/data",
+                    File(writableDir, "data"),
+                    overwrite = false,
+                    skipRelPaths = deletedBuiltins,
+                    currentRel = "data",
+                )
 
                 if (!Python.isStarted()) {
                     Python.start(AndroidPlatform(this))
@@ -78,10 +97,54 @@ class TavernService : Service() {
         return START_STICKY
     }
 
-    private fun copyAssetTree(am: AssetManager, assetPath: String, dest: File, overwrite: Boolean) {
+    @Suppress("DEPRECATION")
+    private fun currentBuildStamp(): String {
+        return try {
+            val pi = packageManager.getPackageInfo(packageName, 0)
+            val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else pi.versionCode.toLong()
+            "${pi.versionName}|$code|${pi.lastUpdateTime}"
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun loadDeletedBuiltins(writableDir: File): Set<String> {
+        val f = File(writableDir, "data/deleted_builtins.json")
+        if (!f.exists()) return emptySet()
+        return try {
+            val raw = f.readText(Charsets.UTF_8).trimStart('\uFEFF').trim()
+            if (raw.isEmpty()) return emptySet()
+            val arr = if (raw.startsWith("[")) {
+                org.json.JSONArray(raw)
+            } else {
+                org.json.JSONObject(raw).optJSONArray("paths") ?: org.json.JSONArray()
+            }
+            val out = mutableSetOf<String>()
+            for (i in 0 until arr.length()) {
+                val p = arr.optString(i, "").replace('\\', '/').trim().trimStart('/')
+                if (p.isNotEmpty() && !p.contains("..")) {
+                    out.add(p)
+                }
+            }
+            out
+        } catch (_: Exception) {
+            emptySet()
+        }
+    }
+
+    private fun copyAssetTree(
+        am: AssetManager,
+        assetPath: String,
+        dest: File,
+        overwrite: Boolean,
+        skipRelPaths: Set<String> = emptySet(),
+        currentRel: String = "",
+    ) {
         val children = am.list(assetPath) ?: emptyArray()
         if (children.isEmpty()) {
             // Leaf file
+            val normRel = currentRel.replace('\\', '/').trimStart('/')
+            if (normRel.isNotEmpty() && normRel in skipRelPaths) return
             if (!overwrite && dest.exists()) return
             dest.parentFile?.mkdirs()
             am.open(assetPath).use { inp ->
@@ -92,7 +155,8 @@ class TavernService : Service() {
         } else {
             dest.mkdirs()
             for (child in children) {
-                copyAssetTree(am, "$assetPath/$child", File(dest, child), overwrite)
+                val childRel = if (currentRel.isEmpty()) child else "$currentRel/$child"
+                copyAssetTree(am, "$assetPath/$child", File(dest, child), overwrite, skipRelPaths, childRel)
             }
         }
     }

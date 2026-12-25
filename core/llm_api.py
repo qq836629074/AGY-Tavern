@@ -855,7 +855,12 @@ def build_chat_messages(
             sys_parts.append("\n".join(cl_lines))
 
     if enable_meta_sync:
+        from .codex_schema import format_custom_sections_prompt_hint
+
         sys_parts.append(META_SYNC_INSTRUCTION)
+        cs_hint = format_custom_sections_prompt_hint(prep.get("codex_template"))
+        if cs_hint:
+            sys_parts.append(cs_hint)
 
     system_prompt = "\n\n".join(p for p in sys_parts if p and p.strip())
 
@@ -1559,7 +1564,7 @@ def _build_stream_request(
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         if is_trial:
-            headers["X-AGY-Client"] = "AGY-Tavern/0.8.0"
+            headers["X-AGY-Client"] = "AGY-Tavern/0.8.1"
         base_low = base.lower()
         model_low = model.lower()
         is_glm = ("bigmodel.cn" in base_low) or ("z.ai" in base_low) or model_low.startswith("glm-")
@@ -2103,6 +2108,8 @@ def build_prompt_inspection(
         "guided_instruction": str(guided_instruction or "").strip(),
         "system_preview": sys_txt[:600],
         "tail_preview": tail_msg[:1200],
+        "system_full": sys_txt[:500000],
+        "tail_full": tail_msg[:500000],
     }
 
 
@@ -2559,7 +2566,7 @@ def fetch_available_models(profile: dict[str, Any]) -> list[str]:
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
         if is_community_trial_profile(profile):
-            headers["X-AGY-Client"] = "AGY-Tavern/0.8.0"
+            headers["X-AGY-Client"] = "AGY-Tavern/0.8.1"
 
     req = urllib.request.Request(url, headers=headers, method="GET")
     try:
@@ -2775,6 +2782,11 @@ def extract_turn_meta_structured(
         "- act_next: 布尔值，仅当当前幕核心通关/转折条件已明确达成时为 true，否则 false\n"
         "- clock_delta: 整数，世界时钟推进增量（无则省略）"
     )
+    from .codex_schema import format_custom_sections_prompt_hint
+
+    cs_ext_hint = format_custom_sections_prompt_hint(prep.get("codex_template"))
+    if cs_ext_hint:
+        sys_p += "\n- " + cs_ext_hint
 
     if len(reply_txt) > 4200:
         reply_excerpt = reply_txt[:2200] + "\n……（中段省略）……\n" + reply_txt[-1800:]

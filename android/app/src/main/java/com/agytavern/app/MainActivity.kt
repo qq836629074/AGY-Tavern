@@ -98,6 +98,8 @@ class MainActivity : AppCompatActivity() {
     private var nativeTts: TextToSpeech? = null
     @Volatile private var nativeTtsReady: Boolean = false
     @Volatile private var nativeTtsInitStarted: Boolean = false
+    @Volatile private var nativeTtsInitFailed: Boolean = false
+    @Volatile private var readerOrientationMode: String = "auto"
 
     companion object {
         private const val MIN_SPLASH_DISPLAY_MS = 650L
@@ -118,9 +120,47 @@ class MainActivity : AppCompatActivity() {
             (k.startsWith("agy_reader_") || k.startsWith("agy_tavern_") || k.startsWith("agy_m_"))
     }
 
+    @Suppress("DEPRECATION")
+    private fun currentAppBuildStamp(): String {
+        return try {
+            val pi = packageManager.getPackageInfo(packageName, 0)
+            val code = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) pi.longVersionCode else pi.versionCode.toLong()
+            "${pi.versionName}|$code|${pi.lastUpdateTime}"
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    /** Overlay-install guard: version/lastUpdateTime changed -> drop stale WebView HTTP cache once. */
+    private fun clearWebCacheIfAppUpdated(wv: WebView) {
+        val stamp = currentAppBuildStamp()
+        if (stamp.isEmpty()) return
+        val prefs = companionPrefs()
+        if (prefs.getString("web_cache_build_stamp", "") == stamp) return
+        try {
+            wv.clearCache(true)
+        } catch (_: Exception) {
+        }
+        prefs.edit().putString("web_cache_build_stamp", stamp).apply()
+    }
+
+    private fun resetNativeTts() {
+        try {
+            nativeTts?.stop()
+            nativeTts?.shutdown()
+        } catch (_: Exception) {
+        }
+        nativeTts = null
+        nativeTtsReady = false
+        nativeTtsInitFailed = false
+        nativeTtsInitStarted = false
+        ensureNativeTtsInitialized()
+    }
+
     private fun ensureNativeTtsInitialized() {
         if (nativeTtsInitStarted) return
         nativeTtsInitStarted = true
+        nativeTtsInitFailed = false
         try {
             nativeTts = TextToSpeech(applicationContext) { status ->
                 if (status == TextToSpeech.SUCCESS) {
@@ -147,12 +187,27 @@ class MainActivity : AppCompatActivity() {
                         }
                     })
                     nativeTtsReady = true
+                    dispatchNativeTtsEvent("ready", "", "")
                 } else {
                     nativeTtsReady = false
+                    nativeTtsInitFailed = true
+                    dispatchNativeTtsEvent("init_failed", "", "系统未安装或未启用文字转语音引擎（错误码 $status）")
                 }
             }
         } catch (_: Throwable) {
             nativeTtsReady = false
+            nativeTtsInitFailed = true
+        }
+    }
+
+    private fun applyReaderOrientation(mode: String) {
+        val m = mode.trim().lowercase(Locale.ROOT)
+        readerOrientationMode = if (m == "portrait" || m == "landscape") m else "auto"
+        if (isVnFullscreen) return
+        requestedOrientation = when (readerOrientationMode) {
+            "portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+            "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
     }
 
@@ -309,6 +364,7 @@ class MainActivity : AppCompatActivity() {
                 loadWithOverviewMode = true
             }
             addJavascriptInterface(AndroidBridge(), "AgyAndroid")
+            clearWebCacheIfAppUpdated(this)
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
                     view: WebView?,
@@ -912,6 +968,34 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun setScreenOrientation(mode: String): Boolean {
+            mainHandler.post { applyReaderOrientation(mode) }
+            return true
+        }
+
+        @JavascriptInterface
+        fun getScreenOrientation(): String = readerOrientationMode
+
+        @JavascriptInterface
+        fun getNativeTtsStatus(): String {
+            if (!nativeTtsInitStarted) {
+                mainHandler.post { ensureNativeTtsInitialized() }
+                return "initializing"
+            }
+            return when {
+                nativeTtsReady && nativeTts != null -> "ready"
+                nativeTtsInitFailed -> "failed"
+                else -> "initializing"
+            }
+        }
+
+        @JavascriptInterface
+        fun retryNativeTts(): Boolean {
+            mainHandler.post { resetNativeTts() }
+            return true
+        }
+
+        @JavascriptInterface
         fun setSystemBarStyle(bgHex: String, isLightBg: Boolean) {
             val parsed = try {
                 Color.parseColor(bgHex.trim())
@@ -1430,7 +1514,11 @@ class MainActivity : AppCompatActivity() {
         requestedOrientation = if (enabled) {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         } else {
-            ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            when (readerOrientationMode) {
+                "portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
         }
         val targetView = if (::rootContainer.isInitialized) rootContainer else window.decorView
         val controller = WindowCompat.getInsetsController(window, targetView)

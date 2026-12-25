@@ -4334,6 +4334,31 @@ html.has-custom-bg .msg-card.user {
   line-height: 1.65;
   color: var(--text-body);
 }
+.vn-backlog-fold {
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--border);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: center;
+}
+.vn-backlog-fold:hover { color: var(--text-em); border-color: var(--text-em); }
+.vn-backlog-item.archived { opacity: 0.72; }
+.vn-backlog-arch-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 16px;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  vertical-align: 1px;
+}
 
 
 /* ==================== v0.4.0 Polish: Brand Bar, Single-Row VN HUD, Choice Feedback & Media Picker/Cropper ==================== */

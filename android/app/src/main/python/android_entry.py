@@ -79,6 +79,19 @@ def register_android_bridges(bridge_obj: Any) -> bool:
         ok = True
     except Exception:
         pass
+
+    try:
+        from core.updater import register_android_builtins_restorer
+
+        def _restore_builtins(root_path: Path) -> list[str]:
+            raw_json = str(bridge_obj.restoreDefaultBuiltins(str(root_path)))
+            data = json.loads(raw_json) if raw_json else []
+            return [str(x) for x in data if x] if isinstance(data, list) else []
+
+        register_android_builtins_restorer(_restore_builtins)
+        ok = True
+    except Exception:
+        pass
     return ok
 
 

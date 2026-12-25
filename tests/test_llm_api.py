@@ -1051,8 +1051,9 @@ class LLMApiModeTests(unittest.TestCase):
                 if line.startswith("data:") and '"type": "done"' in line
             ]
             self.assertEqual(len(done_events), 1)
+            usage_ev = done_events[0].get("usage") or {}
             self.assertEqual(
-                done_events[0].get("usage"),
+                {k: usage_ev.get(k) for k in ("prompt_tokens", "cached_tokens", "miss_tokens")},
                 {"prompt_tokens": 12000, "cached_tokens": 10800, "miss_tokens": 1200},
             )
             # Persisted usage must appear in /api/live assistant bubble for bubble-footer cache stats

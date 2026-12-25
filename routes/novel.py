@@ -491,6 +491,299 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         handler._send_json(res)
         return True
 
+    if path == "/api/session/act_switch_settings":
+        sid = str(body.get("session_id") or "").strip() or None
+        enabled = bool(body.get("auto_archive_on_act_switch", False))
+        try:
+            keep_recent = max(1, min(10, int(body.get("auto_archive_keep_recent") or 3)))
+        except (TypeError, ValueError):
+            keep_recent = 3
+        with store._store_lock():
+            cfg = store.get_config()
+            cfg["auto_archive_on_act_switch"] = enabled
+            cfg["auto_archive_keep_recent"] = keep_recent
+            store.save_config(cfg)
+            target_sid = sid or cfg.get("active_session")
+            if target_sid:
+                try:
+                    sess = store.get_session(target_sid)
+                    if isinstance(sess, dict):
+                        sess["auto_archive_on_act_switch"] = enabled
+                        sess["auto_archive_keep_recent"] = keep_recent
+                        store.save_session(sess)
+                except Exception:
+                    pass
+        handler._send_json(
+            {
+                "ok": True,
+                "auto_archive_on_act_switch": enabled,
+                "auto_archive_keep_recent": keep_recent,
+            }
+        )
+        return True
+
+    if path == "/api/session/act_transition_step":
+        import uuid as _uuid
+        from core.direct_read import (
+            append_free_continue_act,
+            archive_early_floors_to_dossier,
+            commit_pending_act_if_ready,
+            extend_direct_read_acts,
+            get_scenario_coverage,
+            micro_distill_act,
+            trigger_act_prefetch,
+        )
+        from core.llm_api import (
+            LLMApiManager,
+            build_chat_messages,
+            parse_tavern_meta,
+            stream_llm_completion,
+        )
+
+        sid = str(body.get("session_id") or "").strip() or None
+        try:
+            step = int(body.get("step") or 0)
+        except (TypeError, ValueError):
+            step = 0
+        if step not in (1, 2, 3):
+            handler._send_json({"ok": False, "error": "step 必须为 1、2 或 3"}, 400)
+            return True
+        run_id = str(body.get("run_id") or "").strip() or _uuid.uuid4().hex[:10]
+        use_llm = bool(body.get("use_llm", True))
+        try:
+            sess = store.get_session(sid) if sid else (store.get_session() if store.get_config().get("active_session") else None)
+        except Exception:
+            sess = None
+        if not isinstance(sess, dict):
+            handler._send_json({"ok": False, "error": "未找到目标会话"}, 404)
+            return True
+        sc = sess.get("scenario")
+        if not isinstance(sc, dict):
+            handler._send_json({"ok": False, "error": "当前会话未挂载剧本"}, 400)
+            return True
+
+        acts = sc.get("acts") or []
+        active_pos = next((i for i, a in enumerate(acts) if isinstance(a, dict) and a.get("status") == "active"), -1)
+        cur_act_before = acts[active_pos] if active_pos >= 0 else None
+        prev_title_default = str((cur_act_before or {}).get("title") or "上一幕").strip()
+
+        pipe = sess.get("act_transition_pipeline")
+        if not isinstance(pipe, dict) or pipe.get("run_id") != run_id:
+            pipe = {
+                "run_id": run_id,
+                "from_act_title": prev_title_default,
+                "to_act_title": "",
+                "to_act_id": "",
+                "to_act_index": -1,
+                "steps": {},
+            }
+        steps_map = pipe.setdefault("steps", {})
+        step_key = str(step)
+        existing_step = steps_map.get(step_key) if isinstance(steps_map.get(step_key), dict) else None
+        if existing_step and existing_step.get("status") in ("done", "skipped"):
+            handler._send_json(
+                {
+                    "ok": True,
+                    "cached": True,
+                    "step": step,
+                    "run_id": run_id,
+                    "step_result": existing_step,
+                    "pipeline": pipe,
+                }
+            )
+            return True
+
+        if step == 1:
+            cfg_now = store.get_config()
+            raw_keep = body.get("keep_recent")
+            if raw_keep is None:
+                raw_keep = sess.get("auto_archive_keep_recent") or cfg_now.get("auto_archive_keep_recent") or 3
+            try:
+                keep_n = max(1, min(10, int(raw_keep)))
+            except (TypeError, ValueError):
+                keep_n = 3
+            try:
+                d_res = archive_early_floors_to_dossier(
+                    store,
+                    session_id=sess["id"],
+                    keep_recent=keep_n,
+                    dossier_title=f"{pipe.get('from_act_title') or '上一幕'} · 换幕归档",
+                    use_llm=use_llm,
+                )
+                step_info = {
+                    "status": "done",
+                    "dossier_id": d_res.get("dossier_id"),
+                    "archived_count": int(d_res.get("archived_count") or 0),
+                    "kept_recent": keep_n,
+                    "summary_mode": d_res.get("summary_mode") or "local",
+                    "detail": f"已压缩 {int(d_res.get('archived_count') or 0)} 楼进回忆录（{ 'AI因果纪要' if d_res.get('summary_mode') == 'llm' else '本地摘录' }），保留末尾 {keep_n} 楼衔接",
+                }
+            except ValueError as ve:
+                step_info = {
+                    "status": "skipped",
+                    "archived_count": 0,
+                    "kept_recent": keep_n,
+                    "detail": str(ve) or "当前无需压缩早期楼层，已自动跳过",
+                }
+            except Exception as exc:
+                step_info = {"status": "failed", "error": str(exc), "detail": f"压缩失败：{exc}"}
+                steps_map[step_key] = step_info
+                sess = store.get_session(sess["id"])
+                sess["act_transition_pipeline"] = pipe
+                store.save_session(sess)
+                handler._send_json({"ok": False, "step": 1, "run_id": run_id, "retryable": True, "error": str(exc), "step_result": step_info, "pipeline": pipe}, 500)
+                return True
+
+            steps_map[step_key] = step_info
+            sess = store.get_session(sess["id"])
+            sess["act_transition_pipeline"] = pipe
+            store.save_session(sess)
+            handler._send_json({"ok": True, "step": 1, "run_id": run_id, "step_result": step_info, "pipeline": pipe})
+            return True
+
+        if step == 2:
+            try:
+                sess = store.get_session(sess["id"])
+                sc = sess.get("scenario") or {}
+                acts = sc.get("acts") or []
+                nid = str(sc.get("source_novel_id") or sc.get("source_novel") or "").strip()
+                cur_act = None
+                next_idx = -1
+                active_pos = next((i for i, a in enumerate(acts) if isinstance(a, dict) and a.get("status") == "active"), -1)
+                if active_pos >= 0:
+                    acts[active_pos]["status"] = "done"
+                    for j in range(active_pos + 1, len(acts)):
+                        if isinstance(acts[j], dict) and acts[j].get("status") != "done":
+                            acts[j]["status"] = "active"
+                            cur_act = acts[j]
+                            next_idx = j
+                            break
+                else:
+                    for j, a in enumerate(acts):
+                        if isinstance(a, dict) and a.get("status") == "pending":
+                            a["status"] = "active"
+                            cur_act = a
+                            next_idx = j
+                            break
+                if (cur_act is None or next_idx >= max(0, len(acts) - 2)) and nid:
+                    try:
+                        ext_new = extend_direct_read_acts(store, sc, nid, batch_size=int(body.get("batch_size") or 40), fetch_online=(cur_act is None))
+                        acts = sc.get("acts") or acts
+                        if cur_act is None and ext_new:
+                            for j, a in enumerate(acts):
+                                if isinstance(a, dict) and a.get("status") == "pending":
+                                    a["status"] = "active"
+                                    cur_act = a
+                                    next_idx = j
+                                    break
+                    except Exception:
+                        pass
+                if cur_act is None:
+                    cur_act = append_free_continue_act(store, sc, activate=True, session=sess)
+                    acts = sc.get("acts") or acts
+                    next_idx = next((i for i, a in enumerate(acts) if a is cur_act), len(acts) - 1)
+                else:
+                    if next_idx >= 0:
+                        try:
+                            commit_pending_act_if_ready(store, sess, next_idx)
+                        except Exception:
+                            pass
+                    store.save_session(sess)
+
+                new_act_id = str((cur_act or {}).get("id") or "")
+                new_act_title = str((cur_act or {}).get("title") or f"第 {next_idx + 1} 幕")
+                distill_note = "已激活新幕"
+                if use_llm and nid and new_act_id and not (cur_act or {}).get("micro_distilled"):
+                    try:
+                        md_res = micro_distill_act(store, session_id=sess["id"], act_id=new_act_id, force=False, wait=True)
+                        if isinstance(md_res, dict) and md_res.get("ok"):
+                            distill_note = "已读原著完成新幕微蒸世界书与大纲"
+                        elif isinstance(md_res, dict) and md_res.get("error"):
+                            distill_note = f"已激活新幕（微蒸降级：{md_res.get('error')}）"
+                    except Exception as md_exc:
+                        distill_note = f"已激活新幕（微蒸降级：{md_exc}）"
+                try:
+                    trigger_act_prefetch(store, sess["id"])
+                except Exception:
+                    pass
+
+                sess = store.get_session(sess["id"])
+                pipe["to_act_id"] = new_act_id
+                pipe["to_act_title"] = new_act_title
+                pipe["to_act_index"] = next_idx
+                step_info = {
+                    "status": "done",
+                    "to_act_id": new_act_id,
+                    "to_act_title": new_act_title,
+                    "to_act_index": next_idx,
+                    "detail": f"进入「{new_act_title}」· {distill_note}",
+                }
+                steps_map[step_key] = step_info
+                sess["act_transition_pipeline"] = pipe
+                store.save_session(sess)
+                cov = get_scenario_coverage(store.root, sess.get("scenario") or sc)
+                handler._send_json({"ok": True, "step": 2, "run_id": run_id, "active_act": cur_act, "coverage": cov, "step_result": step_info, "pipeline": pipe})
+                return True
+            except Exception as exc:
+                step_info = {"status": "failed", "error": str(exc), "detail": f"换幕蒸馏失败：{exc}"}
+                steps_map[step_key] = step_info
+                try:
+                    sess = store.get_session(sess["id"])
+                    sess["act_transition_pipeline"] = pipe
+                    store.save_session(sess)
+                except Exception:
+                    pass
+                handler._send_json({"ok": False, "step": 2, "run_id": run_id, "retryable": True, "error": str(exc), "step_result": step_info, "pipeline": pipe}, 500)
+                return True
+
+        # Step 3: generate opening prose for the new act
+        try:
+            api_mgr = LLMApiManager(store)
+            writer_prof = api_mgr.resolve_role_client("writer") if use_llm else None
+            if not isinstance(writer_prof, dict) or (not writer_prof.get("api_key") and not writer_prof.get("base_url")):
+                step_info = {"status": "skipped", "detail": "未配置主写作 API，已跳过自动生成新幕开场正文"}
+                steps_map[step_key] = step_info
+                sess = store.get_session(sess["id"])
+                sess["act_transition_pipeline"] = pipe
+                store.save_session(sess)
+                handler._send_json({"ok": True, "step": 3, "run_id": run_id, "step_result": step_info, "pipeline": pipe})
+                return True
+
+            act_title = str(pipe.get("to_act_title") or "新的一幕").strip()
+            opening_cue = f"【换幕转场】正式进入「{act_title}」，请自然承接上一幕尾声并开启本幕开场剧情。"
+            prep = store.prepare_turn(user_input=opening_cue, session_id=sess["id"])
+            sys_p, msgs = build_chat_messages(prep=prep, user_input=opening_cue, enable_meta_sync=True)
+            raw_out = "".join(stream_llm_completion(writer_prof, sys_p, msgs))
+            prose, meta = parse_tavern_meta(raw_out)
+            if not prose.strip():
+                raise RuntimeError("主模型返回空开场正文")
+            store.commit_turn(
+                user_input=opening_cue,
+                assistant_reply=prose,
+                session_id=sess["id"],
+                title=f"开场 · {act_title[:16]}",
+                state_updates=meta.get("state_updates") if isinstance(meta.get("state_updates"), dict) else None,
+                choices=meta.get("choices") if isinstance(meta.get("choices"), list) else None,
+            )
+            step_info = {"status": "done", "chars": len(prose), "detail": f"已生成「{act_title}」开场正文（{len(prose)} 字）"}
+            steps_map[step_key] = step_info
+            sess = store.get_session(sess["id"])
+            sess["act_transition_pipeline"] = pipe
+            store.save_session(sess)
+            handler._send_json({"ok": True, "step": 3, "run_id": run_id, "step_result": step_info, "pipeline": pipe})
+            return True
+        except Exception as exc:
+            step_info = {"status": "failed", "error": str(exc), "detail": f"生成开场正文失败：{exc}"}
+            steps_map[step_key] = step_info
+            try:
+                sess = store.get_session(sess["id"])
+                sess["act_transition_pipeline"] = pipe
+                store.save_session(sess)
+            except Exception:
+                pass
+            handler._send_json({"ok": False, "step": 3, "run_id": run_id, "retryable": True, "error": str(exc), "step_result": step_info, "pipeline": pipe}, 500)
+            return True
+
     if path == "/api/session/archive_dossier":
         from core.direct_read import archive_early_floors_to_dossier
 

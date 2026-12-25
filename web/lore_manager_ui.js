@@ -760,26 +760,43 @@
             </div>`
           : `<div class="agy-wl-empty">当前分支「${esc(meta.branch_id)}」暂无动态覆写条目。可点击上方「🔍 立即检测世界线冲突」或「➕ 新增覆写条目」。</div>`;
       } else if (wl.activeTab === "memoirs") {
-        tabBodyHtml = memoirs.length
+        const memoirsHtml = `
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+        <span style="font-size:12px;color:var(--text-muted);">手动新建或编辑的回忆录会自动打上 <strong>🔒 防覆写锁</strong>，避免换幕沉淀时被 AI 覆盖；每次修改自动留存快照可回滚。</span>
+        <button type="button" class="btn sm primary" data-wl-action="add-memoir">＋ 新增回忆录</button>
+      </div>
+    `;
+        tabBodyHtml = memoirsHtml + (memoirs.length
           ? `<div class="agy-wl-list">
               ${memoirs.map((m, idx) => {
                 const mId = String(m.uid || m.id || `${m.entity_name || "memoir"}_${idx}`);
-                const entityName = String(m.entity_name || m.character_name || m.title || "未命名人物");
+                const entityName = String(m.entity_name || m.character_name || "未命名人物");
+                const mTitle = String(m.title || "").trim();
                 const keys = Array.isArray(m.keys) ? m.keys : [];
                 const floorRange = Array.isArray(m.floor_range)
                   ? `F${m.floor_range[0]}-F${m.floor_range[1]}`
                   : String(m.floor_range || "");
                 const content = String(m.content || "");
+                const enabled = m.enabled !== false;
+                const isLocked = Boolean(m.locked || m.user_edited);
                 const isOpen = wl.expandedMemoirs.has(mId);
                 const longFlag = content.length > 260;
                 const displayContent = (!longFlag || isOpen) ? content : `${content.slice(0, 260)}…`;
                 return `
-                  <div class="agy-wl-card">
+                  <div class="agy-wl-card ${enabled ? "" : "disabled"}" data-wl-memoir-uid="${escAttr(mId)}">
                     <div class="agy-wl-card-top">
                       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                         <span class="agy-lm-badge accent">📜 回忆录</span>
-                        <strong>${esc(entityName)}</strong>
+                        <strong>${esc(entityName)}${mTitle ? ` · ${esc(mTitle)}` : ""}</strong>
                         ${floorRange ? `<span class="agy-lm-chip">${esc(floorRange)}</span>` : ""}
+                        ${isLocked ? `<span class="agy-lm-badge ok" title="已锁定，换幕自动沉淀不会覆盖此回忆录">🔒 防覆写</span>` : ""}
+                      </div>
+                      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                        <label style="font-size:12px;display:flex;align-items:center;gap:5px;cursor:pointer;">
+                          <input type="checkbox" data-wl-change="toggle-memoir" data-uid="${escAttr(mId)}" ${enabled ? "checked" : ""} /> 启用
+                        </label>
+                        <button type="button" class="btn sm" data-wl-action="edit-memoir" data-uid="${escAttr(mId)}">✏️ 编辑</button>
+                        <button type="button" class="btn sm danger" data-wl-action="delete-memoir" data-uid="${escAttr(mId)}" data-label="${escAttr(mTitle || entityName)}">🗑️</button>
                       </div>
                     </div>
                     ${keys.length ? `<div class="agy-lm-entry-keys">触发关键词：${esc(keys.join(" · "))}</div>` : ""}
@@ -789,7 +806,7 @@
                 `;
               }).join("")}
             </div>`
-          : `<div class="agy-wl-empty">当前分支「${esc(meta.branch_id)}」暂无人物回忆录。角色经历沉淀或卷宗归档后会自动生成。</div>`;
+          : `<div class="agy-wl-empty">当前分支「${esc(meta.branch_id)}」暂无人物回忆录。点击上方「＋ 新增回忆录」手动添加，或等待角色经历沉淀自动生成。</div>`);
       } else {
         const snapOptions = snapshots.map((s) => {
           const sName = String(s.snapshot_name || s.name || "");
@@ -984,6 +1001,18 @@
               wlTarget.getAttribute("data-label") || ""
             );
             break;
+          case "add-memoir":
+            openWorldlineMemoirModal(null);
+            break;
+          case "edit-memoir":
+            openWorldlineMemoirModal(wlTarget.getAttribute("data-uid") || "");
+            break;
+          case "delete-memoir":
+            deleteWorldlineMemoir(
+              wlTarget.getAttribute("data-uid") || "",
+              wlTarget.getAttribute("data-label") || ""
+            );
+            break;
           case "toggle-wl-entry-expand": {
             const uid = wlTarget.getAttribute("data-uid") || "";
             if (uid) {
@@ -1065,6 +1094,10 @@
       const wlKind = target.getAttribute("data-wl-change");
       if (wlKind === "toggle-entry") {
         toggleWorldlineEntry(target.getAttribute("data-uid") || "", Boolean(target.checked));
+        return;
+      }
+      if (wlKind === "toggle-memoir") {
+        toggleWorldlineMemoir(target.getAttribute("data-uid") || "", Boolean(target.checked));
         return;
       }
       if (wlKind === "select-snapshot") {
@@ -2008,6 +2041,158 @@
         btn.textContent = "确认导入";
       }
     });
+  }
+
+  function closeWorldlineMemoirModal() {
+    const old = document.getElementById("agyWlMemoirModal");
+    if (old) old.remove();
+  }
+
+  function openWorldlineMemoirModal(uid) {
+    const meta = _getActiveSessionMeta();
+    if (!meta) {
+      notify("请先开启一个剧场存档后再管理人物回忆录", true);
+      return;
+    }
+    closeWorldlineMemoirModal();
+    injectStyles();
+
+    const memoirs = (state.wl.stateData && state.wl.stateData.overlay && state.wl.stateData.overlay.memoirs) || [];
+    const existing = uid ? memoirs.find((m) => String(m.uid) === String(uid)) : null;
+    const isEdit = Boolean(existing);
+
+    const curEntity = isEdit ? String(existing.entity_name || "") : "";
+    const curTitle = isEdit ? String(existing.title || "") : "";
+    const curKeys = isEdit ? (Array.isArray(existing.keys) ? existing.keys.join(", ") : String(existing.keys || "")) : "";
+    const curContent = isEdit ? String(existing.content || "") : "";
+    const curEnabled = isEdit ? existing.enabled !== false : true;
+    const curLocked = isEdit ? Boolean(existing.locked !== false) : true;
+
+    const backdrop = document.createElement("div");
+    backdrop.id = "agyWlMemoirModal";
+    backdrop.className = "agy-lm-modal-backdrop";
+    backdrop.innerHTML = `
+      <div class="agy-lm-modal" style="max-width:600px;max-height:88vh;overflow-y:auto;" onclick="event.stopPropagation()">
+        <h3>${isEdit ? "✏️ 编辑人物回忆录" : "📜 新增人物回忆录"}</h3>
+        <div style="font-size:12px;color:var(--text-muted);margin-bottom:10px;">
+          仅作用于当前分支「<strong>${esc(meta.branch_id)}</strong>」。保存后自动留存历史快照支持回滚。
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:10px;">
+          <div>
+            <label style="display:block;font-size:12px;color:var(--text-muted);margin-bottom:4px;">关联角色（entity_name）</label>
+            <input id="agyWlMemEntity" type="text" value="${escAttr(curEntity)}" placeholder="例如：阿米娅 / 凯尔希" style="width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--border,rgba(255,255,255,0.14));background:var(--bg-input,rgba(0,0,0,0.28));color:inherit;box-sizing:border-box;" />
+          </div>
+          <div>
+            <label style="display:block;font-size:12px;color:var(--text-muted);margin-bottom:4px;">回忆录标题（可选）</label>
+            <input id="agyWlMemTitle" type="text" value="${escAttr(curTitle)}" placeholder="例如：切城初遇的约定" style="width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--border,rgba(255,255,255,0.14));background:var(--bg-input,rgba(0,0,0,0.28));color:inherit;box-sizing:border-box;" />
+          </div>
+        </div>
+        <div style="margin-bottom:10px;">
+          <label style="display:block;font-size:12px;color:var(--text-muted);margin-bottom:4px;">触发关键词（逗号、顿号或换行分隔）</label>
+          <input id="agyWlMemKeys" type="text" value="${escAttr(curKeys)}" placeholder="例如：阿米娅, 戒指, 切城" style="width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--border,rgba(255,255,255,0.14));background:var(--bg-input,rgba(0,0,0,0.28));color:inherit;box-sizing:border-box;" />
+        </div>
+        <div style="margin-bottom:10px;">
+          <label style="display:block;font-size:12px;color:var(--text-muted);margin-bottom:4px;">回忆录正文</label>
+          <textarea id="agyWlMemContent" rows="6" placeholder="记录这段角色专属的经历、约定或心境转折..." style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--border,rgba(255,255,255,0.14));background:var(--bg-input,rgba(0,0,0,0.28));color:inherit;box-sizing:border-box;resize:vertical;line-height:1.55;">${esc(curContent)}</textarea>
+        </div>
+        <div style="display:flex;gap:14px;flex-wrap:wrap;">
+          <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
+            <input id="agyWlMemEnabled" type="checkbox" ${curEnabled ? "checked" : ""} /> 启用此回忆录
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;cursor:pointer;">
+            <input id="agyWlMemLocked" type="checkbox" ${curLocked ? "checked" : ""} /> 🔒 防 AI 覆写锁（换幕沉淀不覆盖）
+          </label>
+        </div>
+        <div class="agy-lm-modal-footer">
+          <button type="button" class="btn sm" id="agyWlMemCancelBtn">取消</button>
+          <button type="button" class="btn sm primary" id="agyWlMemSaveBtn">${isEdit ? "保存修改" : "保存回忆录"}</button>
+        </div>
+      </div>
+    `;
+    backdrop.addEventListener("click", closeWorldlineMemoirModal);
+    document.body.appendChild(backdrop);
+
+    document.getElementById("agyWlMemCancelBtn").onclick = closeWorldlineMemoirModal;
+    document.getElementById("agyWlMemSaveBtn").onclick = async () => {
+      const entity_name = document.getElementById("agyWlMemEntity").value.trim();
+      const title = document.getElementById("agyWlMemTitle").value.trim();
+      const rawKeys = document.getElementById("agyWlMemKeys").value;
+      const keys = rawKeys.split(/[,，、\n]+/).map((s) => s.trim()).filter(Boolean);
+      const content = document.getElementById("agyWlMemContent").value.trim();
+      const enabled = Boolean(document.getElementById("agyWlMemEnabled").checked);
+      const locked = Boolean(document.getElementById("agyWlMemLocked").checked);
+      if (!content) {
+        notify("回忆录正文不能为空", true);
+        return;
+      }
+      const btn = document.getElementById("agyWlMemSaveBtn");
+      btn.disabled = true;
+      btn.textContent = "保存中...";
+      try {
+        const memoirPayload = {
+          uid: isEdit ? existing.uid : undefined,
+          entity_name: entity_name || "通用回忆",
+          title,
+          keys,
+          content,
+          enabled,
+          locked,
+          floor_range: isEdit && Array.isArray(existing.floor_range) ? existing.floor_range : [meta.floor || 0, meta.floor || 0],
+        };
+        await apiCall("/api/worldline/memoir/save", {
+          session_id: meta.session_id,
+          branch_id: meta.branch_id,
+          memoir: memoirPayload,
+          mark_user_edited: true,
+        });
+        closeWorldlineMemoirModal();
+        notify(isEdit ? "📜 已更新人物回忆录（已留存快照）" : "📜 已新增人物回忆录（已留存快照）");
+        state.wl.expanded = true;
+        state.wl.activeTab = "memoirs";
+        await _afterWorldlineMutation();
+      } catch (err) {
+        notify(`保存回忆录失败：${err.message}`, true);
+        btn.disabled = false;
+        btn.textContent = isEdit ? "保存修改" : "保存回忆录";
+      }
+    };
+  }
+
+  async function toggleWorldlineMemoir(uid, enabled) {
+    const meta = _getActiveSessionMeta();
+    if (!meta || !uid) return;
+    const memoirs = (state.wl.stateData && state.wl.stateData.overlay && state.wl.stateData.overlay.memoirs) || [];
+    const target = memoirs.find((m) => String(m.uid) === String(uid));
+    if (!target) return;
+    try {
+      await apiCall("/api/worldline/memoir/save", {
+        session_id: meta.session_id,
+        branch_id: meta.branch_id,
+        memoir: { ...target, enabled: Boolean(enabled) },
+        mark_user_edited: true,
+      });
+      notify(enabled ? "已启用回忆录" : "已停用回忆录");
+      await _afterWorldlineMutation();
+    } catch (err) {
+      notify(`切换回忆录状态失败：${err.message}`, true);
+    }
+  }
+
+  async function deleteWorldlineMemoir(uid, label) {
+    const meta = _getActiveSessionMeta();
+    if (!meta || !uid) return;
+    if (!confirm(`确定删除人物回忆录「${label || uid}」？\n（删除前会自动留存世界线快照，可随时回滚）`)) return;
+    try {
+      await apiCall("/api/worldline/memoir/delete", {
+        session_id: meta.session_id,
+        branch_id: meta.branch_id,
+        uid,
+      });
+      notify("🗑️ 已删除回忆录（已留存快照）");
+      await _afterWorldlineMutation();
+    } catch (err) {
+      notify(`删除回忆录失败：${err.message}`, true);
+    }
   }
 
   function openWorldlineSection(tab) {

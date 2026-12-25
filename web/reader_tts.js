@@ -131,6 +131,35 @@
     } catch (_) {}
   }
 
+  function hasAndroidTtsBridge() {
+    try {
+      const b = window.AgyAndroid;
+      return Boolean(b && typeof b.speakNativeTts === "function");
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /** "ready" | "initializing" | "failed" | "none" */
+  function getAndroidNativeTtsStatus() {
+    if (!hasAndroidTtsBridge()) return "none";
+    try {
+      const b = window.AgyAndroid;
+      if (typeof b.getNativeTtsStatus === "function") return String(b.getNativeTtsStatus() || "initializing");
+      return isAndroidNativeTts() ? "ready" : "initializing";
+    } catch (_) {
+      return "failed";
+    }
+  }
+
+  function retryAndroidNativeTts() {
+    try {
+      const b = window.AgyAndroid;
+      if (b && typeof b.retryNativeTts === "function") b.retryNativeTts();
+      else if (b && typeof b.isNativeTtsAvailable === "function") b.isNativeTtsAvailable();
+    } catch (_) {}
+  }
+
   function isAndroidNativeTts() {
     try {
       const b = window.AgyAndroid;
@@ -540,10 +569,18 @@
     return Boolean(window.speechSynthesis && typeof window.SpeechSynthesisUtterance === "function");
   }
 
-  window.__agyNativeTtsEvent = function (payload) {
+  function handleReaderNativeTtsEvent(payload) {
     if (!payload || typeof payload !== "object") return;
     const ev = String(payload.event || "");
     const id = String(payload.id || "");
+    if (ev === "ready" || ev === "init_failed") {
+      const sheetBody = document.querySelector('[data-tts-voice-sheet="1"]');
+      if (sheetBody && sheetBody.isConnected && T.engine === "system") {
+        try { renderVoiceSheetBody(sheetBody); } catch (_) {}
+      }
+      if (ev === "init_failed") T.lastError = String(payload.error || "");
+      return;
+    }
     if (!id || id !== T.nativeUttId) return;
     const tok = T.nativeToken;
     if (ev === "done") {
@@ -554,7 +591,23 @@
       if (tok !== T.token || !T.playing) return;
       stopWithError(String(payload.error || "手机原生离线朗读异常"), 4800);
     }
-  };
+  }
+  // Multiplex native TTS callbacks so reader + tavern floor TTS can coexist on one page.
+  (function installNativeTtsMux() {
+    const listeners = (window.__agyNativeTtsListeners = window.__agyNativeTtsListeners || []);
+    const prev = window.__agyNativeTtsEvent;
+    if (typeof prev === "function" && !prev.__agyMux && listeners.indexOf(prev) < 0) listeners.push(prev);
+    if (listeners.indexOf(handleReaderNativeTtsEvent) < 0) listeners.push(handleReaderNativeTtsEvent);
+    if (!prev || !prev.__agyMux) {
+      const mux = function (payload) {
+        (window.__agyNativeTtsListeners || []).slice().forEach((fn) => {
+          try { fn(payload); } catch (_) {}
+        });
+      };
+      mux.__agyMux = true;
+      window.__agyNativeTtsEvent = mux;
+    }
+  })();
 
   function getActiveBookContextForPrefetch() {
     if (window.ReaderOnlineBridge && typeof window.ReaderOnlineBridge.getReadingContext === "function") {
@@ -864,7 +917,43 @@
       return;
     }
 
-    if (isAndroidNativeTts()) {
+    if (hasAndroidTtsBridge()) {
+      const nStatus = getAndroidNativeTtsStatus();
+      if (nStatus !== "ready" || !isAndroidNativeTts()) {
+        const stBar = mk("div", "tts-dock-pills");
+        stBar.style.margin = "8px 0";
+        const retryBtn = mk("button", "tts-pill active", "🔄 重试初始化");
+        retryBtn.type = "button";
+        retryBtn.addEventListener("click", () => {
+          retryAndroidNativeTts();
+          showMsg("正在重新初始化手机系统朗读引擎…", 1600);
+          setTimeout(() => { if (body.isConnected) renderVoiceSheetBody(body); }, 1500);
+        });
+        const setBtn = mk("button", "tts-pill", "⚙️ 系统文字转语音设置");
+        setBtn.type = "button";
+        setBtn.addEventListener("click", () => {
+          try { window.AgyAndroid.openSystemTtsSettings(); } catch (_) {}
+        });
+        stBar.append(retryBtn, setBtn);
+        body.append(
+          mk(
+            "div",
+            "entity-sub",
+            nStatus === "failed"
+              ? "⚠️ 未检测到可用的手机「文字转语音」引擎。请在系统设置中安装/启用引擎（如 MultiTTS / SherpaTTS / 讲讯飞语音）后点「重试」，或切换「✨ Edge」。" + (T.lastError ? "（" + T.lastError + "）" : "")
+              : "⏳ 手机系统朗读引擎正在初始化…若长时间无响应，请点「重试」或前往系统设置检查默认引擎。"
+          ),
+          stBar
+        );
+        if (nStatus !== "failed") {
+          setTimeout(() => {
+            if (body.isConnected && body.dataset.ttsVoiceSheet === "1" && T.engine === "system" && isAndroidNativeTts()) {
+              renderVoiceSheetBody(body);
+            }
+          }, 1200);
+        }
+        return;
+      }
       const info = getAndroidNativeTtsInfo();
       const topBar = mk("div", "tts-dock-pills");
       topBar.style.margin = "6px 0 8px";
@@ -1235,6 +1324,28 @@
       } else {
         startNative();
       }
+      return;
+    }
+    if (hasAndroidTtsBridge()) {
+      // Native bridge present but engine not ready yet: wait briefly instead of claiming "browser unsupported".
+      if (getAndroidNativeTtsStatus() !== "failed") {
+        let tries = 0;
+        showMsg("⏳ 正在初始化手机系统朗读引擎…", 1600);
+        const pollNative = () => {
+          T.speechTimer = null;
+          if (token !== T.token || !T.playing) return;
+          if (isAndroidNativeTts()) { speakSystem(seg, token, false, opts); return; }
+          tries += 1;
+          if (tries >= 20 || getAndroidNativeTtsStatus() === "failed") {
+            stopWithError("手机系统朗读引擎未就绪：请在音色设置里点「重试」或「⚙️ 系统文字转语音设置」，也可切换「✨ Edge」", 6000);
+            return;
+          }
+          T.speechTimer = setTimeout(pollNative, 200);
+        };
+        T.speechTimer = setTimeout(pollNative, 150);
+        return;
+      }
+      stopWithError("未检测到手机「文字转语音」引擎：请在系统设置安装/启用引擎（如 MultiTTS）后重试，或切换「✨ Edge」", 6000);
       return;
     }
     if (!isSystemSpeechSupported()) {

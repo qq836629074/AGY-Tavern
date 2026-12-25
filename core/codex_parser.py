@@ -751,6 +751,11 @@ def merge_entity_record(
         "events": prev_events[-30:],
         "relations": merged_rel,
         "items": merged_items,
+        "custom_sections": (
+            item.get("custom_sections")
+            if isinstance(item.get("custom_sections"), dict)
+            else copy.deepcopy(prev_e.get("custom_sections") or {})
+        ),
         "auto_discovered": bool(item.get("auto_discovered", prev_e.get("auto_discovered", False))),
         "promoted_card_id": final_promoted_id,
         "avatar": final_avatar,

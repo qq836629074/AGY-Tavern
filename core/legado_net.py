@@ -792,6 +792,42 @@ def _decode_bytes(raw: bytes, headers: dict[str, str], hint_charset: str | None 
     return (raw.decode("utf-8", errors="replace"), "utf-8")
 
 
+def _decompress_error_body_bounded(
+    data: bytes,
+    *,
+    content_encoding: str,
+    max_decompressed_bytes: int,
+) -> bytes:
+    """Safely decompress 403/503/HTTP error response bodies with a strict output cap."""
+    if not data:
+        return b""
+    enc_low = (content_encoding or "").lower()
+    if "gzip" in enc_low or data[:2] == b"\x1f\x8b":
+        wbits = 16 + zlib.MAX_WBITS
+    elif "deflate" in enc_low:
+        wbits = zlib.MAX_WBITS
+    else:
+        return data
+    limit = max(1, int(max_decompressed_bytes))
+    try:
+        dobj = zlib.decompressobj(wbits)
+        out = dobj.decompress(data, limit + 1)
+        if len(out) > limit or bool(dobj.unconsumed_tail):
+            raise NetworkFetchError(
+                f"HTTP error response decompressed size exceeded limit ({limit})"
+            )
+        tail = dobj.flush()
+        if len(out) + len(tail) > limit:
+            raise NetworkFetchError(
+                f"HTTP error response decompressed size exceeded limit ({limit})"
+            )
+        return out + tail
+    except NetworkFetchError:
+        raise
+    except zlib.error:
+        return data
+
+
 def fetch_url(
     analyzed: AnalyzeUrl | str,
     *,
@@ -953,11 +989,12 @@ def fetch_url(
                     jar.set_cookies_from_headers(final_url, exc.headers, source_url=source_url)
                 raw_bytes = exc.read(min(max_bytes, 256 * 1024)) if hasattr(exc, "read") else b""
                 enc_hdr = (resp_headers.get("Content-Encoding") or resp_headers.get("content-encoding") or "").lower()
-                if raw_bytes and ("gzip" in enc_hdr or raw_bytes[:2] == b"\x1f\x8b"):
-                    try:
-                        raw_bytes = zlib.decompress(raw_bytes, 16 + zlib.MAX_WBITS)
-                    except Exception:
-                        pass
+                if raw_bytes:
+                    raw_bytes = _decompress_error_body_bounded(
+                        raw_bytes,
+                        content_encoding=enc_hdr,
+                        max_decompressed_bytes=min(max_decompressed_bytes, 2 * 1024 * 1024),
+                    )
                 text, encoding = _decode_bytes(raw_bytes, resp_headers, req_obj.charset)
                 if webview_bridge is not None and _looks_like_challenge(code, text):
                     try:

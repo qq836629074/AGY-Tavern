@@ -1385,15 +1385,101 @@ def create_direct_read_world(
     return result
 
 
+_INLINE_OOC_RE = re.compile(
+    r"(?:\(\s*OOC\s*[:：][^)]*\)|（\s*OOC\s*[:：][^）]*）|\[\s*OOC\s*[:：][^\]]*\]|【\s*OOC\s*[:：][^】]*】)",
+    re.IGNORECASE,
+)
+_PURE_OOC_HEAD_RE = re.compile(
+    r"^\s*(?:[\(\[（【]\s*OOC\b|OOC\s*[:：]|/debug\b|/ooc\b|系统测试|重新生成|请重试|重写这一段)",
+    re.IGNORECASE,
+)
+
+
+def _strip_ooc_text(text: str) -> str:
+    return _INLINE_OOC_RE.sub("", str(text or "")).strip()
+
+
+def _is_pure_ooc_or_debug(text: str) -> bool:
+    s = str(text or "").strip()
+    if not s:
+        return True
+    if _PURE_OOC_HEAD_RE.match(s):
+        return True
+    return not _strip_ooc_text(s)
+
+
+def _try_llm_dossier_digest(
+    store: Any,
+    label: str,
+    f_start: int,
+    f_end: int,
+    excerpt: str,
+) -> tuple[str, list[str]]:
+    """Call an auxiliary LLM outside store lock to build a causal, OOC-free dossier digest."""
+    if not excerpt.strip():
+        return ("", [])
+    from core.llm_api import LLMApiManager, stream_llm_completion
+
+    api_mgr = LLMApiManager(store)
+    profile = None
+    for role in ("extractor", "summarizer"):
+        try:
+            cand = api_mgr.resolve_role_client(role)
+            if isinstance(cand, dict) and (cand.get("api_key") or cand.get("base_url")):
+                profile = cand
+                break
+        except Exception:
+            continue
+    if profile is None:
+        try:
+            cand = api_mgr.get_active_profile()
+            if isinstance(cand, dict) and (cand.get("api_key") or cand.get("base_url")):
+                profile = cand
+        except Exception:
+            profile = None
+    if not isinstance(profile, dict) or (not profile.get("api_key") and not profile.get("base_url")):
+        return ("", [])
+
+    run_p = dict(profile)
+    run_p["temperature"] = 0.25
+    run_p["max_tokens"] = 1200
+    run_p["timeout"] = min(35, int(run_p.get("timeout") or 35))
+    if str(run_p.get("provider") or "openai_compat").lower() in ("openai_compat", "gemini", "anthropic"):
+        run_p["reasoning_effort"] = "none"
+
+    sys_prompt = (
+        "你是 AGY-Tavern 的剧情卷宗归档助手。请根据给定的旧楼层对话摘录，提炼一份高信息密度、客观准确的剧情纪要。"
+        "必须包含：因果结果、关键抉择、人物关系变化与未解悬念；严禁收录 OOC、调试指令、报错或重Roll闲聊。"
+        '只输出严格 JSON：{"summary":"...","keywords":["准确实体/人名/地点/事件词"]}'
+    )
+    usr_prompt = f"卷宗：{label}（F{f_start}~F{f_end}）\n对话摘录：\n{excerpt[:9000]}"
+    raw = "".join(
+        stream_llm_completion(
+            run_p,
+            sys_prompt,
+            [{"role": "user", "content": usr_prompt}],
+        )
+    )
+    parsed = extract_json_object(raw)
+    if not isinstance(parsed, dict):
+        return ("", [])
+    summary = str(parsed.get("summary") or "").strip()
+    raw_kw = parsed.get("keywords") or []
+    keywords = [str(k).strip() for k in raw_kw if str(k).strip()] if isinstance(raw_kw, list) else []
+    return (summary, keywords)
+
+
 def archive_early_floors_to_dossier(
     store: Any,
     session_id: str | None = None,
     *,
     keep_recent: int = 40,
     dossier_title: str = "",
+    use_llm: bool = True,
 ) -> dict[str, Any]:
     """Archive early floors of a long session into a compact Chronicle Dossier lorebook entry
     and mark those nodes with `archived_dossier_id` so the UI can collapse them without deleting any data."""
+    # Phase 1: snapshot candidate nodes under lock (never hold lock across LLM calls)
     with store._store_lock():
         sid = store.resolve_session_id(session_id=session_id)
         if not sid:
@@ -1407,7 +1493,6 @@ def archive_early_floors_to_dossier(
         if not head_id or head_id not in nodes:
             raise ValueError("会话分支为空，无法归档")
 
-        # Walk active branch chain from root to head
         chain: list[dict[str, Any]] = []
         cur = head_id
         seen: set[str] = set()
@@ -1425,42 +1510,82 @@ def archive_early_floors_to_dossier(
         if not candidates:
             raise ValueError("可归档的早期楼层均已归档进卷宗啦")
 
+        candidate_ids = [str(n.get("id") or "") for n in candidates if n.get("id")]
         f_start = _safe_int(candidates[0].get("floor"), 1) or 1
         f_end = _safe_int(candidates[-1].get("floor"), f_start) or f_start
         dossier_id = f"dossier_f{f_start}_f{f_end}"
         label = dossier_title.strip() or f"剧情卷宗 F{f_start}～F{f_end}"
 
-        # Build compact structured digest from titles, user actions & assistant lead sentences
         digest_lines = [f"【{label}（共归档 {len(candidates)} 楼）】"]
+        llm_excerpt_lines: list[str] = []
         key_pool: Counter[str] = Counter()
         for n in candidates:
             fl = _safe_int(n.get("floor"), 0)
             role = n.get("role")
             swipes = n.get("swipes") or []
             act = _safe_int(n.get("active_swipe"), 0)
-            txt = str(swipes[act] if 0 <= act < len(swipes) else "").strip()
+            raw_txt = str(swipes[act] if 0 <= act < len(swipes) else "").strip()
+            if _is_pure_ooc_or_debug(raw_txt):
+                continue
+            txt = _strip_ooc_text(raw_txt)
             ntitle = str(n.get("title") or "").strip()
             if role == "user":
                 snip = txt.replace("\n", " ")[:90]
                 if snip:
                     digest_lines.append(f"- F{fl} [玩家] {snip}")
+                llm_excerpt_lines.append(f"F{fl} [玩家] {txt[:260]}")
             else:
                 lead = ntitle or txt.replace("\n", " ")[:110]
                 if lead:
                     digest_lines.append(f"- F{fl} [剧情] {lead}")
+                llm_excerpt_lines.append(f"F{fl} [剧情] {txt[:480]}")
                 for m in _CN_NAME_RE.finditer(txt[:400]):
                     cand = m.group(1)
                     if cand not in _CN_NAME_STOPWORDS and cand[-1] not in _CN_NAME_TAIL_BAD:
                         key_pool[cand] += 1
 
-        # Cap dossier entry size nicely (~3,500 chars)
+    # Phase 2: optional LLM structured digest (lock-free)
+    summary_mode = "local"
+    llm_summary = ""
+    llm_keywords: list[str] = []
+    if use_llm and llm_excerpt_lines:
+        try:
+            llm_summary, llm_keywords = _try_llm_dossier_digest(
+                store,
+                label,
+                f_start,
+                f_end,
+                "\n".join(llm_excerpt_lines),
+            )
+            if llm_summary:
+                summary_mode = "llm"
+        except Exception:
+            summary_mode = "local"
+
+    if summary_mode == "llm":
+        body = f"【{label}（共归档 {len(candidate_ids)} 楼 · AI因果纪要）】\n{llm_summary}"
+        if len(body) > 3600:
+            body = body[:3600] + "\n……（原楼层完整保留于存档，可随时展开查看）"
+        merged_keys = list(dict.fromkeys([label, f"F{f_start}-F{f_end}"] + llm_keywords + [k for k, _ in key_pool.most_common(6)]))
+    else:
         body = "\n".join(digest_lines)
         if len(body) > 3600:
             step = max(1, len(digest_lines) // 36)
             sampled = [digest_lines[0]] + digest_lines[1::step]
             body = "\n".join(sampled)[:3600] + "\n……（原楼层完整保留于存档，可随时展开查看）"
+        merged_keys = [label, f"F{f_start}-F{f_end}"] + [k for k, _ in key_pool.most_common(10)]
 
-        keys = [label, f"F{f_start}-F{f_end}"] + [k for k, _ in key_pool.most_common(10)]
+    # Phase 3: persist lorebook entry and archive flags under lock
+    with store._store_lock():
+        session = store.get_session(sid)
+        if not session:
+            raise ValueError("当前没有激活的会话")
+        nodes = session.get("nodes") or {}
+        id_set = set(candidate_ids)
+        targets = [nodes[nid] for nid in id_set if nid in nodes and not nodes[nid].get("archived_dossier_id")]
+        if not targets:
+            raise ValueError("可归档的早期楼层均已归档进卷宗啦")
+
         sess_id = str(session.get("id") or "session")
         book_id = f"chronicle_{slugify(sess_id)}"
         try:
@@ -1478,20 +1603,21 @@ def archive_early_floors_to_dossier(
             {
                 "uid": max_uid + 1,
                 "comment": f"📚 {label}",
-                "keys": keys[:14],
+                "keys": merged_keys[:14],
                 "content": body,
                 "constant": False,
                 "enabled": True,
                 "order": 90,
                 "sticky": 1,
                 "_dossier_id": dossier_id,
+                "summary_mode": summary_mode,
                 "updated_at": _now_iso(),
             }
         )
         book["entries"] = entries
         store._write_json(safe_id_path(store.lore_dir, book["id"], ".json"), book)
 
-        for n in candidates:
+        for n in targets:
             n["archived_dossier_id"] = dossier_id
             n["archived_dossier_label"] = label
 
@@ -1507,8 +1633,9 @@ def archive_early_floors_to_dossier(
                 "label": label,
                 "floor_start": f_start,
                 "floor_end": f_end,
-                "count": len(candidates),
+                "count": len(targets),
                 "lorebook_id": book_id,
+                "summary_mode": summary_mode,
                 "created_at": _now_iso(),
             }
         )
@@ -1520,9 +1647,10 @@ def archive_early_floors_to_dossier(
             "label": label,
             "floor_start": f_start,
             "floor_end": f_end,
-            "archived_count": len(candidates),
+            "archived_count": len(targets),
             "kept_recent": keep_n,
             "lorebook_id": book_id,
+            "summary_mode": summary_mode,
         }
 
 def _build_default_book_anchor(scenario: dict[str, Any], session: dict[str, Any]) -> str:

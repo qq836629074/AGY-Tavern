@@ -22,6 +22,11 @@
     { id: "serif", label: "宋体" },
     { id: "kaiti", label: "楷体" },
   ];
+  const ORIENTATIONS = [
+    { id: "portrait", label: "竖屏" },
+    { id: "landscape", label: "横屏" },
+    { id: "auto", label: "跟随系统" },
+  ];
   const COVER_PALETTES = [
     ["#3e366b", "#1d1836"], ["#2f4c68", "#162536"], ["#5a3b52", "#2a1927"],
     ["#2d574c", "#152b25"], ["#634a2e", "#2e2114"], ["#3e4666", "#1d2236"],
@@ -35,6 +40,7 @@
       fontSize: 18, customFontSize: false, lineHeight: 1.75, fontFamily: "sans", moyu: false,
       pageMode: "scroll", brightness: 100, eyeCare: false, hideStatusBar: false,
       lastDayTheme: "parchment", lastNightTheme: "midnight", tocOrder: "asc",
+      orientation: "auto", wideLayout: "single",
     },
   };
   const defaultFontSize = () => (window.matchMedia && window.matchMedia("(min-width: 900px) and (hover: hover)").matches ? 17 : 18);
@@ -131,6 +137,8 @@
         if (THEMES.some((t) => t.id === p.lastDayTheme && !t.night)) S.prefs.lastDayTheme = p.lastDayTheme;
         if (THEMES.some((t) => t.id === p.lastNightTheme && t.night)) S.prefs.lastNightTheme = p.lastNightTheme;
         S.prefs.tocOrder = p.tocOrder === "desc" ? "desc" : "asc";
+        S.prefs.orientation = ORIENTATIONS.some((o) => o.id === p.orientation) ? p.orientation : "auto";
+        S.prefs.wideLayout = p.wideLayout === "dual" ? "dual" : "single";
       }
     } catch (_) {}
     applyPrefs();
@@ -167,6 +175,12 @@
     },
     readItem: readPersistentItem,
     writeItem: writePersistentItem,
+    getOrientation() {
+      return ORIENTATIONS.some((o) => o.id === S.prefs.orientation) ? S.prefs.orientation : "auto";
+    },
+    getWideLayout() {
+      return S.prefs.wideLayout === "dual" ? "dual" : "single";
+    },
   };
 
   function syncNativeSystemBars() {
@@ -1354,6 +1368,39 @@
         showToast(S.prefs.hideStatusBar ? "已开启极简沉浸：隐藏系统状态栏（顶部下拉随时查看）" : "已恢复显示系统状态栏（自动融入背景色）", 2200);
       });
 
+      const orGroup = h("div", { cls: "seg-group" });
+      ORIENTATIONS.forEach((o) => {
+        const b = h("button", { cls: "seg-btn" + (S.prefs.orientation === o.id ? " active" : ""), type: "button" }, o.label);
+        b.addEventListener("click", () => {
+          S.prefs.orientation = o.id;
+          applyPrefs();
+          orGroup.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+          b.classList.add("active");
+          if (window.ReaderPager && typeof window.ReaderPager.applyOrientation === "function") window.ReaderPager.applyOrientation();
+          const bridge = window.AgyAndroid;
+          if (!bridge || typeof bridge.setScreenOrientation !== "function") {
+            showToast("当前环境不支持锁定屏幕方向（仅安卓 App 生效），双栏排版仍会在宽屏下生效", 2600);
+          }
+        });
+        orGroup.append(b);
+      });
+
+      const wlGroup = h("div", { cls: "seg-group" });
+      [{ id: "single", label: "居中限宽单栏" }, { id: "dual", label: "横屏双栏（左右两页）" }].forEach((wl) => {
+        const b = h("button", { cls: "seg-btn" + (S.prefs.wideLayout === wl.id ? " active" : ""), type: "button" }, wl.label);
+        b.addEventListener("click", () => {
+          S.prefs.wideLayout = wl.id;
+          applyPrefs();
+          wlGroup.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+          b.classList.add("active");
+          if (window.ReaderPager) window.ReaderPager.relayoutPreserve();
+          if (wl.id === "dual" && !(window.ReaderPager && window.ReaderPager.isPaged())) {
+            showToast("双栏需配合「左右平移 / 覆盖 / 无动画」翻页模式，并在横屏或宽屏下生效", 2600);
+          }
+        });
+        wlGroup.append(b);
+      });
+
       const rows = [
         h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "字号与字体（14px ~ 36px）"), h("div", { cls: "stepper-pill" }, minusBtn, fsVal, plusBtn), ffGroup),
         h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "行距（1.5 ~ 2.2）"), h("div", { cls: "range-row" }, lhRange, lhVal)),
@@ -1366,6 +1413,8 @@
       if (S.view === "novel") {
         rows.push(h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "翻页模式"), pmGroup));
       }
+      rows.push(h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "📱 屏幕方向（退出阅读器自动恢复）"), orGroup));
+      rows.push(h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "↔️ 横屏 / 宽屏排版"), wlGroup));
       rows.push(h("div", { cls: "set-row-inline" }, h("div", { cls: "set-label" }, "📱 隐藏安卓状态栏（沉浸全屏）"), hideBarBtn));
       rows.push(h("div", { cls: "set-row-inline" }, h("div", { cls: "set-label" }, "🐟 纯文字摸鱼模式（隐藏插画）"), moyuBtn));
       body.append(...rows);

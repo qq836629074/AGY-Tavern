@@ -11,7 +11,17 @@ from core.agy_cli import AgyCliManager
 from core.companion import COMPANION
 from core.time_sense import fetch_real_weather, normalize_time_sense_config
 from core.tts_edge import EdgeTtsError, is_rate_str, list_voices, normalize_pitch, normalize_voice, synthesize_to_file
-from core.updater import APP_VERSION, apply_hot_update, check_for_updates
+from core.updater import (
+    APP_VERSION,
+    apply_hot_update,
+    check_for_updates,
+    is_android_runtime,
+    list_update_backups,
+    load_deleted_builtins,
+    open_update_backups_dir,
+    restore_default_builtins,
+    restore_update_backup,
+)
 
 
 def _send_edge_tts_audio(handler: Any, text: str, voice: str, rate: Any, pitch: Any) -> None:
@@ -108,6 +118,22 @@ def handle_get(handler: Any, path: str, parsed: ParseResult) -> bool:
 
     if path == "/api/update/check":
         handler._send_json(check_for_updates(timeout=8.0))
+        return True
+
+    if path == "/api/update/backups":
+        backups_dir = str((w.ROOT / "data" / "update_backups").resolve())
+        handler._send_json(
+            {
+                "ok": True,
+                "is_android": is_android_runtime(),
+                "backups_dir": backups_dir,
+                "backups": list_update_backups(w.ROOT),
+            }
+        )
+        return True
+
+    if path == "/api/builtins/deleted":
+        handler._send_json({"ok": True, "paths": sorted(load_deleted_builtins(w.ROOT))})
         return True
 
     if path == "/api/time_sense/weather":
@@ -242,6 +268,33 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             return True
         prefer_git = bool(body.get("prefer_git", False))
         res = apply_hot_update(w.ROOT, download_url=None, prefer_git=prefer_git)
+        handler._send_json(res, status=200 if res.get("ok") else (409 if res.get("git_dirty") else 500))
+        return True
+
+    if path == "/api/update/backups/open":
+        if not handler._is_loopback_client():
+            handler._send_json({"ok": False, "error": "打开备份目录仅允许电脑本机操作"}, 403)
+            return True
+        bid = str(body.get("backup_id") or "").strip() or None
+        res = open_update_backups_dir(w.ROOT, backup_id=bid)
+        handler._send_json(res, status=200 if res.get("ok") else 400)
+        return True
+
+    if path == "/api/update/backups/restore":
+        if not handler._is_loopback_client():
+            handler._send_json({"ok": False, "error": "为保护宿主机安全，源码还原仅允许电脑本机操作"}, 403)
+            return True
+        bid = str(body.get("backup_id") or "").strip()
+        res = restore_update_backup(w.ROOT, bid)
+        handler._send_json(res, status=200 if res.get("ok") else 400)
+        return True
+
+    if path == "/api/builtins/restore_defaults":
+        fetch_remote = bool(body.get("fetch_remote", False))
+        if fetch_remote and not handler._is_loopback_client():
+            handler._send_json({"ok": False, "error": "联网拉取默认预设仅允许电脑本机操作"}, 403)
+            return True
+        res = restore_default_builtins(w.ROOT, fetch_remote=fetch_remote)
         handler._send_json(res, status=200 if res.get("ok") else 500)
         return True
 

@@ -1916,16 +1916,27 @@
       return;
     }
     var msgs = DATA.active_session.messages || [];
-    var rows = msgs.map(function (m) {
+    // Archived (压缩旧剧情) floors are folded by default; expand on demand.
+    var archivedCount = 0;
+    msgs.forEach(function (m) { if (m && m.archived_dossier_id) archivedCount += 1; });
+    var showArchived = Boolean(VN.backlogShowArchived);
+    var renderRow = function (m) {
       var who = m.role === "user" ? (DATA.active_session.persona_name || "主角") : (DATA.active_session.character_name || "剧场");
       var body = String(m.content || "").replace(/<tavern_meta>[\s\S]*?(<\/tavern_meta>|$)/gi, "").trim();
+      var archTag = m.archived_dossier_id ? ' <span class="vn-backlog-arch-tag">已压缩</span>' : "";
       return (
-        '<div class="vn-backlog-item">' +
-        '<div class="vn-backlog-who">F' + (m.floor || 0) + " · " + U._esc(who) + "</div>" +
+        '<div class="vn-backlog-item' + (m.archived_dossier_id ? " archived" : "") + '">' +
+        '<div class="vn-backlog-who">F' + (m.floor || 0) + " · " + U._esc(who) + archTag + "</div>" +
         '<div class="vn-backlog-txt">' + U._esc(body).replace(/\n/g, "<br/>") + "</div>" +
         "</div>"
       );
-    }).join("");
+    };
+    var foldBtn = archivedCount
+      ? '<button type="button" class="vn-backlog-fold" onclick="event.stopPropagation();vnToggleBacklogArchived()">' +
+        (showArchived ? "▲ 收起 " + archivedCount + " 楼已压缩旧剧情" : "🗜️ 已折叠 " + archivedCount + " 楼已压缩旧剧情（点击展开回看）") +
+        "</button>"
+      : "";
+    var rows = foldBtn + msgs.filter(function (m) { return showArchived || !(m && m.archived_dossier_id); }).map(renderRow).join("");
     modal.innerHTML =
       '<div class="vn-backlog-card">' +
       '<div class="av-modal-head"><h3>📜 历史台词回看 (Backlog)</h3><button class="btn sm" type="button" onclick="vnToggleBacklog(false)">✕</button></div>' +
@@ -1933,6 +1944,12 @@
       "</div>";
     modal.style.display = "flex";
   }
+
+  function vnToggleBacklogArchived() {
+    VN.backlogShowArchived = !VN.backlogShowArchived;
+    if (VN.backlogOpen) vnToggleBacklog(true);
+  }
+  window.vnToggleBacklogArchived = vnToggleBacklogArchived;
 
   async function vnQuickSave() {
     try {

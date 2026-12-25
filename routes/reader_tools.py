@@ -114,14 +114,39 @@ def _split_tts_prefetch_segments(text: str, max_len: int = 150) -> list[str]:
     return segs
 
 
+def _is_path_within(child: Path, parent: Path) -> bool:
+    try:
+        child_res = child.resolve()
+        parent_res = parent.resolve()
+        return child_res == parent_res or parent_res in child_res.parents
+    except Exception:
+        return False
+
+
+def _is_safe_book_id(book_id: str) -> bool:
+    bid = str(book_id or "").strip()
+    if not bid or bid in (".", ".."):
+        return False
+    if "/" in bid or "\\" in bid or ".." in bid or "\x00" in bid or ":" in bid:
+        return False
+    return Path(bid).name == bid
+
+
 def _load_chapter_texts_for_tts_prefetch(handler: Any, book_id: str, start_idx: int, count: int) -> list[str]:
+    if not _is_safe_book_id(book_id):
+        return []
     texts: list[str] = []
+    store_root = _get_store_root(handler).resolve()
+    data_root = (store_root / "data").resolve()
+    novels_root = (data_root / "novels").resolve()
     # 1) Try local novels under data/novels/<book_id> first (manifest.json or chapters.json)
     try:
-        novel_dir = _get_store_root(handler) / "data" / "novels" / book_id
+        novel_dir = (novels_root / book_id).resolve()
+        if novel_dir == novels_root or not _is_path_within(novel_dir, novels_root):
+            return []
         for meta_name in ("manifest.json", "chapters.json"):
-            idx_file = novel_dir / meta_name
-            if not idx_file.is_file():
+            idx_file = (novel_dir / meta_name).resolve()
+            if not _is_path_within(idx_file, novel_dir) or not idx_file.is_file():
                 continue
             meta = json.loads(idx_file.read_text(encoding="utf-8"))
             ch_list = meta if isinstance(meta, list) else (meta.get("chapters") or [])
@@ -131,8 +156,12 @@ def _load_chapter_texts_for_tts_prefetch(handler: Any, book_id: str, start_idx: 
                     item = ch_list[idx]
                     title = str(item.get("title") or "")
                     fname = str(item.get("file") or f"ch_{idx + 1:04d}.txt")
+                    if not fname or fname.startswith(("/", "\\")) or "\x00" in fname:
+                        continue
                     cand_paths = [novel_dir / "chapters" / fname, novel_dir / fname]
                     for fp in cand_paths:
+                        if not _is_path_within(fp, novel_dir):
+                            continue
                         if fp.is_file():
                             body_txt = fp.read_text(encoding="utf-8", errors="replace")
                             if body_txt.strip():
@@ -160,9 +189,13 @@ def _load_chapter_texts_for_tts_prefetch(handler: Any, book_id: str, start_idx: 
             title = str(row["title"] or "") if hasattr(row, "keys") else str(row[0] or "")
             cpath = str(row["content_path"] or "") if hasattr(row, "keys") else str(row[1] or "")
             if cpath:
+                if "\x00" in cpath:
+                    continue
                 p = Path(cpath)
                 if not p.is_absolute():
-                    p = _get_store_root(handler) / p
+                    p = store_root / p
+                if not _is_path_within(p, data_root):
+                    continue
                 if p.is_file():
                     body_txt = p.read_text(encoding="utf-8", errors="replace")
                     if body_txt.strip():
@@ -274,6 +307,9 @@ def handle_get(handler: Any, path: str, parsed: ParseResult) -> bool:
 
     if path == "/api/reader/tts/prefetch_status":
         book_id = str(qs.get("book_id", [""])[0] or "").strip()
+        if book_id and not _is_safe_book_id(book_id):
+            handler._send_json({"ok": False, "error": "Invalid book_id"}, status=400)
+            return True
         with _TTS_PREFETCH_LOCK:
             st = dict(_TTS_PREFETCH_STATE.get(book_id) or {})
         handler._send_json(
@@ -584,6 +620,9 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         book_id = str(body.get("book_id") or "").strip()
         if not book_id:
             handler._send_json({"ok": False, "error": "Missing book_id"}, status=400)
+            return True
+        if not _is_safe_book_id(book_id):
+            handler._send_json({"ok": False, "error": "Invalid book_id"}, status=400)
             return True
         try:
             start_idx = max(0, int(body.get("chapter_index") or 0))

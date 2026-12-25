@@ -5,6 +5,9 @@
   var _UPDATE_INFO = null;
   var _UPDATE_CHECKING = false;
   var _UPDATE_APPLYING = false;
+  var _UPDATE_BACKUPS = [];
+  var _UPDATE_BACKUPS_LOADED = false;
+  var _UPDATE_RESTORING = false;
 
   function _esc(s) {
     if (typeof escapeHtml === "function") return escapeHtml(String(s == null ? "" : s));
@@ -39,7 +42,7 @@
       var m = String(badge.firstChild.nodeValue || "").trim().match(/^v?(\d+\.\d+\.\d+(?:[-+][\w.]+)?)$/i);
       if (m) return m[1];
     }
-    return "0.8.0";
+    return "0.8.1";
   }
 
   function _syncUpdateBadges() {
@@ -79,7 +82,10 @@
             <h3 style="margin:0;font-size:15px;">🔄 版本与无损热更新 <span id="settingsVerLabel" class="tag" style="margin-left:6px;font-size:11px;">v${_esc(ver)}</span></h3>
             <div class="meta-text" style="font-size:12px;margin-top:2px;">${statusText}</div>
           </div>
-          <div style="display:flex;gap:8px;align-items:center;">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <button class="btn" type="button" onclick="restoreDefaultBuiltins()" title="清空已删除内置资产记录并补齐缺失的默认剧本/角色/世界书/预设（不会覆盖现有文件）">
+              ♻️ 恢复默认内置预设
+            </button>
             <button class="btn ${hasUpd ? "primary" : ""}" type="button" onclick="openUpdateModal(true)" style="position:relative;">
               🔄 检查更新
               <span id="settingsUpdateDot" class="update-dot" style="display:${hasUpd ? "inline-block" : "none"};"></span>
@@ -184,11 +190,49 @@
       ? '<div style="margin-top:8px;font-size:12px;"><a href="' + _esc(_UPDATE_INFO.release_url) + '" target="_blank" rel="noopener" style="color:var(--text-em);">🔗 在 GitHub 查看完整 Release 页面</a></div>'
       : "";
 
+    var backupsHtml = "";
+    if (!onAndroid) {
+      var listItems = "";
+      if (!_UPDATE_BACKUPS_LOADED) {
+        listItems = '<div class="meta-text" style="font-size:11.5px;">正在加载最近源码备份…</div>';
+      } else if (!_UPDATE_BACKUPS.length) {
+        listItems = '<div class="meta-text" style="font-size:11.5px;">暂无历史备份（下次热更新覆盖前会自动备份旧源码，最多保留最近 3 份）</div>';
+      } else {
+        listItems = _UPDATE_BACKUPS.map(function (b) {
+          var bid = String(b.id || "");
+          var bidEsc = _esc(bid);
+          var bidJs = bid.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+          var metaTxt = _esc(b.created_at || "") +
+            (b.from_version ? (" · v" + _esc(b.from_version)) : "") +
+            (b.to_version ? (" → v" + _esc(b.to_version)) : "") +
+            " · " + _esc(b.file_count || 0) + " 个文件";
+          return (
+            '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:7px 8px;border-radius:8px;background:var(--bg);border:1px solid var(--border);margin-top:6px;flex-wrap:wrap;">' +
+            '<div style="min-width:0;flex:1 1 180px;">' +
+            '<div style="font-size:12px;font-weight:600;word-break:break-all;">' + bidEsc + '</div>' +
+            '<div class="meta-text" style="font-size:11px;">' + metaTxt + '</div>' +
+            '</div>' +
+            '<button class="btn sm" type="button" ' + (_UPDATE_RESTORING ? "disabled " : "") + 'onclick="restoreUpdateBackupNow(\'' + bidJs + '\')">↩️ 一键还原源码</button>' +
+            '</div>'
+          );
+        }).join("");
+      }
+      backupsHtml =
+        '<div style="margin-top:12px;padding:10px 12px;border-radius:10px;background:var(--bg-sub);border:1px solid var(--border);">' +
+        '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">' +
+        '<div style="font-size:12.5px;font-weight:700;">🗂️ 最近源码备份（最多保留 3 份）</div>' +
+        '<button class="btn sm" type="button" onclick="openUpdateBackupsFolder()">📂 打开备份文件夹</button>' +
+        '</div>' +
+        '<div style="margin-top:4px;">' + listItems + '</div>' +
+        '</div>';
+    }
+
     bodyEl.innerHTML =
       bannerHtml +
       '<div class="update-notes-box">' + _formatReleaseNotes(_UPDATE_INFO.release_notes) + "</div>" +
       androidLinksHtml +
       linkHtml +
+      backupsHtml +
       '<div id="updateApplyStatus" class="meta-text" style="margin-top:8px;font-size:12px;"></div>';
 
     if (applyBtn) {
@@ -226,10 +270,109 @@
     return _UPDATE_INFO;
   }
 
+  async function loadUpdateBackups() {
+    if (isAndroidEnv()) return [];
+    try {
+      var res = await fetch("/api/update/backups", { cache: "no-store" });
+      var data = await res.json();
+      if (data && data.ok && Array.isArray(data.backups)) {
+        _UPDATE_BACKUPS = data.backups;
+      }
+    } catch (e) {
+      _UPDATE_BACKUPS = [];
+    } finally {
+      _UPDATE_BACKUPS_LOADED = true;
+      var modal = document.getElementById("updateModal");
+      if (modal && modal.classList.contains("open")) {
+        _renderUpdateModalBody();
+      }
+    }
+    return _UPDATE_BACKUPS;
+  }
+
+  async function openUpdateBackupsFolder(backupId) {
+    try {
+      var res = await fetch("/api/update/backups/open", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ backup_id: backupId || "" }),
+      });
+      var data = await res.json();
+      if (!res.ok || !data.ok) throw new Error((data && data.error) || "无法打开目录");
+      if (typeof toast === "function") toast("📂 已打开备份文件夹：" + (data.path || "data/update_backups"));
+    } catch (err) {
+      if (typeof toast === "function") toast("❌ 打开失败：" + (err.message || err));
+    }
+  }
+
+  async function restoreUpdateBackupNow(backupId) {
+    if (_UPDATE_RESTORING || !backupId) return;
+    if (!confirm("确认从备份「" + backupId + "」还原旧版源码？\n\n仅还原程序源码文件，绝不会触碰或覆盖 data/ 下的存档、配置、人设与自建资产。完成后请重启酒馆生效。")) {
+      return;
+    }
+    _UPDATE_RESTORING = true;
+    _renderUpdateModalBody();
+    try {
+      var res = await fetch("/api/update/backups/restore", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ backup_id: backupId }),
+      });
+      var data = await res.json();
+      if (!res.ok || !data.ok) throw new Error((data && data.error) || "还原失败");
+      if (typeof toast === "function") toast("↩️ " + (data.message || "源码已还原，请重启酒馆"));
+      var statusEl = document.getElementById("updateApplyStatus");
+      if (statusEl) {
+        statusEl.innerHTML = '<strong style="color:var(--green);">✅ ' + _esc(data.message || "源码已还原！请重启酒馆生效。") + "</strong>";
+      }
+    } catch (err) {
+      if (typeof toast === "function") toast("❌ 还原失败：" + (err.message || err));
+      var statusEl2 = document.getElementById("updateApplyStatus");
+      if (statusEl2) {
+        statusEl2.innerHTML = '<span style="color:var(--red);">❌ 还原失败：' + _esc(err.message || err) + "</span>";
+      }
+    } finally {
+      _UPDATE_RESTORING = false;
+      await loadUpdateBackups();
+    }
+  }
+
+  async function restoreDefaultBuiltins() {
+    if (!confirm("确认恢复默认内置预设/剧本/角色卡？\n\n• 会清空「已删除内置资产」记录，并补齐本地缺失的默认资产；\n• 绝不会覆盖你已存在或修改过的任何文件。")) {
+      return;
+    }
+    try {
+      var res = await fetch("/api/builtins/restore_defaults", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fetch_remote: false }),
+      });
+      var data = await res.json();
+      if (!res.ok || !data.ok) throw new Error((data && data.error) || "恢复失败");
+      if (data.needs_remote_fetch && !isAndroidEnv()) {
+        if (confirm((data.message || "当前为便携版，缺少本地默认源。") + "\n\n是否从官方 GitHub Release 拉取并补齐缺失的默认预设（仅补缺失，不覆盖现有文件）？")) {
+          var res2 = await fetch("/api/builtins/restore_defaults", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ fetch_remote: true }),
+          });
+          var data2 = await res2.json();
+          if (!res2.ok || !data2.ok) throw new Error((data2 && data2.error) || "联网补齐失败");
+          data = data2;
+        }
+      }
+      if (typeof toast === "function") toast("♻️ " + (data.message || "已恢复默认内置预设"));
+      if (typeof refresh === "function") await refresh(true);
+    } catch (err) {
+      if (typeof toast === "function") toast("❌ 恢复失败：" + (err.message || err));
+    }
+  }
+
   function openUpdateModal(forceRefresh) {
     var modal = document.getElementById("updateModal");
     if (!modal) return;
     modal.classList.add("open");
+    loadUpdateBackups();
     if (forceRefresh || !_UPDATE_INFO) {
       checkUpdatesNow({ silent: false });
     } else {
@@ -289,6 +432,7 @@
       if (typeof toast === "function") toast("⚡ 无损热更新完成！重启酒馆即可体验新版");
       if (_UPDATE_INFO) _UPDATE_INFO.has_update = false;
       _syncUpdateBadges();
+      loadUpdateBackups();
     } catch (err) {
       if (statusEl) {
         statusEl.innerHTML = '<span style="color:var(--red);">❌ 更新失败：' + _esc(err.message || err) + "</span>";
@@ -326,6 +470,10 @@
   window.checkUpdatesNow = checkUpdatesNow;
   window.applyHotUpdateNow = applyHotUpdateNow;
   window.syncUpdaterBadges = _syncUpdateBadges;
+  window.loadUpdateBackups = loadUpdateBackups;
+  window.openUpdateBackupsFolder = openUpdateBackupsFolder;
+  window.restoreUpdateBackupNow = restoreUpdateBackupNow;
+  window.restoreDefaultBuiltins = restoreDefaultBuiltins;
 
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", _initPassiveCheck);

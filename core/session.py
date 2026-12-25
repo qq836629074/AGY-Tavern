@@ -30,7 +30,13 @@ from .codex_parser import (
     merge_player_updates,
     parse_entity_spec,
 )
-from .codex_schema import detect_genre_id, resolve_codex_schema
+from .codex_schema import (
+    detect_genre_id,
+    merge_custom_sections_values,
+    normalize_custom_sections_values,
+    resolve_active_codex_template,
+    resolve_codex_schema,
+)
 from .dice import DEFAULT_DC, extract_stat_bonus, roll_check, roll_raw_d100
 from .lorebook import evaluate_lorebooks
 from .memory import (
@@ -51,6 +57,7 @@ from .models import (
     safe_id_path,
     slugify,
 )
+from .updater import record_deleted_builtin, unrecord_deleted_builtin
 
 DEFAULT_DISTILL_PREFETCH_CONFIG: dict[str, Any] = {
     "enabled": True,
@@ -901,7 +908,9 @@ class TavernStore:
         sc["director_rules"] = [str(r).strip() for r in (sc.get("director_rules") or []) if str(r).strip()]
         sc["cast_pool"] = [str(c).strip() for c in (sc.get("cast_pool") or []) if str(c).strip()]
         with self._store_lock():
-            self._write_json(safe_id_path(self.scenarios_dir, sc_id, ".json"), sc)
+            out_path = safe_id_path(self.scenarios_dir, sc_id, ".json")
+            self._write_json(out_path, sc)
+        unrecord_deleted_builtin(self.root, f"data/scenarios/{out_path.name}")
         return sc
 
     def delete_character(self, char_id: str) -> bool:
@@ -910,6 +919,7 @@ class TavernStore:
             existed = path.exists()
             if existed:
                 path.unlink()
+                record_deleted_builtin(self.root, f"data/characters/{path.name}")
             try:
                 av = safe_id_path(self.avatars_dir, char_id, ".png")
                 av.unlink(missing_ok=True)
@@ -923,6 +933,7 @@ class TavernStore:
             existed = path.exists()
             if existed:
                 path.unlink()
+                record_deleted_builtin(self.root, f"data/scenarios/{path.name}")
             return existed
 
     def delete_lorebook(self, book_id: str) -> bool:
@@ -931,6 +942,7 @@ class TavernStore:
             existed = path.exists()
             if existed:
                 path.unlink()
+                record_deleted_builtin(self.root, f"data/lorebooks/{path.name}")
             return existed
 
     def delete_lore_entry(self, book_id: str, uid: str) -> bool:
@@ -957,7 +969,9 @@ class TavernStore:
             "custom": True,
         }
         with self._store_lock():
-            self._write_json(safe_id_path(self.presets_dir, pid, ".json"), preset)
+            out_path = safe_id_path(self.presets_dir, pid, ".json")
+            self._write_json(out_path, preset)
+        unrecord_deleted_builtin(self.root, f"data/presets/{out_path.name}")
         return preset
 
     def delete_preset(self, preset_id: str) -> bool:
@@ -969,6 +983,7 @@ class TavernStore:
             existed = path.exists()
             if existed:
                 path.unlink()
+                record_deleted_builtin(self.root, f"data/presets/{path.name}")
             cfg = self.get_config()
             if cfg.get("default_preset") == preset_id:
                 rem = sorted(self.presets_dir.glob("*.json"))
@@ -1813,11 +1828,14 @@ class TavernStore:
         entity_scan = user_input + "\n" + (_effective_text(base_node) if base_node else "")
         triggered_entities = match_entities(entities, entity_scan)
 
-        # Tier-3 Memory Recall (alias-aware BM25 over older floors outside recent window)
+        # Tier-3 Memory Recall (alias-aware BM25 over ALL floors not present in recent_window,
+        # including archived floors that fell inside sliced_chain)
+        recent_floors = {int(item["floor"]) for item in recent_window}
         recalled_memories = recall_older_floors(
             chain=scan_chain,
             query_text=user_input,
-            exclude_recent=len(sliced_chain),
+            exclude_recent=0,
+            exclude_floors=recent_floors,
             top_k=5,
             entities=entities,
             raw_facts=raw_facts,
@@ -1954,6 +1972,7 @@ class TavernStore:
             "preset": preset,
             "scenario": session.get("scenario"),
             "codex_schema": self.get_session_codex_schema(session),
+            "codex_template": resolve_active_codex_template(self.root, session.get("id")),
             "player_profile": self.ensure_player_profile(session),
             "known_companions": [
                 {
@@ -3261,6 +3280,11 @@ class TavernStore:
                 "events": events,
                 "relations": relations,
                 "items": items,
+                "custom_sections": (
+                    normalize_custom_sections_values(entity.get("custom_sections"))
+                    if "custom_sections" in entity
+                    else normalize_custom_sections_values(prev_e.get("custom_sections"))
+                ),
                 "auto_discovered": bool(entity.get("auto_discovered", prev_e.get("auto_discovered", False))),
                 "promoted_card_id": prev_e.get("promoted_card_id"),
                 "avatar_key": entity.get("avatar_key") or prev_e.get("avatar_key"),
@@ -3958,6 +3982,27 @@ class TavernStore:
             if summary_val:
                 session["memory_summary"] = merge_summary_safely(session.get("memory_summary", ""), summary_val)
                 session["summary_stale"] = False
+
+            custom_sec_map = m.get("entity_custom_sections")
+            if isinstance(custom_sec_map, dict) and custom_sec_map:
+                ents_mut = dict(session.get("entities") or {})
+                active_tpl = resolve_active_codex_template(self.root, session.get("id"))
+                changed_cs = False
+                for ent_name, sec_updates in custom_sec_map.items():
+                    if not isinstance(sec_updates, dict):
+                        continue
+                    ekey = find_existing_entity_key(ents_mut, name=str(ent_name))
+                    if ekey and ekey in ents_mut:
+                        rec_cs = dict(ents_mut[ekey])
+                        rec_cs["custom_sections"] = merge_custom_sections_values(
+                            rec_cs.get("custom_sections"),
+                            sec_updates,
+                            template=active_tpl,
+                        )
+                        ents_mut[ekey] = rec_cs
+                        changed_cs = True
+                if changed_cs:
+                    session["entities"] = ents_mut
 
             target_floor = int(node.get("floor", 0))
             facts_list = _as_str_list(m.get("facts"))

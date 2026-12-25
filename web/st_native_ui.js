@@ -424,13 +424,35 @@
         "</div>" +
         guidedHtml +
         '<div><div style="font-size:12px;font-weight:700;margin-bottom:5px;">📖 上一轮注入的世界书词条（' + loreList.length + ' 条）</div><div style="display:flex;flex-wrap:wrap;gap:5px;">' + loreHtml + "</div></div>" +
-        '<details style="font-size:12px;background:var(--bg-sub);border:1px solid var(--border);border-radius:8px;padding:7px 10px;">' +
-        '  <summary style="cursor:pointer;color:var(--text-em);">👁️ 查看静态系统前缀 & 本轮动态尾部预览（只读）</summary>' +
-        '  <div style="margin-top:6px;font-weight:700;color:var(--accent);">静态前缀前 600 字：</div>' +
-        '  <pre style="white-space:pre-wrap;font-size:11px;max-height:140px;overflow:auto;margin:4px 0 8px;">' + _esc(info.system_preview || "") + "</pre>" +
-        '  <div style="font-weight:700;color:var(--gold);">本轮动态尾部前 1200 字：</div>' +
-        '  <pre style="white-space:pre-wrap;font-size:11px;max-height:180px;overflow:auto;margin:4px 0 0;">' + _esc(info.tail_preview || "") + "</pre>" +
+        '<details style="font-size:12px;background:var(--bg-sub);border:1px solid var(--border);border-radius:8px;padding:7px 10px;margin-top:6px;">' +
+        '  <summary style="cursor:pointer;color:var(--accent);font-weight:700;">🧊 静态系统前缀全文（共 ' + Number(info.system_chars || (info.system_full || info.system_preview || "").length) + ' 字）</summary>' +
+        '  <div style="display:flex;justify-content:flex-end;margin:6px 0 4px;">' +
+        '    <button type="button" class="btn sm" id="piCopySysBtn">📋 复制静态前缀</button>' +
+        '  </div>' +
+        '  <pre id="piSysFullPre" style="white-space:pre-wrap;word-break:break-word;font-size:11px;max-height:38vh;overflow:auto;margin:0;padding:8px;border-radius:6px;background:var(--bg);border:1px solid var(--border);">' + _esc(info.system_full || info.system_preview || "") + "</pre>" +
+        "</details>" +
+        '<details style="font-size:12px;background:var(--bg-sub);border:1px solid var(--border);border-radius:8px;padding:7px 10px;margin-top:6px;">' +
+        '  <summary style="cursor:pointer;color:var(--gold);font-weight:700;">⚡ 本轮动态尾部全文（共 ' + Number(info.tail_chars || (info.tail_full || info.tail_preview || "").length) + ' 字）</summary>' +
+        '  <div style="display:flex;justify-content:flex-end;margin:6px 0 4px;">' +
+        '    <button type="button" class="btn sm" id="piCopyTailBtn">📋 复制动态尾部</button>' +
+        '  </div>' +
+        '  <pre id="piTailFullPre" style="white-space:pre-wrap;word-break:break-word;font-size:11px;max-height:38vh;overflow:auto;margin:0;padding:8px;border-radius:6px;background:var(--bg);border:1px solid var(--border);">' + _esc(info.tail_full || info.tail_preview || "") + "</pre>" +
         "</details>";
+      var _copyText = function (txt, label) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(txt).then(function () {
+            if (typeof toast === "function") toast("📋 已复制" + label);
+          }).catch(function () {
+            if (typeof toast === "function") toast("复制失败，请手动选中文本复制");
+          });
+        } else if (typeof toast === "function") {
+          toast("当前环境不支持一键复制，请手动选中文本复制");
+        }
+      };
+      var sysBtn = document.getElementById("piCopySysBtn");
+      if (sysBtn) sysBtn.onclick = function () { _copyText(String(info.system_full || info.system_preview || ""), "静态系统前缀"); };
+      var tailBtn = document.getElementById("piCopyTailBtn");
+      if (tailBtn) tailBtn.onclick = function () { _copyText(String(info.tail_full || info.tail_preview || ""), "本轮动态尾部"); };
     } catch (err) {
       modal.querySelector(".modal").innerHTML =
         '<div style="color:var(--red);">读取上下文透视数据失败：' + _esc(err.message || err) + "</div>";

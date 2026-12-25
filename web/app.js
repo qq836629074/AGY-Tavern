@@ -498,6 +498,17 @@ function _buildTopbarActPopoverInnerHtml(sess) {
       ${cov && (covReady > 0 || covTotal > 0) ? `<div class="topbar-act-pop-meta">📚 原著就绪：<strong>${covReady}</strong> / ${covTotal} 章 · 覆盖至第 ${Number(cov.act_count || totalActs)} 幕</div>` : ""}
     </div>
     ${nextPending ? `<div class="topbar-act-pop-next"><span>下一幕预告：</span>${esc(nextPending.title || "")}</div>` : `<div class="topbar-act-pop-next"><span>下一幕：</span>将自动续切后续章节或由 AI 自由续写</div>`}
+    <div style="margin:6px 0;padding:7px 9px;border-radius:8px;background:var(--bg-sub);border:1px solid var(--border);font-size:11.5px;display:flex;flex-direction:column;gap:5px;">
+      <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
+        <input type="checkbox" id="actAutoArchiveChk" ${sess.auto_archive_on_act_switch ? "checked" : ""} onchange="saveActSwitchSettings()" />
+        <span>🗜️ 换幕时自动压缩上一幕剧情（3 步流水线）</span>
+      </label>
+      <div style="display:flex;align-items:center;gap:6px;color:var(--text-muted);padding-left:20px;">
+        <span>保留末尾</span>
+        <input type="number" id="actKeepRecentInput" min="1" max="10" value="${Number(sess.auto_archive_keep_recent || 3)}" style="width:52px;padding:2px 6px;" onchange="saveActSwitchSettings()" />
+        <span>楼衔接文风（建议 2~4 楼）</span>
+      </div>
+    </div>
     <div class="topbar-act-pop-foot">
       <button type="button" id="topbarNextActBtn" class="btn sm primary" style="flex:1;justify-content:center;" onclick="advanceToNextActFromTopbar(this)">${nextBtnLabel}</button>
       <button type="button" class="btn sm" onclick="closeTopbarActPopover(); if(window.innerWidth<=768 && window.MobileNav){ window.MobileNav.toggle('right'); } else if(window.LayoutUI && document.getElementById('appShell')?.classList.contains('right-collapsed')){ window.LayoutUI.toggleRight(); }">📋 全部幕</button>
@@ -574,10 +585,139 @@ function closeTopbarActPopover() {
   if (pop) pop.classList.remove("open");
 }
 
+async function saveActSwitchSettings() {
+  const sess = DATA && DATA.active_session;
+  const chk = document.getElementById("actAutoArchiveChk");
+  const keepEl = document.getElementById("actKeepRecentInput");
+  const enabled = Boolean(chk && chk.checked);
+  const keepRecent = Math.max(1, Math.min(10, Number((keepEl && keepEl.value) || 3) || 3));
+  try {
+    const res = await api("/api/session/act_switch_settings", {
+      session_id: sess ? sess.id : "",
+      auto_archive_on_act_switch: enabled,
+      auto_archive_keep_recent: keepRecent,
+    });
+    if (res && res.ok) {
+      if (sess) {
+        sess.auto_archive_on_act_switch = enabled;
+        sess.auto_archive_keep_recent = keepRecent;
+      }
+      toast(enabled ? `🗜️ 已开启换幕自动压缩（保留末尾 ${keepRecent} 楼）` : "已关闭换幕自动压缩");
+    }
+  } catch (err) {
+    toast(`保存换幕设置失败：${err.message || err}`);
+  }
+}
+
+let _ACT_PIPE_STATE = { runId: "", sid: "", keepRecent: 3, steps: { 1: null, 2: null, 3: null }, running: false };
+
+function _renderActPipelineModal() {
+  let modal = document.getElementById("actPipelineModal");
+  if (!modal) {
+    modal = document.createElement("div");
+    modal.id = "actPipelineModal";
+    modal.className = "modal-backdrop";
+    modal.onclick = e => { if (e.target === modal && !_ACT_PIPE_STATE.running) modal.classList.remove("open"); };
+    document.body.appendChild(modal);
+  }
+  const labels = {
+    1: "1/3 压缩上一幕进回忆录",
+    2: "2/3 读原著蒸馏新幕世界书与大纲",
+    3: "3/3 主模型生成新幕开场正文",
+  };
+  let failedStep = 0;
+  const rows = [1, 2, 3].map(s => {
+    const st = _ACT_PIPE_STATE.steps[s];
+    const status = st ? st.status : "pending";
+    if (status === "failed" && !failedStep) failedStep = s;
+    const icon = status === "done" ? "✅" : (status === "skipped" ? "⏭️" : (status === "failed" ? "❌" : (status === "running" ? "⏳" : "○")));
+    const color = status === "done" ? "var(--green)" : (status === "failed" ? "var(--red)" : (status === "running" ? "var(--accent)" : "var(--text-muted)"));
+    return `
+      <div style="padding:9px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg-sub);display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
+        <div style="min-width:0;flex:1;">
+          <div style="font-weight:700;font-size:13px;color:${color};">${icon} ${labels[s]}</div>
+          <div class="meta-text" style="font-size:11.5px;margin-top:3px;">${esc((st && (st.detail || st.error)) || (status === "running" ? "正在执行中…" : "等待执行"))}</div>
+        </div>
+        ${status === "failed" && !_ACT_PIPE_STATE.running ? `<button type="button" class="btn sm primary" onclick="runActTransitionPipelineFromStep(${s})">🔄 重试第 ${s} 步</button>` : ""}
+      </div>
+    `;
+  }).join("");
+  const allDone = [1, 2, 3].every(s => _ACT_PIPE_STATE.steps[s] && (_ACT_PIPE_STATE.steps[s].status === "done" || _ACT_PIPE_STATE.steps[s].status === "skipped"));
+  modal.innerHTML = `
+    <div class="modal" style="width:min(540px,94vw);">
+      <div style="display:flex;justify-content:space-between;align-items:center;">
+        <h3 style="margin:0;">🎬 换幕自动压缩流水线</h3>
+        <button type="button" class="btn sm" ${_ACT_PIPE_STATE.running ? "disabled" : ""} onclick="document.getElementById('actPipelineModal').classList.remove('open')">✕</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px;">${rows}</div>
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
+        ${allDone ? `<button type="button" class="btn primary" onclick="document.getElementById('actPipelineModal').classList.remove('open')">✓ 完成并返回剧场</button>` : ""}
+        ${!allDone && !_ACT_PIPE_STATE.running ? `<button type="button" class="btn" onclick="document.getElementById('actPipelineModal').classList.remove('open')">先关闭</button>` : ""}
+      </div>
+    </div>
+  `;
+  modal.classList.add("open");
+}
+
+async function runActTransitionPipelineFromStep(startStep) {
+  if (_ACT_PIPE_STATE.running) return;
+  _ACT_PIPE_STATE.running = true;
+  for (let step = startStep; step <= 3; step++) {
+    const cur = _ACT_PIPE_STATE.steps[step];
+    if (cur && (cur.status === "done" || cur.status === "skipped")) continue;
+    _ACT_PIPE_STATE.steps[step] = { status: "running", detail: "正在执行…" };
+    _renderActPipelineModal();
+    try {
+      const res = await api("/api/session/act_transition_step", {
+        session_id: _ACT_PIPE_STATE.sid,
+        step,
+        run_id: _ACT_PIPE_STATE.runId,
+        keep_recent: _ACT_PIPE_STATE.keepRecent,
+        use_llm: true,
+      });
+      if (!res || !res.ok) {
+        _ACT_PIPE_STATE.steps[step] = (res && res.step_result) || { status: "failed", error: (res && res.error) || "执行失败" };
+        _ACT_PIPE_STATE.running = false;
+        _renderActPipelineModal();
+        return;
+      }
+      _ACT_PIPE_STATE.steps[step] = res.step_result || { status: "done", detail: "完成" };
+      _renderActPipelineModal();
+    } catch (err) {
+      _ACT_PIPE_STATE.steps[step] = { status: "failed", error: err.message || String(err) };
+      _ACT_PIPE_STATE.running = false;
+      _renderActPipelineModal();
+      return;
+    }
+  }
+  _ACT_PIPE_STATE.running = false;
+  _renderActPipelineModal();
+  toast("🎬 换幕 3 步流水线执行完成！");
+  await refresh(true);
+  if (typeof syncPrefetchStatusForSession === "function") {
+    syncPrefetchStatusForSession(_ACT_PIPE_STATE.sid);
+  }
+  _syncTopbarActPopoverIfOpen();
+}
+
 async function advanceToNextActFromTopbar(btnEl = null) {
   const sess = DATA && DATA.active_session;
   const sid = sess ? sess.id : "";
   if (!sid) return toast("当前未进入剧本会话");
+  if (sess && sess.auto_archive_on_act_switch) {
+    closeTopbarActPopover();
+    const keepRecent = Math.max(1, Math.min(10, Number(sess.auto_archive_keep_recent || 3) || 3));
+    _ACT_PIPE_STATE = {
+      runId: "act_" + Date.now().toString(36),
+      sid,
+      keepRecent,
+      steps: { 1: null, 2: null, 3: null },
+      running: false,
+    };
+    _renderActPipelineModal();
+    await runActTransitionPipelineFromStep(1);
+    return;
+  }
   const prevText = btnEl ? btnEl.textContent : "";
   if (btnEl) {
     btnEl.disabled = true;
@@ -1949,9 +2089,10 @@ function renderCodex() {
         <button class="codex-subtab ${CODEX_SUBTAB === "characters" ? "active" : ""}" onclick="CODEX_SUBTAB='characters';renderCodex()">👥 角色栏 (${characters.length})</button>
         <button class="codex-subtab ${CODEX_SUBTAB === "graph" ? "active" : ""}" style="${CODEX_SUBTAB === "graph" ? "border-color:var(--accent);background:rgba(155,135,245,0.2);" : ""}" onclick="CODEX_SUBTAB='graph';renderCodex()">🕸️ 关系星图</button>
       </div>
-      <div style="display:flex;align-items:center;gap:6px;font-size:12px;">
+      <div style="display:flex;align-items:center;gap:6px;font-size:12px;flex-wrap:wrap;">
         <span style="color:var(--text-muted);">世界观自适应模板：</span>
         <select title="开局已自动按当前世界观匹配，也可随时手动微调" onchange="switchCodexGenre(this.value)">${genreOpts}</select>
+        <button type="button" class="btn sm" onclick="if(window.CodexTemplateUI) window.CodexTemplateUI.openCodexTemplateModal()">⚙️ 模板设置</button>
       </div>
     </div>
   `;
@@ -2112,6 +2253,12 @@ function renderCodex() {
               `;
             })() : ""}
 
+            ${(() => {
+              const activeTpl = (window.CodexTemplateUI && typeof window.CodexTemplateUI.getActiveCodexTemplate === "function")
+                ? window.CodexTemplateUI.getActiveCodexTemplate()
+                : { blocks: [{ id: "basic", enabled: true }, { id: "combat", enabled: true }, { id: "events", enabled: true }, { id: "relations", enabled: true }, { id: "items", enabled: true }], custom_sections: [] };
+              const blockMap = {
+                basic: `
             <div class="codex-sec">
               <div class="codex-sec-title gold">📋 基本信息</div>
               <div class="codex-kv">
@@ -2121,8 +2268,8 @@ function renderCodex() {
                 <div style="grid-column:span 2"><span style="color:var(--text-muted)">${esc(EL.status)}：</span>${fmtField(ent.status, "暂无最新动向")}</div>
                 <div style="grid-column:span 2"><span style="color:var(--text-muted)">${esc(EL.summary)}：</span>${fmtField(ent.summary, "待剧情刻画")}</div>
               </div>
-            </div>
-
+            </div>`,
+                combat: `
             <div class="codex-sec">
               <div class="codex-sec-title">${isKidTab ? esc(OL.sec2_title) : esc(EL.sec2_title)}</div>
               <div class="codex-kv">
@@ -2132,30 +2279,38 @@ function renderCodex() {
                 <div><span style="color:var(--text-muted)">${esc(EL.sec2_condition)}：</span>${esc(cb.condition || "良好")}</div>
                 <div style="grid-column:span 2"><span style="color:var(--text-muted)">${esc(EL.sec2_skills)}：</span>${fmtField(cb.skills, "尚未在剧情中展现")}</div>
               </div>
-            </div>
-
+            </div>`,
+                events: `
             <div class="codex-sec">
               <div class="codex-sec-title">${isKidTab ? "📖 成长经历" : esc(EL.events_title)} (${evs.length})</div>
               ${evs.length
                 ? `<ul class="event-list">${evs.map(ev => `<li>${esc(ev)}</li>`).join("")}</ul>`
                 : `<span style="color:var(--text-muted);">暂无已记录事件</span>`}
-            </div>
-
-            ${(isCompTab || isKidTab) ? `
+            </div>`,
+                relations: (isCompTab || isKidTab) ? `
               <div class="codex-sec">
                 <div class="codex-sec-title pink">${isKidTab ? "💞 亲情与家庭关系" : esc(EL.relations_title)}</div>
                 <div><span style="color:var(--text-muted)">羁绊阶段：</span><strong>${esc(rel.bond || (isKidTab ? "血脉骨肉" : "信赖伙伴"))}</strong>${isCompTab && ent.affection != null ? ` <span class="tag">好感 ${ent.affection}/100</span>` : ""}</div>
                 <div style="margin-top:3px;"><span style="color:var(--text-muted)">${isKidTab ? "对父母的印象" : "对主角看法"}：</span>${esc(rel.to_player || "彼此信赖，愿意并肩同行")}</div>
                 ${(rel.others && rel.others.length) ? `<div style="margin-top:4px;color:var(--text-muted);">与其他人：${rel.others.map(x => `<span class="tag">${esc(x)}</span>`).join(" ")}</div>` : ""}
-              </div>
-
+              </div>` : "",
+                items: (isCompTab || isKidTab) ? `
               <div class="codex-sec">
                 <div class="codex-sec-title gold">${isKidTab ? "🎒 纪念与随身物品" : esc(EL.items_title)} (${items.length})</div>
                 ${items.length
                   ? `<div style="display:flex;flex-wrap:wrap;gap:5px;">${items.map(it => `<span class="tag gold">${esc(it)}</span>`).join("")}</div>`
                   : `<span style="color:var(--text-muted);">暂无特殊随身物品或赠礼</span>`}
-              </div>
-            ` : ""}
+              </div>` : "",
+              };
+              const orderedBlocks = (Array.isArray(activeTpl.blocks) ? activeTpl.blocks : [])
+                .filter(b => b && b.enabled !== false && blockMap[b.id])
+                .map(b => blockMap[b.id])
+                .join("");
+              const customSecHtml = (window.CodexTemplateUI && typeof window.CodexTemplateUI.renderCustomSectionsHtml === "function")
+                ? window.CodexTemplateUI.renderCustomSectionsHtml(ent, activeTpl)
+                : "";
+              return orderedBlocks + customSecHtml;
+            })()}
 
             <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;padding-top:4px;">
               ${isCompTab ? `
@@ -2304,6 +2459,9 @@ function openEntityEditModal(entityId) {
   document.getElementById("eeToPlayer").value = rel.to_player || "";
   document.getElementById("eeOthers").value = (rel.others || []).join("\n");
   document.getElementById("eeItems").value = ent ? (ent.items || []).join(", ") : "";
+  if (window.CodexTemplateUI && typeof window.CodexTemplateUI.renderEntityCustomSectionsEditor === "function") {
+    window.CodexTemplateUI.renderEntityCustomSectionsEditor(ent);
+  }
   openModal("entityEditModal");
 }
 
@@ -2340,6 +2498,9 @@ async function submitEntityEdit() {
       others,
     },
     items,
+    custom_sections: (window.CodexTemplateUI && typeof window.CodexTemplateUI.collectEntityCustomSectionsFromEditor === "function")
+      ? window.CodexTemplateUI.collectEntityCustomSectionsFromEditor()
+      : undefined,
   });
   closeModal("entityEditModal");
   toast(`已保存人物档案：${name}`);
@@ -2562,7 +2723,7 @@ function renderScenarios() {
     ? window.QuickGenUI.renderQuickGenBannerHtml("scenario")
     : "";
   if (!scenarios.length) {
-    body.innerHTML = `${qgScenHtml}<div class="empty-state"><h2>还没有剧本喔～</h2><p style="margin-bottom:14px;">在上方输入一句话让 AI 生成知名 IP 剧本，或点击右上角「＋ 创建自定义剧本」！</p></div>`;
+    body.innerHTML = `${qgScenHtml}<div class="empty-state"><h2>还没有剧本喔～</h2><p style="margin-bottom:14px;">在上方输入一句话让 AI 生成知名 IP 剧本，或点击右上角「＋ 创建自定义剧本」！</p><button class="btn sm" type="button" onclick="if(typeof restoreDefaultBuiltins==='function') restoreDefaultBuiltins()">♻️ 恢复默认内置预设</button></div>`;
     return;
   }
   body.innerHTML = `
@@ -2571,7 +2732,10 @@ function renderScenarios() {
       <div style="flex:1 1 320px;">
         📜 <strong style="color:var(--text);">章节剧本导演模式：</strong>按剧本章节一幕一幕推进（支持从任意章节切入或顺序连载通关），沿途首次登场的人物会自动收录进右侧「👥 邂逅人物图鉴」。
       </div>
-      <button class="btn sm primary" style="flex-shrink:0;" onclick="switchTab('novels')">🚀 从小说秒开极速直读</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;flex-shrink:0;">
+        <button class="btn sm" type="button" onclick="if(typeof restoreDefaultBuiltins==='function') restoreDefaultBuiltins()" title="清空已删除内置资产记录并补齐缺失的默认剧本/角色/世界书/预设">♻️ 恢复默认内置预设</button>
+        <button class="btn sm primary" style="flex-shrink:0;" onclick="switchTab('novels')">🚀 从小说秒开极速直读</button>
+      </div>
     </div>
     <div class="card-grid">
       ${scenarios.map(sc => {

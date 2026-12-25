@@ -15,7 +15,7 @@ let _AMB_LEDGE_KEY = "";
 let _AMB_SETTLED_PETALS = [];
 let _AMB_CANVAS = null;
 
-let TTS_PREFS = { engine: "auto", edgeVoice: "zh-CN-XiaoxiaoNeural", voiceURI: "", rate: 1.05, autoRead: false };
+let TTS_PREFS = { engine: "auto", edgeVoice: "zh-CN-XiaoxiaoNeural", voiceURI: "", nativeVoiceName: "", rate: 1.05, autoRead: false };
 let TTS_SPEAKING_FLOOR = null;
 let TTS_QUEUE = [];
 let TTS_STOP_TOKEN = 0;
@@ -64,6 +64,7 @@ function _loadImmersionPrefs() {
           engine: eng,
           edgeVoice: String(parsed.edgeVoice || "zh-CN-XiaoxiaoNeural"),
           voiceURI: String(parsed.voiceURI || ""),
+          nativeVoiceName: String(parsed.nativeVoiceName || ""),
           rate: Math.max(0.7, Math.min(1.8, Number(parsed.rate || 1.05))),
           autoRead: Boolean(parsed.autoRead),
         };
@@ -551,6 +552,143 @@ function isTtsSupported() {
   return typeof window !== "undefined" && "speechSynthesis" in window && typeof SpeechSynthesisUtterance !== "undefined";
 }
 
+/* ---- Android native TextToSpeech bridge (window.AgyAndroid) ---- */
+let _TTS_NATIVE_UTT_ID = "";
+let _TTS_NATIVE_QUEUE = null;
+
+function _hasAndroidNativeTts() {
+  try {
+    return Boolean(window.AgyAndroid && typeof window.AgyAndroid.speakNativeTts === "function");
+  } catch {
+    return false;
+  }
+}
+
+function _androidNativeTtsReady() {
+  try {
+    const b = window.AgyAndroid;
+    return Boolean(b && typeof b.isNativeTtsAvailable === "function" && b.isNativeTtsAvailable());
+  } catch {
+    return false;
+  }
+}
+
+/** "ready" | "initializing" | "failed" | "none" */
+function _androidNativeTtsStatus() {
+  if (!_hasAndroidNativeTts()) return "none";
+  try {
+    const b = window.AgyAndroid;
+    if (typeof b.getNativeTtsStatus === "function") return String(b.getNativeTtsStatus() || "initializing");
+    return _androidNativeTtsReady() ? "ready" : "initializing";
+  } catch {
+    return "failed";
+  }
+}
+
+function _androidNativeTtsVoices() {
+  try {
+    const b = window.AgyAndroid;
+    if (!b || typeof b.getNativeTtsVoices !== "function") return [];
+    const parsed = JSON.parse(String(b.getNativeTtsVoices() || "{}"));
+    return Array.isArray(parsed && parsed.voices) ? parsed.voices : [];
+  } catch {
+    return [];
+  }
+}
+
+function openSystemTtsSettings() {
+  try {
+    if (window.AgyAndroid && typeof window.AgyAndroid.openSystemTtsSettings === "function") {
+      window.AgyAndroid.openSystemTtsSettings();
+      return;
+    }
+  } catch {}
+  toast("请在系统设置中搜索「文字转语音」选择朗读引擎");
+}
+
+function retryNativeTts() {
+  try {
+    const b = window.AgyAndroid;
+    if (b && typeof b.retryNativeTts === "function") b.retryNativeTts();
+    else if (b && typeof b.isNativeTtsAvailable === "function") b.isNativeTtsAvailable();
+  } catch {}
+  toast("🔄 正在重新初始化手机系统朗读引擎…");
+  setTimeout(_refreshSettingsTtsVoiceSelect, 1500);
+}
+
+/** System engine available = Android native TTS ready, or browser Web Speech. */
+function _systemTtsAvailable() {
+  return _androidNativeTtsReady() || isTtsSupported();
+}
+
+function _speakChunksNative(chunks, token, fallbackPrefix) {
+  const queue = chunks.slice();
+  _TTS_NATIVE_QUEUE = { token, queue, fallbackPrefix };
+  const speakNext = () => {
+    if (token !== TTS_STOP_TOKEN) return;
+    if (!queue.length) {
+      _TTS_NATIVE_UTT_ID = "";
+      TTS_SPEAKING_FLOOR = null;
+      _refreshTtsButtons();
+      return;
+    }
+    const seg = queue.shift();
+    const uttId = `agy_tav_${token}_${Date.now()}_${queue.length}`;
+    _TTS_NATIVE_UTT_ID = uttId;
+    _TTS_NATIVE_QUEUE.next = speakNext;
+    let ok = false;
+    try {
+      ok = window.AgyAndroid.speakNativeTts(seg, TTS_PREFS.nativeVoiceName || "", Number(TTS_PREFS.rate || 1.05), uttId);
+    } catch (err) {
+      ok = false;
+    }
+    if (!ok) {
+      _TTS_NATIVE_UTT_ID = "";
+      TTS_SPEAKING_FLOOR = null;
+      _refreshTtsButtons();
+      toast("⚠️ 手机系统朗读启动失败，请在设置里检查「文字转语音」引擎或切换「✨ Edge」");
+    }
+  };
+  speakNext();
+}
+
+function _handleTavernNativeTtsEvent(payload) {
+  if (!payload || typeof payload !== "object") return;
+  const ev = String(payload.event || "");
+  if (ev === "ready" || ev === "init_failed") {
+    _refreshSettingsTtsVoiceSelect();
+    return;
+  }
+  const id = String(payload.id || "");
+  if (!id || id !== _TTS_NATIVE_UTT_ID || !_TTS_NATIVE_QUEUE) return;
+  if (_TTS_NATIVE_QUEUE.token !== TTS_STOP_TOKEN) return;
+  if (ev === "done") {
+    if (typeof _TTS_NATIVE_QUEUE.next === "function") _TTS_NATIVE_QUEUE.next();
+  } else if (ev === "error") {
+    _TTS_NATIVE_UTT_ID = "";
+    TTS_SPEAKING_FLOOR = null;
+    _refreshTtsButtons();
+    toast(`⚠️ ${String(payload.error || "手机系统朗读异常")}`);
+  }
+}
+
+(function _installTavernNativeTtsMux() {
+  if (typeof window === "undefined") return;
+  const listeners = (window.__agyNativeTtsListeners = window.__agyNativeTtsListeners || []);
+  const prev = window.__agyNativeTtsEvent;
+  if (typeof prev === "function" && !prev.__agyMux && listeners.indexOf(prev) < 0) listeners.push(prev);
+  if (listeners.indexOf(_handleTavernNativeTtsEvent) < 0) listeners.push(_handleTavernNativeTtsEvent);
+  if (!prev || !prev.__agyMux) {
+    const mux = function (payload) {
+      (window.__agyNativeTtsListeners || []).slice().forEach((fn) => {
+        try { fn(payload); } catch {}
+      });
+    };
+    mux.__agyMux = true;
+    window.__agyNativeTtsEvent = mux;
+  }
+})();
+
 function _getTavernTtsAudio() {
   if (_TTS_AUDIO_EL) {
     if (document.body && !_TTS_AUDIO_EL.isConnected) {
@@ -773,6 +911,11 @@ function stopTts() {
     } catch {}
   }
   _releaseTavernBlobUrl();
+  if (_TTS_NATIVE_UTT_ID || _TTS_NATIVE_QUEUE) {
+    _TTS_NATIVE_UTT_ID = "";
+    _TTS_NATIVE_QUEUE = null;
+    try { if (_hasAndroidNativeTts() && typeof window.AgyAndroid.stopNativeTts === "function") window.AgyAndroid.stopNativeTts(); } catch {}
+  }
   if (isTtsSupported()) {
     try { window.speechSynthesis.cancel(); } catch {}
   }
@@ -780,6 +923,36 @@ function stopTts() {
 }
 
 function _speakChunksSystem(chunks, token, fallbackPrefix) {
+  if (_hasAndroidNativeTts()) {
+    if (_androidNativeTtsReady()) {
+      _speakChunksNative(chunks, token, fallbackPrefix);
+      return;
+    }
+    if (_androidNativeTtsStatus() !== "failed") {
+      let tries = 0;
+      toast("⏳ 正在初始化手机系统朗读引擎…");
+      const poll = () => {
+        if (token !== TTS_STOP_TOKEN) return;
+        if (_androidNativeTtsReady()) { _speakChunksNative(chunks, token, fallbackPrefix); return; }
+        tries += 1;
+        if (tries >= 20 || _androidNativeTtsStatus() === "failed") {
+          TTS_SPEAKING_FLOOR = null;
+          _refreshTtsButtons();
+          toast("⚠️ 手机系统朗读引擎未就绪：请到设置里点「🔄 重试」或「⚙️ 系统 TTS 设置」，也可切换「✨ Edge」");
+          return;
+        }
+        setTimeout(poll, 200);
+      };
+      setTimeout(poll, 150);
+      return;
+    }
+    if (!isTtsSupported()) {
+      TTS_SPEAKING_FLOOR = null;
+      _refreshTtsButtons();
+      toast("⚠️ 未检测到手机「文字转语音」引擎：请在系统设置安装/启用（如 MultiTTS）后重试，或切换「✨ Edge」");
+      return;
+    }
+  }
   if (!isTtsSupported()) {
     TTS_SPEAKING_FLOOR = null;
     _refreshTtsButtons();
@@ -912,7 +1085,7 @@ async function _speakChunksEdge(chunks, token, allowSystemFallback) {
         _releaseTavernBlobUrl();
         if (token !== TTS_STOP_TOKEN) return;
         const msg = "Edge 音频解码或播放失败";
-        if (allowSystemFallback && isTtsSupported()) {
+        if (allowSystemFallback && _systemTtsAvailable()) {
           toast(`⚠️ ${msg}，已临时改用系统朗读`);
           _speakChunksSystem(chunks.slice(curIdx), token, msg);
         } else {
@@ -929,7 +1102,7 @@ async function _speakChunksEdge(chunks, token, allowSystemFallback) {
       if (token !== TTS_STOP_TOKEN) return;
       const reason = _formatTavernTtsError(err);
       const isAutoplay = err && (err.name === "NotAllowedError" || /notallowederror|autoplay/i.test(String(err.message || "")));
-      if (!isAutoplay && allowSystemFallback && isTtsSupported()) {
+      if (!isAutoplay && allowSystemFallback && _systemTtsAvailable()) {
         toast(`⚠️ Edge 朗读不可用（${reason}），已临时改用系统朗读`);
         _speakChunksSystem(chunks.slice(curIdx), token, `Edge 朗读失败：${reason}`);
         return;
@@ -1004,6 +1177,22 @@ function _buildTtsVoiceOptionsHtml() {
       .map(v => `<option value="${escapeFn(v.name)}" ${v.name === TTS_PREFS.edgeVoice ? "selected" : ""}>✨ ${escapeFn(v.label || v.name)}</option>`)
       .join("");
   }
+  if (_hasAndroidNativeTts()) {
+    const st = _androidNativeTtsStatus();
+    if (st !== "ready") {
+      return st === "failed"
+        ? `<option value="">⚠️ 未检测到手机文字转语音引擎（点「⚙️ 系统 TTS 设置」）</option>`
+        : `<option value="">⏳ 手机系统朗读引擎初始化中…</option>`;
+    }
+    const nv = _androidNativeTtsVoices();
+    return (
+      `<option value="" ${!TTS_PREFS.nativeVoiceName ? "selected" : ""}>⚡ 系统默认离线音色</option>` +
+      nv
+        .slice(0, 60)
+        .map(v => `<option value="${escapeFn(v.name)}" ${v.name === TTS_PREFS.nativeVoiceName ? "selected" : ""}>${v.networkRequired ? "☁️" : "⚡"} ${escapeFn(v.name)} (${escapeFn(v.displayLocale || v.locale || "")})</option>`)
+        .join("")
+    );
+  }
   if (!isTtsSupported()) {
     return `<option value="">当前浏览器不支持系统语音（请切回自动/Edge）</option>`;
   }
@@ -1041,6 +1230,8 @@ function updateTtsEngine(eng) {
 function updateTtsVoice(val) {
   if ((TTS_PREFS.engine || "auto") !== "system") {
     TTS_PREFS.edgeVoice = String(val || "zh-CN-XiaoxiaoNeural");
+  } else if (_hasAndroidNativeTts()) {
+    TTS_PREFS.nativeVoiceName = String(val || "");
   } else {
     TTS_PREFS.voiceURI = String(val || "");
   }
@@ -1099,6 +1290,7 @@ function renderTtsSettingsCard() {
           <button type="button" class="btn sm" onclick="if(typeof openImageSourcesModal==='function') openImageSourcesModal()">🌐 图源测速与管理</button>
           <button id="ttsTestBtn" type="button" class="btn sm ${testing ? "danger" : "primary"}" onclick="testTtsVoice()">${testing ? "⏹ 停止试听" : "▶ 试听测试"}</button>
           <button type="button" class="btn sm" onclick="stopTts();toast('已停止当前朗读')">⏹ 停止</button>
+          ${_hasAndroidNativeTts() ? `<button type="button" class="btn sm" onclick="openSystemTtsSettings()">⚙️ 系统 TTS 设置</button><button type="button" class="btn sm" onclick="retryNativeTts()">🔄 重试原生引擎</button>` : ""}
         </div>
       </div>
       <div class="tts-settings-grid">
@@ -1107,7 +1299,7 @@ function renderTtsSettingsCard() {
           <select id="settingsTtsEngineSel" onchange="updateTtsEngine(this.value)">
             <option value="auto" ${eng === "auto" ? "selected" : ""}>⚡ 自动（优先 Edge 高清）</option>
             <option value="edge" ${eng === "edge" ? "selected" : ""}>✨ 仅 Edge 高清语音</option>
-            <option value="system" ${eng === "system" ? "selected" : ""}>🔊 浏览器系统语音</option>
+            <option value="system" ${eng === "system" ? "selected" : ""}>${_hasAndroidNativeTts() ? "🔊 手机系统语音（原生离线）" : "🔊 浏览器系统语音"}</option>
           </select>
         </div>
         <div class="form-row" style="margin:0;">

@@ -213,6 +213,7 @@ def _normalize_memoir(raw: Any) -> dict[str, Any]:
     src = raw if isinstance(raw, dict) else {}
     uid = str(src.get("uid") or "").strip() or f"mem_{uuid.uuid4().hex[:8]}"
     entity_name = str(src.get("entity_name") or "").strip()
+    title = str(src.get("title") or "").strip()
     keys = _normalize_keys(src.get("keys"))
     raw_range = src.get("floor_range")
     if isinstance(raw_range, (list, tuple)) and len(raw_range) >= 2:
@@ -225,13 +226,20 @@ def _normalize_memoir(raw: Any) -> dict[str, Any]:
         f0, f1 = 0, 0
     content = str(src.get("content") or "").strip()
     enabled = bool(src.get("enabled", True))
+    user_edited = bool(src.get("user_edited", False))
+    locked = bool(src.get("locked", user_edited))
+    updated_at = str(src.get("updated_at") or "").strip()
     return {
         "uid": uid,
         "entity_name": entity_name,
+        "title": title,
         "keys": keys,
         "floor_range": [f0, f1],
         "content": content,
         "enabled": enabled,
+        "user_edited": user_edited,
+        "locked": locked,
+        "updated_at": updated_at,
     }
 
 
@@ -660,13 +668,114 @@ def delete_worldline_entry(
         )
 
 
+def _memoir_is_locked(item: dict[str, Any]) -> bool:
+    return bool(item.get("locked") or item.get("user_edited"))
+
+
+def _ranges_overlap(a: Any, b: Any) -> bool:
+    if not (isinstance(a, (list, tuple)) and len(a) >= 2 and isinstance(b, (list, tuple)) and len(b) >= 2):
+        return False
+    a0, a1 = _safe_int(a[0], 0), _safe_int(a[1], 0)
+    b0, b1 = _safe_int(b[0], 0), _safe_int(b[1], 0)
+    if a1 == 0 and b1 == 0:
+        return True
+    return max(a0, b0) <= min(a1, b1)
+
+
+def upsert_worldline_memoir(
+    store: Any,
+    session_id: str,
+    branch_id: str,
+    memoir_data: dict[str, Any],
+    *,
+    current_floor: int = 0,
+    mark_user_edited: bool = True,
+) -> dict[str, Any]:
+    """Insert or update a character memoir by `uid` (auto-snapshotting prior state)."""
+    if not isinstance(memoir_data, dict):
+        raise ValueError("memoir_data 必须为字典对象")
+    safe_sid = sanitize_worldline_segment(session_id, label="session_id")
+    safe_branch = sanitize_worldline_segment(branch_id, label="branch_id")
+
+    with _with_store_lock(store):
+        overlay = load_worldline_overlay(store, safe_sid, safe_branch)
+        memoirs = list(overlay.get("memoirs") or [])
+        raw_uid = str(memoir_data.get("uid") or "").strip()
+
+        idx_found = -1
+        if raw_uid:
+            for i, ex in enumerate(memoirs):
+                if str(ex.get("uid") or "") == raw_uid:
+                    idx_found = i
+                    break
+
+        payload = dict(memoir_data)
+        if mark_user_edited:
+            payload["user_edited"] = True
+            if "locked" not in payload:
+                payload["locked"] = True
+            payload["updated_at"] = now_iso()
+
+        if idx_found >= 0:
+            merged = {**memoirs[idx_found], **payload, "uid": raw_uid}
+            memoirs[idx_found] = _normalize_memoir(merged)
+        else:
+            norm = _normalize_memoir(payload)
+            if not norm["content"]:
+                raise ValueError("回忆录正文不能为空")
+            memoirs.append(norm)
+
+        overlay["memoirs"] = memoirs
+        return save_worldline_overlay(
+            store,
+            safe_sid,
+            safe_branch,
+            overlay,
+            create_snapshot=True,
+            snapshot_floor=current_floor,
+        )
+
+
+def delete_worldline_memoir(
+    store: Any,
+    session_id: str,
+    branch_id: str,
+    uid: str,
+    *,
+    current_floor: int = 0,
+) -> dict[str, Any]:
+    """Delete a character memoir by `uid` (auto-snapshotting prior state when found)."""
+    safe_sid = sanitize_worldline_segment(session_id, label="session_id")
+    safe_branch = sanitize_worldline_segment(branch_id, label="branch_id")
+    target_uid = str(uid or "").strip()
+    if not target_uid:
+        raise ValueError("uid 不能为空")
+
+    with _with_store_lock(store):
+        overlay = load_worldline_overlay(store, safe_sid, safe_branch)
+        memoirs = list(overlay.get("memoirs") or [])
+        remaining = [m for m in memoirs if str(m.get("uid") or "") != target_uid]
+        if len(remaining) == len(memoirs):
+            return overlay
+
+        overlay["memoirs"] = remaining
+        return save_worldline_overlay(
+            store,
+            safe_sid,
+            safe_branch,
+            overlay,
+            create_snapshot=True,
+            snapshot_floor=current_floor,
+        )
+
+
 def add_character_memoirs(
     store: Any,
     session_id: str,
     branch_id: str,
     memoirs_list: list[dict[str, Any]],
 ) -> int:
-    """Append deduplicated character memoirs to the branch overlay and return count added."""
+    """Append deduplicated character memoirs to the branch overlay while respecting locked/user-edited items."""
     safe_sid = sanitize_worldline_segment(session_id, label="session_id")
     safe_branch = sanitize_worldline_segment(branch_id, label="branch_id")
     if not memoirs_list:
@@ -677,6 +786,7 @@ def add_character_memoirs(
         existing = list(overlay.get("memoirs") or [])
         seen_uids = {str(m.get("uid") or "").strip() for m in existing if m.get("uid")}
         seen_pairs = {_memoir_dedupe_key(m) for m in existing}
+        locked_items = [m for m in existing if _memoir_is_locked(m)]
 
         added = 0
         for raw_m in memoirs_list:
@@ -687,6 +797,14 @@ def add_character_memoirs(
                 continue
             pair = _memoir_dedupe_key(m)
             if m["uid"] in seen_uids or pair in seen_pairs:
+                continue
+            # Never duplicate/overwrite a user-edited/locked memoir for the same character & overlapping floor range
+            m_name = m["entity_name"].lower()
+            if m_name and any(
+                str(lm.get("entity_name") or "").strip().lower() == m_name
+                and _ranges_overlap(lm.get("floor_range"), m.get("floor_range"))
+                for lm in locked_items
+            ):
                 continue
             seen_uids.add(m["uid"])
             seen_pairs.add(pair)
@@ -987,6 +1105,9 @@ def import_worldline_overlay(
             if not inc_m["content"]:
                 continue
             if inc_m["uid"] in mem_uid_to_idx:
+                existing_m = memoirs[mem_uid_to_idx[inc_m["uid"]]]
+                if _memoir_is_locked(existing_m) and "locked" not in inc_m:
+                    continue
                 memoirs[mem_uid_to_idx[inc_m["uid"]]] = inc_m
                 mem_pairs.add(_memoir_dedupe_key(inc_m))
                 continue

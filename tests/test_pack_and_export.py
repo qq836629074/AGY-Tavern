@@ -152,7 +152,7 @@ def _seed_sandbox(sb: Path) -> TavernStore:
 
 class PackAndExportTests(unittest.TestCase):
     def test_world_pack_export_inspect_import_and_conflict_policies(self) -> None:
-        with tempfile.TemporaryDirectory() as td1, tempfile.TemporaryDirectory() as td2:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td1, tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td2:
             src_store = _seed_sandbox(Path(td1))
             fname, zbytes = export_world_pack(src_store, "sc_north")
             self.assertTrue(fname.endswith(".agypack.zip"))

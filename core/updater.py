@@ -14,11 +14,12 @@ import urllib.request
 import zipfile
 import concurrent.futures
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
+from datetime import datetime
 
 from .win_subproc import hidden_subprocess_kwargs
 
-APP_VERSION = "0.8.0"
+APP_VERSION = "0.8.1"
 GITHUB_REPO = "qq836629074/AGY-Tavern"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 MAX_UPDATE_ZIP_BYTES = 80 * 1024 * 1024
@@ -55,6 +56,8 @@ PROTECTED_EXACT_FILES: frozenset[str] = frozenset(
         "data/reader_progress.json",
         "data/reader_bookshelf_meta.json",
         "data/webdav_config.json",
+        "data/deleted_builtins.json",
+        "data/codex_templates.json",
         ".env",
     }
 )
@@ -72,6 +75,7 @@ PROTECTED_DIR_PREFIXES: tuple[str, ...] = (
     "data/sfx/",
     "data/cg/",
     "data/voice_cache_ext/",
+    "data/update_backups/",
     "runtime/",
     ".git/",
     "__pycache__/",
@@ -87,6 +91,235 @@ PRESERVE_EXISTING_PREFIXES: tuple[str, ...] = (
     "data/presets/",
     "data/scenarios/",
 )
+
+UPDATE_BACKUPS_DIR_REL = "data/update_backups"
+MAX_UPDATE_BACKUPS = 3
+BACKUP_META_FILENAME = ".backup_meta.json"
+DELETED_BUILTINS_REL = "data/deleted_builtins.json"
+
+_ANDROID_BUILTINS_RESTORER: Callable[[Path], list[str]] | None = None
+
+
+def register_android_builtins_restorer(fn: Callable[[Path], list[str]] | None) -> None:
+    """Register native Android asset restorer for deleted/missing default builtins."""
+    global _ANDROID_BUILTINS_RESTORER
+    _ANDROID_BUILTINS_RESTORER = fn
+
+
+def _is_preserve_existing_rel(rel_posix: str) -> bool:
+    norm = _normalize_rel_posix(rel_posix)
+    return any(norm.startswith(prefix) for prefix in PRESERVE_EXISTING_PREFIXES)
+
+
+def _is_safe_backup_id(backup_id: str) -> bool:
+    bid = str(backup_id or "").strip()
+    if not bid or bid in (".", ".."):
+        return False
+    if "/" in bid or "\\" in bid or ".." in bid or "\x00" in bid:
+        return False
+    return True
+
+
+def _resolve_backups_root(root: Path) -> Path:
+    return (Path(root).resolve() / UPDATE_BACKUPS_DIR_REL).resolve()
+
+
+def _resolve_safe_backup_dir(root: Path, backup_id: str) -> Path:
+    if not _is_safe_backup_id(backup_id):
+        raise ValueError("无效的备份 ID")
+    broot = _resolve_backups_root(root)
+    candidate = (broot / backup_id.strip()).resolve()
+    if candidate == broot or broot not in candidate.parents:
+        raise ValueError("备份路径越界")
+    return candidate
+
+
+def load_deleted_builtins(root: Path) -> set[str]:
+    """Load user-deleted built-in asset relative paths from data/deleted_builtins.json."""
+    path = Path(root).resolve() / DELETED_BUILTINS_REL
+    if not path.is_file():
+        return set()
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return set()
+    items: list[Any] = []
+    if isinstance(raw, dict):
+        cand = raw.get("paths")
+        if isinstance(cand, list):
+            items = cand
+    elif isinstance(raw, list):
+        items = raw
+    result: set[str] = set()
+    for item in items:
+        norm = _normalize_rel_posix(str(item or ""))
+        if norm and _is_preserve_existing_rel(norm) and ".." not in Path(norm).parts:
+            result.add(norm)
+    return result
+
+
+def save_deleted_builtins(root: Path, paths: Sequence[str] | set[str]) -> list[str]:
+    """Atomically persist deduplicated deleted built-in asset paths."""
+    cleaned = sorted(
+        {
+            _normalize_rel_posix(str(p or ""))
+            for p in (paths or ())
+            if str(p or "").strip()
+            and _is_preserve_existing_rel(_normalize_rel_posix(str(p or "")))
+            and ".." not in Path(_normalize_rel_posix(str(p or ""))).parts
+        }
+    )
+    path = Path(root).resolve() / DELETED_BUILTINS_REL
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    payload = {"version": 1, "paths": cleaned}
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, path)
+    return cleaned
+
+
+def record_deleted_builtin(root: Path, rel_posix: str) -> list[str]:
+    """Record a deleted built-in asset path so updates/unpacking never resurrect it."""
+    norm = _normalize_rel_posix(rel_posix)
+    if not norm or not _is_preserve_existing_rel(norm):
+        return sorted(load_deleted_builtins(root))
+    cur = load_deleted_builtins(root)
+    if norm in cur:
+        return sorted(cur)
+    cur.add(norm)
+    return save_deleted_builtins(root, cur)
+
+
+def unrecord_deleted_builtin(root: Path, rel_posix: str) -> list[str]:
+    """Remove a path from deleted_builtins.json when user recreates or imports it."""
+    norm = _normalize_rel_posix(rel_posix)
+    cur = load_deleted_builtins(root)
+    if not norm or norm not in cur:
+        return sorted(cur)
+    cur.discard(norm)
+    return save_deleted_builtins(root, cur)
+
+
+def restore_default_builtins(
+    root: Path,
+    *,
+    fetch_remote: bool = False,
+    timeout: float = 45.0,
+    mirrors: Sequence[str] | None = None,
+) -> dict[str, Any]:
+    """Clear deleted built-in tombstones and restore missing default assets without overwriting existing files."""
+    root = Path(root).resolve()
+    deleted_paths = sorted(load_deleted_builtins(root))
+    save_deleted_builtins(root, [])
+    restored: list[str] = []
+    source = "none"
+
+    if _ANDROID_BUILTINS_RESTORER is not None:
+        source = "android_assets"
+        try:
+            got = _ANDROID_BUILTINS_RESTORER(root) or []
+            for rel in got:
+                norm = _normalize_rel_posix(str(rel or ""))
+                if norm and _is_preserve_existing_rel(norm):
+                    restored.append(norm)
+        except Exception as exc:
+            return {"ok": False, "error": f"恢复安卓内置资产失败: {exc}", "cleared_count": len(deleted_paths)}
+    elif (root / ".git").exists():
+        source = "git_head"
+        candidates: set[str] = set(deleted_paths)
+        try:
+            proc = subprocess.run(
+                ["git", "ls-tree", "-r", "--name-only", "HEAD", "--", *PRESERVE_EXISTING_PREFIXES],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+                **hidden_subprocess_kwargs(),
+            )
+            if proc.returncode == 0:
+                for line in (proc.stdout or "").splitlines():
+                    norm = _normalize_rel_posix(line.strip())
+                    if norm and _is_preserve_existing_rel(norm):
+                        candidates.add(norm)
+        except Exception:
+            pass
+        for rel in sorted(candidates):
+            dst = (root / rel).resolve()
+            if root not in dst.parents or dst.exists():
+                continue
+            try:
+                show = subprocess.run(
+                    ["git", "show", f"HEAD:{rel}"],
+                    cwd=str(root),
+                    capture_output=True,
+                    timeout=15,
+                    check=False,
+                    **hidden_subprocess_kwargs(),
+                )
+                if show.returncode == 0 and show.stdout:
+                    dst.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = dst.with_name(f".{dst.name}.rst_tmp")
+                    tmp.write_bytes(show.stdout)
+                    os.replace(tmp, dst)
+                    restored.append(rel)
+            except Exception:
+                continue
+    elif fetch_remote:
+        source = "remote_release"
+        info = check_for_updates(timeout=8.0)
+        if not info.get("ok"):
+            return {
+                "ok": False,
+                "cleared_count": len(deleted_paths),
+                "error": info.get("error") or "无法连接 GitHub 获取默认预设",
+            }
+        dl_url = str(info.get("download_url") or "").strip()
+        if not dl_url:
+            return {
+                "ok": False,
+                "cleared_count": len(deleted_paths),
+                "error": "最新 Release 未包含可下载的 .zip 资产",
+            }
+        dl_url = validate_update_download_url(dl_url)
+        with tempfile.TemporaryDirectory(prefix="agy_tavern_rst_") as td:
+            tmp_dir = Path(td)
+            zip_path = tmp_dir / "release.zip"
+            download_release_zip(dl_url, zip_path, timeout=timeout, mirrors=mirrors)
+            extract_root = _safe_extract_zip(zip_path, tmp_dir / "extracted")
+            for src in sorted(extract_root.rglob("*")):
+                if not src.is_file():
+                    continue
+                rel = _normalize_rel_posix(src.relative_to(extract_root).as_posix())
+                if not _is_preserve_existing_rel(rel):
+                    continue
+                dst = (root / rel).resolve()
+                if root not in dst.parents or dst.exists():
+                    continue
+                _atomic_copy_file(src, dst)
+                restored.append(rel)
+
+    missing_after = [
+        rel for rel in deleted_paths if not (root / rel).exists()
+    ]
+    needs_remote_fetch = bool(missing_after) and source == "none"
+    if restored:
+        msg = f"已清空删除记录（{len(deleted_paths)} 条），并恢复 {len(restored)} 个缺失的默认内置资产（未覆盖任何现有文件）。"
+    elif needs_remote_fetch:
+        msg = f"已清空 {len(deleted_paths)} 条删除记录。当前为便携版，如需补齐缺失文件可允许从官方 Release 拉取。"
+    else:
+        msg = f"已清空 {len(deleted_paths)} 条删除记录，当前没有需要补齐的缺失内置资产。"
+    return {
+        "ok": True,
+        "source": source,
+        "cleared_count": len(deleted_paths),
+        "restored_count": len(restored),
+        "restored_files": restored,
+        "needs_remote_fetch": needs_remote_fetch,
+        "message": msg,
+    }
 
 
 def parse_semver(version_text: str) -> tuple[int, ...]:
@@ -603,17 +836,237 @@ def _try_git_fast_forward(root: Path) -> dict[str, Any] | None:
     return None
 
 
+def _check_git_dirty(root: Path) -> tuple[bool, list[str]]:
+    """Return (is_dirty, changed_lines) when root is a git checkout with uncommitted changes."""
+    if not (root / ".git").exists():
+        return (False, [])
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            check=False,
+            **hidden_subprocess_kwargs(),
+        )
+        if proc.returncode != 0:
+            return (False, [])
+        lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        return (bool(lines), lines[:10])
+    except Exception:
+        return (False, [])
+
+
+def _prune_old_backups(broot: Path, keep: int = MAX_UPDATE_BACKUPS) -> None:
+    if not broot.exists():
+        return
+    dirs = [d for d in broot.iterdir() if d.is_dir()]
+    dirs.sort(key=lambda d: (d.name, d.stat().st_mtime_ns), reverse=True)
+    for old_dir in dirs[max(0, keep) :]:
+        try:
+            shutil.rmtree(old_dir, ignore_errors=True)
+        except Exception:
+            pass
+
+
+def _backup_files_before_overwrite(
+    root: Path,
+    to_apply: list[tuple[Path, Path, str]],
+    *,
+    to_version: str = "",
+) -> dict[str, Any] | None:
+    """Back up existing non-data source files that are about to be overwritten."""
+    sources_to_backup: list[tuple[Path, str]] = []
+    for _src, dst, rel in to_apply:
+        norm = _normalize_rel_posix(rel)
+        if not norm or norm.startswith("data/") or not dst.is_file():
+            continue
+        sources_to_backup.append((dst, norm))
+    if not sources_to_backup:
+        return None
+
+    broot = _resolve_backups_root(root)
+    broot.mkdir(parents=True, exist_ok=True)
+    safe_ver = re.sub(r"[^A-Za-z0-9._-]+", "_", APP_VERSION).strip("_") or "unknown"
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    base_id = f"{ts}_v{safe_ver}"
+    backup_id = base_id
+    seq = 1
+    while (broot / backup_id).exists():
+        seq += 1
+        backup_id = f"{base_id}_{seq}"
+    backup_dir = broot / backup_id
+    backup_dir.mkdir(parents=True, exist_ok=True)
+
+    backed_up: list[str] = []
+    for dst, norm in sources_to_backup:
+        out_path = (backup_dir / norm).resolve()
+        if backup_dir.resolve() not in out_path.parents:
+            continue
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(dst, out_path)
+        backed_up.append(norm)
+
+    meta = {
+        "id": backup_id,
+        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "from_version": APP_VERSION,
+        "to_version": str(to_version or "").strip(),
+        "file_count": len(backed_up),
+        "files": backed_up,
+    }
+    meta_path = backup_dir / BACKUP_META_FILENAME
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    _prune_old_backups(broot, keep=MAX_UPDATE_BACKUPS)
+    return meta
+
+
+def list_update_backups(root: Path) -> list[dict[str, Any]]:
+    """List saved source-code backups under data/update_backups/, newest first."""
+    broot = _resolve_backups_root(root)
+    if not broot.exists():
+        return []
+    entries: list[dict[str, Any]] = []
+    for d in broot.iterdir():
+        if not d.is_dir():
+            continue
+        meta: dict[str, Any] = {}
+        meta_path = d / BACKUP_META_FILENAME
+        if meta_path.is_file():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+                if isinstance(loaded, dict):
+                    meta = loaded
+            except Exception:
+                meta = {}
+        file_count = int(meta.get("file_count") or 0)
+        size_bytes = 0
+        counted = 0
+        for f in d.rglob("*"):
+            if f.is_file() and f.name != BACKUP_META_FILENAME:
+                counted += 1
+                try:
+                    size_bytes += f.stat().st_size
+                except OSError:
+                    pass
+        if not file_count:
+            file_count = counted
+        created_at = str(meta.get("created_at") or "").strip()
+        if not created_at:
+            try:
+                created_at = datetime.fromtimestamp(d.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+            except OSError:
+                created_at = ""
+        entries.append(
+            {
+                "id": d.name,
+                "created_at": created_at,
+                "from_version": str(meta.get("from_version") or "").strip(),
+                "to_version": str(meta.get("to_version") or "").strip(),
+                "file_count": file_count,
+                "size_bytes": size_bytes,
+                "path": str(d),
+            }
+        )
+    entries.sort(key=lambda x: (x.get("id") or "", x.get("created_at") or ""), reverse=True)
+    return entries
+
+
+def restore_update_backup(root: Path, backup_id: str) -> dict[str, Any]:
+    """Restore source files from a backup directory without ever touching data/."""
+    if is_android_runtime():
+        return {"ok": False, "error": "Android 客户端不支持源码备份还原，请直接覆盖安装对应版本 APK。"}
+    root = Path(root).resolve()
+    try:
+        backup_dir = _resolve_safe_backup_dir(root, backup_id)
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+    if not backup_dir.is_dir():
+        return {"ok": False, "error": f"未找到指定的备份目录：{backup_id}"}
+
+    restored: list[str] = []
+    skipped: list[str] = []
+    for src in sorted(backup_dir.rglob("*")):
+        if not src.is_file() or src.name == BACKUP_META_FILENAME:
+            continue
+        rel = _normalize_rel_posix(src.relative_to(backup_dir).as_posix())
+        if (
+            not rel
+            or ".." in Path(rel).parts
+            or rel.startswith("data/")
+            or is_protected_user_path(rel)
+        ):
+            skipped.append(rel)
+            continue
+        dst = (root / rel).resolve()
+        if dst == root or root not in dst.parents:
+            skipped.append(rel)
+            continue
+        _atomic_copy_file(src, dst)
+        restored.append(rel)
+
+    return {
+        "ok": True,
+        "backup_id": backup_dir.name,
+        "restored_count": len(restored),
+        "skipped_count": len(skipped),
+        "restart_required": True,
+        "message": f"已从备份 {backup_dir.name} 还原 {len(restored)} 个源码文件（未触碰 data/ 存档）。请重启酒馆生效。",
+    }
+
+
+def open_update_backups_dir(root: Path, backup_id: str | None = None) -> dict[str, Any]:
+    """Open data/update_backups (or a specific backup subdir) in the host OS file manager."""
+    if is_android_runtime():
+        return {"ok": False, "error": "Android 端不支持打开桌面资源管理器"}
+    root = Path(root).resolve()
+    broot = _resolve_backups_root(root)
+    broot.mkdir(parents=True, exist_ok=True)
+    target = broot
+    if backup_id:
+        try:
+            cand = _resolve_safe_backup_dir(root, backup_id)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        if cand.is_dir():
+            target = cand
+    try:
+        if os.name == "nt":
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        elif hasattr(os, "uname") and os.uname().sysname == "Darwin":
+            subprocess.Popen(["open", str(target)], **hidden_subprocess_kwargs())
+        else:
+            subprocess.Popen(["xdg-open", str(target)], **hidden_subprocess_kwargs())
+    except Exception as exc:
+        return {"ok": False, "error": f"打开备份目录失败: {exc}", "path": str(target)}
+    return {"ok": True, "path": str(target)}
+
+
 def apply_hot_update(
     root: Path,
     download_url: str | None = None,
     prefer_git: bool = False,
     timeout: float = 45.0,
     mirrors: Sequence[str] | None = None,
+    allow_dirty_git: bool = False,
 ) -> dict[str, Any]:
     """Apply lossless hot update while strictly preserving all user data & runtime."""
     if is_android_runtime():
         raise RuntimeError("Android 客户端内置代码为只读包，不支持 ZIP 文件热覆写，请直接下载最新固定签名版 APK 覆盖安装（100% 保留本地存档）。")
     root = Path(root).resolve()
+
+    if not allow_dirty_git:
+        is_dirty, dirty_files = _check_git_dirty(root)
+        if is_dirty:
+            return {
+                "ok": False,
+                "git_dirty": True,
+                "dirty_files": dirty_files,
+                "error": "检测到 Git 工作区存在未提交改动，已拦截热更新覆盖以防覆盖本地修改。请先提交或暂存改动后再试。",
+            }
 
     if prefer_git and not download_url:
         git_res = _try_git_fast_forward(root)
@@ -635,26 +1088,40 @@ def apply_hot_update(
     except ValueError as exc:
         return {"ok": False, "error": str(exc)}
 
+    deleted_builtins = load_deleted_builtins(root)
     with tempfile.TemporaryDirectory(prefix="agy_tavern_upd_") as td:
         tmp_dir = Path(td)
         zip_path = tmp_dir / "release.zip"
         dl = download_release_zip(resolved_url, zip_path, timeout=timeout, mirrors=mirrors)
         extract_root = _safe_extract_zip(zip_path, tmp_dir / "extracted")
 
-        updated_files: list[str] = []
+        to_apply: list[tuple[Path, Path, str]] = []
         skipped_protected: list[str] = []
+        skipped_deleted_builtins: list[str] = []
 
         for src in sorted(extract_root.rglob("*")):
             if not src.is_file():
                 continue
-            rel = src.relative_to(extract_root).as_posix()
+            rel = _normalize_rel_posix(src.relative_to(extract_root).as_posix())
             dst = root / rel
             if is_protected_user_path(rel) or _should_preserve_existing(rel, dst):
                 skipped_protected.append(rel)
                 continue
+            if rel in deleted_builtins:
+                skipped_deleted_builtins.append(rel)
+                skipped_protected.append(rel)
+                continue
+            to_apply.append((src, dst, rel))
+
+        backup_meta = _backup_files_before_overwrite(root, to_apply, to_version=latest_version)
+        updated_files: list[str] = []
+        for src, dst, rel in to_apply:
             _atomic_copy_file(src, dst)
             updated_files.append(rel)
 
+    backup_id = str((backup_meta or {}).get("id") or "")
+    backup_file_count = int((backup_meta or {}).get("file_count") or 0)
+    backup_note = f"（覆盖前已备份 {backup_file_count} 个旧源码文件至 data/update_backups/{backup_id}）" if backup_id else ""
     return {
         "ok": True,
         "method": "zip",
@@ -663,9 +1130,12 @@ def apply_hot_update(
         "downloaded_bytes": dl.get("bytes", 0),
         "updated_count": len(updated_files),
         "skipped_protected_count": len(skipped_protected),
+        "skipped_deleted_builtins_count": len(skipped_deleted_builtins),
+        "backup_id": backup_id,
+        "backup_file_count": backup_file_count,
         "restart_required": True,
         "message": (
             f"无损热更新完成！已更新 {len(updated_files)} 个程序文件，"
-            f"完整保留 {len(skipped_protected)} 项个人数据与自建资产。请重启酒馆以生效。"
+            f"完整保留 {len(skipped_protected)} 项个人数据与自建资产{backup_note}。请重启酒馆以生效。"
         ),
     }

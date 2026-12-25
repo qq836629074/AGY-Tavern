@@ -1475,6 +1475,25 @@ button, input, textarea { font-family: inherit; color: inherit; }
 .reader-scroll.paged-mode.anim-cover .reader-article {
   transition: transform 0.22s cubic-bezier(0.2, 0.72, 0.28, 1);
 }
+/* Landscape / wide: centered limited-width single column in scroll mode */
+@media (orientation: landscape) and (min-width: 600px) {
+  .reader-scroll:not(.paged-mode):not(.theater-mode) .reader-article {
+    max-width: 760px;
+  }
+}
+/* Landscape dual-page: subtle spine divider between left/right pages */
+.reader-view.pager-dual .reader-scroll.paged-mode .paged-viewport::after,
+#readerView.pager-dual .reader-scroll.paged-mode .paged-viewport::after {
+  content: "";
+  position: absolute;
+  top: 4%;
+  bottom: 4%;
+  left: 50%;
+  width: 1px;
+  pointer-events: none;
+  background: linear-gradient(180deg, transparent, var(--border, rgba(127, 127, 127, 0.22)) 20%, var(--border, rgba(127, 127, 127, 0.22)) 80%, transparent);
+  opacity: 0.6;
+}
 .reader-scroll.paged-mode .chapter-heading {
   margin-top: 2px;
   break-after: avoid;

@@ -1406,6 +1406,9 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                 "latest_choices": head.get("choices") or [],
                 "tree_nodes": tree_nodes,
                 "generating": _is_session_generating(s["id"]),
+                "auto_archive_on_act_switch": bool(s.get("auto_archive_on_act_switch", cfg.get("auto_archive_on_act_switch", False))),
+                "auto_archive_keep_recent": int(s.get("auto_archive_keep_recent") or cfg.get("auto_archive_keep_recent") or 3),
+                "act_transition_pipeline": s.get("act_transition_pipeline"),
                 "updated_at": s.get("updated_at", ""),
             }
         except Exception:
@@ -1418,9 +1421,16 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
         pid_act = active_session_data.get("persona_id")
         active_persona_obj = next((x for x in personas if x.get("id") == pid_act), None)
 
+    from core.codex_schema import load_codex_templates_config, resolve_active_codex_template
+    _active_sid = active_session_data.get("id") if active_session_data else None
+    _codex_tpl_cfg = load_codex_templates_config(store.root)
+    _codex_tpl_active = resolve_active_codex_template(store.root, _active_sid)
+
     payload = {
         "app_version": APP_VERSION,
         "config": cfg,
+        "codex_template": _codex_tpl_active,
+        "codex_templates_config": _codex_tpl_cfg,
         "inspector_layout": store.get_inspector_layout(),
         "inspector_catalog": [{"id": pid, "label": lbl} for pid, lbl in INSPECTOR_PANEL_CATALOG],
         "time_sense": get_time_sense_snapshot(
@@ -2057,8 +2067,8 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
             if self.headers.get("If-None-Match") == static_etag:
                 self._send_not_modified(static_etag)
                 return
-            qs_static = parse_qs(parsed.query)
-            cache_ctrl = "public, max-age=604800" if qs_static.get("v") else "no-cache"
+            # Always revalidate (ETag 304) so overlay installs / upgrades never pin stale JS/CSS.
+            cache_ctrl = "no-cache"
             self._send_bytes(
                 target.read_bytes(),
                 ctype,

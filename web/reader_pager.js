@@ -17,7 +17,27 @@
     coverEl: null,
     touch: null,
     hooks: null,
+    dual: false,
+    lastOrientation: "",
   };
+
+  function readPref(name, fallback) {
+    try {
+      const p = window.__agyReaderPrefs;
+      if (p && typeof p[name] === "function") return p[name]();
+    } catch (_) {}
+    return fallback;
+  }
+
+  /** Lock screen orientation while reader is active; always restore "auto" when leaving. */
+  function applyOrientation(force) {
+    const b = window.AgyAndroid;
+    if (!b || typeof b.setScreenOrientation !== "function") return;
+    const mode = P.active ? String(readPref("getOrientation", "auto") || "auto") : "auto";
+    if (!force && mode === P.lastOrientation) return;
+    P.lastOrientation = mode;
+    try { b.setScreenOrientation(mode); } catch (_) {}
+  }
 
   const $ = (id) => document.getElementById(id);
   const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
@@ -46,6 +66,8 @@
     if (strip && P.active) strip.classList.toggle("hidden", paged);
     if (nav && P.active) nav.classList.toggle("hidden", paged);
     if (!paged) {
+      view.classList.remove("pager-dual");
+      P.dual = false;
       const art = $("readerArticle");
       if (art) {
         art.style.transform = "";
@@ -109,11 +131,28 @@
     if (!scroll || !vp || !art) return;
 
     const vpW = Math.max(240, Math.floor(vp.clientWidth || window.innerWidth || 360));
-    const maxReadable = vpW >= 900 ? 720 : vpW - 32;
-    const padX = Math.max(16, Math.floor((vpW - maxReadable) / 2));
-    const colW = Math.max(200, vpW - padX * 2);
-    const colGap = padX * 2;
-    const stride = colW + colGap;
+    const vpH = Math.max(240, Math.floor(vp.clientHeight || window.innerHeight || 640));
+    const isWide = vpW > vpH && vpW >= 600;
+    const wantDual = readPref("getWideLayout", "single") === "dual" && vpW >= 640 && vpW > vpH * 1.15;
+    let padX, colW, colGap, stride, artW;
+    if (wantDual) {
+      // Two columns per page (left/right pages); stride = two column slots.
+      padX = Math.max(20, Math.floor(vpW * 0.04));
+      colGap = Math.max(padX + 16, Math.floor(vpW * 0.06));
+      colW = Math.max(200, Math.floor((vpW - padX * 2 - colGap) / 2));
+      stride = (colW + colGap) * 2;
+      artW = colW * 2 + colGap;
+    } else {
+      const maxReadable = (vpW >= 900 || isWide) ? Math.min(720, vpW - 32) : vpW - 32;
+      padX = Math.max(16, Math.floor((vpW - maxReadable) / 2));
+      colW = Math.max(200, vpW - padX * 2);
+      colGap = padX * 2;
+      stride = colW + colGap;
+      artW = colW;
+    }
+    P.dual = wantDual;
+    const view = $("readerView");
+    if (view) view.classList.toggle("pager-dual", wantDual);
 
     P.padX = padX;
     P.colW = colW;
@@ -126,7 +165,7 @@
 
     const prevTrans = art.style.transition;
     art.style.transition = "none";
-    art.style.width = colW + "px";
+    art.style.width = artW + "px";
     art.style.transform = "translate3d(0, 0, 0)";
     void art.offsetWidth;
 
@@ -303,6 +342,17 @@
     };
     window.addEventListener("resize", onResize);
     window.addEventListener("orientationchange", onResize);
+    // Leaving reader page (back to /m, workbench, etc.) must restore default orientation.
+    window.addEventListener("pagehide", () => {
+      const b = window.AgyAndroid;
+      if (b && typeof b.setScreenOrientation === "function" && P.lastOrientation && P.lastOrientation !== "auto") {
+        try { b.setScreenOrientation("auto"); } catch (_) {}
+        P.lastOrientation = "auto";
+      }
+    });
+    window.addEventListener("pageshow", (e) => {
+      if (e && e.persisted && P.active) applyOrientation(true);
+    });
     if (window.visualViewport && typeof window.visualViewport.addEventListener === "function") {
       window.visualViewport.addEventListener("resize", onResize);
     }
@@ -323,8 +373,11 @@
     },
     setActive(flag) {
       P.active = Boolean(flag);
+      applyOrientation(false);
       applyModeClasses();
     },
+    applyOrientation() { applyOrientation(true); },
+    isDual() { return P.dual; },
     setMode(mode, preserveRatio) {
       const m = PAGE_MODES.has(mode) ? mode : "scroll";
       const ratio = typeof preserveRatio === "number" ? preserveRatio : getRatio();

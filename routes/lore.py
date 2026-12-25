@@ -20,8 +20,10 @@ from core.lorebook import evaluate_lorebooks
 from core.llm_api import LLMApiManager
 from core.models import normalize_character_card, safe_id_path, slugify
 from core.time_sense import normalize_birthday
+from core.updater import record_deleted_builtin, unrecord_deleted_builtin
 from core.worldline import (
     delete_worldline_entry,
+    delete_worldline_memoir,
     export_worldline_overlay,
     import_worldline_overlay,
     list_worldline_snapshots,
@@ -31,6 +33,14 @@ from core.worldline import (
     resolve_pending_diff,
     rollback_worldline_snapshot,
     upsert_worldline_entry,
+    upsert_worldline_memoir,
+)
+from core.codex_schema import (
+    BUILTIN_CODEX_TEMPLATES,
+    load_codex_templates_config,
+    normalize_codex_template,
+    resolve_active_codex_template,
+    save_codex_templates_config,
 )
 
 
@@ -57,6 +67,29 @@ def handle_get(handler: Any, path: str, parsed: ParseResult) -> bool:
         card = handler.store.get_character(cid)
         handler._send_json({"ok": True, "character": card})
         return True
+    if path == "/api/codex/templates":
+        qs = parse_qs(parsed.query)
+        sid = str((qs.get("session_id") or [""])[0]).strip() or None
+        if not sid:
+            try:
+                sid = store.resolve_session_id()
+            except Exception:
+                sid = None
+        cfg_tpl = load_codex_templates_config(store.root)
+        active_tpl = resolve_active_codex_template(store.root, sid)
+        has_override = bool(sid and isinstance(cfg_tpl.get("session_overrides"), dict) and sid in cfg_tpl["session_overrides"])
+        handler._send_json(
+            {
+                "ok": True,
+                "active_template": active_tpl,
+                "has_session_override": has_override,
+                "session_id": sid or "",
+                "config": cfg_tpl,
+                "presets": list(BUILTIN_CODEX_TEMPLATES.values()),
+            }
+        )
+        return True
+
     if path == "/api/worldline/state":
         qs = parse_qs(parsed.query)
         sid_in = str((qs.get("session_id") or [""])[0]).strip() or None
@@ -144,7 +177,9 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                 pass
         card = normalize_character_card(raw_payload, card_id=cid_in)
         with store._store_lock():
-            store._write_json(safe_id_path(store.chars_dir, card["id"], ".json"), card)
+            out_path = safe_id_path(store.chars_dir, card["id"], ".json")
+            store._write_json(out_path, card)
+        unrecord_deleted_builtin(store.root, f"data/characters/{out_path.name}")
         handler._send_json({"ok": True, "id": card["id"], "card": {"id": card["id"], "name": card["name"]}})
         return True
     if path == "/api/character/delete":
@@ -392,11 +427,13 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             "tags": tags,
         }
         with store._store_lock():
-            store._write_json(safe_id_path(store.personas_dir, pid, ".json"), persona)
+            out_path = safe_id_path(store.personas_dir, pid, ".json")
+            store._write_json(out_path, persona)
             if body.get("activate", True):
                 cfg = store.get_config()
                 cfg["active_persona"] = pid
                 store.save_config(cfg)
+        unrecord_deleted_builtin(store.root, f"data/personas/{out_path.name}")
         handler._send_json({"ok": True, "persona": persona})
         return True
     if path == "/api/persona/select":
@@ -428,7 +465,11 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         if pid in ("default_user",):
             raise ValueError("默认人设不可删除")
         with store._store_lock():
-            safe_id_path(store.personas_dir, pid, ".json").unlink(missing_ok=True)
+            p_path = safe_id_path(store.personas_dir, pid, ".json")
+            existed = p_path.exists()
+            p_path.unlink(missing_ok=True)
+            if existed:
+                record_deleted_builtin(store.root, f"data/personas/{p_path.name}")
             cfg = store.get_config()
             if cfg.get("active_persona") == pid:
                 cfg["active_persona"] = "default_user"
@@ -456,6 +497,100 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         )
         handler._send_json({"ok": True, "directive": rec})
         return True
+    if path == "/api/codex/templates/save":
+        scope = str(body.get("scope") or "global").strip().lower()
+        sid = str(body.get("session_id") or "").strip() or None
+        action = str(body.get("action") or "save").strip().lower()
+        cfg_tpl = load_codex_templates_config(store.root)
+        if action == "clear_override":
+            if sid and isinstance(cfg_tpl.get("session_overrides"), dict):
+                cfg_tpl["session_overrides"].pop(sid, None)
+            save_codex_templates_config(store.root, cfg_tpl)
+        elif action == "select_preset":
+            pid = str(body.get("preset_id") or "general_trpg").strip()
+            preset = BUILTIN_CODEX_TEMPLATES.get(pid)
+            if not preset:
+                handler._send_json({"ok": False, "error": f"未知模板预设：{pid}"}, 400)
+                return True
+            if scope == "session" and sid:
+                cfg_tpl.setdefault("session_overrides", {})[sid] = normalize_codex_template(preset)
+            else:
+                cfg_tpl["active_template_id"] = pid
+                cfg_tpl.setdefault("templates", {})[pid] = normalize_codex_template(preset)
+            save_codex_templates_config(store.root, cfg_tpl)
+        else:
+            raw_tpl = body.get("template")
+            if not isinstance(raw_tpl, dict):
+                handler._send_json({"ok": False, "error": "缺少 template 对象"}, 400)
+                return True
+            norm_tpl = normalize_codex_template(raw_tpl)
+            if scope == "session" and sid:
+                cfg_tpl.setdefault("session_overrides", {})[sid] = norm_tpl
+            else:
+                cfg_tpl["active_template_id"] = norm_tpl["id"]
+                cfg_tpl.setdefault("templates", {})[norm_tpl["id"]] = norm_tpl
+            save_codex_templates_config(store.root, cfg_tpl)
+        if not sid:
+            try:
+                sid = store.resolve_session_id()
+            except Exception:
+                sid = None
+        handler._send_json(
+            {
+                "ok": True,
+                "active_template": resolve_active_codex_template(store.root, sid),
+                "has_session_override": bool(sid and sid in (cfg_tpl.get("session_overrides") or {})),
+                "config": cfg_tpl,
+            }
+        )
+        return True
+
+    if path == "/api/worldline/memoir/save":
+        sid, branch_id, session = _resolve_worldline_target(
+            store, body.get("session_id"), body.get("branch_id")
+        )
+        memoir_data = body.get("memoir") if isinstance(body.get("memoir"), dict) else body
+        overlay = upsert_worldline_memoir(
+            store,
+            sid,
+            branch_id,
+            memoir_data,
+            current_floor=_resolve_current_floor(store, session),
+            mark_user_edited=bool(body.get("mark_user_edited", True)),
+        )
+        handler._send_json(
+            {
+                "ok": True,
+                "session_id": sid,
+                "branch_id": branch_id,
+                "overlay": overlay,
+                "snapshots": list_worldline_snapshots(store, sid, branch_id),
+            }
+        )
+        return True
+
+    if path == "/api/worldline/memoir/delete":
+        sid, branch_id, session = _resolve_worldline_target(
+            store, body.get("session_id"), body.get("branch_id")
+        )
+        overlay = delete_worldline_memoir(
+            store,
+            sid,
+            branch_id,
+            str(body.get("uid") or ""),
+            current_floor=_resolve_current_floor(store, session),
+        )
+        handler._send_json(
+            {
+                "ok": True,
+                "session_id": sid,
+                "branch_id": branch_id,
+                "overlay": overlay,
+                "snapshots": list_worldline_snapshots(store, sid, branch_id),
+            }
+        )
+        return True
+
     if path == "/api/worldline/entry/save":
         sid, branch_id, session = _resolve_worldline_target(
             store, body.get("session_id"), body.get("branch_id")

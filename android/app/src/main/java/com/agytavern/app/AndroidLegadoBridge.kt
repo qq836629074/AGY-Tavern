@@ -485,4 +485,44 @@ object AndroidLegadoBridge {
             .put("matched_urls", matchedArr)
             .toString()
     }
+
+    /**
+     * Restore missing default built-in assets (characters/lorebooks/personas/presets/scenarios)
+     * from APK assets without overwriting any existing user files.
+     */
+    @JvmStatic
+    fun restoreDefaultBuiltins(writableDirPath: String): String {
+        val ctx = appContext ?: return "[]"
+        val am = ctx.assets
+        val rootDir = java.io.File(writableDirPath)
+        val restored = JSONArray()
+        val folders = listOf("characters", "lorebooks", "personas", "presets", "scenarios")
+
+        fun walk(assetPath: String, relPath: String, dest: java.io.File) {
+            val children = try { am.list(assetPath) ?: emptyArray() } catch (_: Exception) { emptyArray() }
+            if (children.isEmpty()) {
+                if (dest.exists()) return
+                try {
+                    dest.parentFile?.mkdirs()
+                    am.open(assetPath).use { inp ->
+                        java.io.FileOutputStream(dest).use { out ->
+                            inp.copyTo(out)
+                        }
+                    }
+                    restored.put(relPath.replace('\\', '/'))
+                } catch (_: Exception) {
+                }
+            } else {
+                for (child in children) {
+                    walk("$assetPath/$child", "$relPath/$child", java.io.File(dest, child))
+                }
+            }
+        }
+
+        for (folder in folders) {
+            val rel = "data/$folder"
+            walk("agy_tavern/$rel", rel, java.io.File(rootDir, rel))
+        }
+        return restored.toString()
+    }
 }

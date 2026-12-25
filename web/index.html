@@ -22,7 +22,7 @@
       }
     } catch (_) {}
   </script>
-  <link rel="stylesheet" href="/styles.css?v=69" />
+  <link rel="stylesheet" href="/styles.css?v=70" />
 </head>
 <body>
   <div id="customBgLayer" class="custom-bg-layer" aria-hidden="true">
@@ -39,7 +39,7 @@
           <h1>AGY-Tavern</h1>
           <div class="brand-sub-row">
             <span>本机酒馆</span>
-            <button id="brandVerBadge" class="brand-ver-badge" type="button" title="点击检查 GitHub 新版本 / 一键无损热更新" onclick="if(typeof openUpdateModal==='function') openUpdateModal(false)">v0.8.0<span id="brandUpdateDot" class="update-dot" style="display:none;"></span></button>
+            <button id="brandVerBadge" class="brand-ver-badge" type="button" title="点击检查 GitHub 新版本 / 一键无损热更新" onclick="if(typeof openUpdateModal==='function') openUpdateModal(false)">v0.8.1<span id="brandUpdateDot" class="update-dot" style="display:none;"></span></button>
           </div>
         </div>
         <div class="brand-actions" style="gap:4px;flex-shrink:0;">
@@ -305,6 +305,7 @@
         <div class="form-row"><label>对主角的看法与心声</label><input id="eeToPlayer" type="text" /></div>
         <div class="form-row"><label>与其他角色的关系（每行一条）</label><textarea id="eeOthers" rows="2" placeholder="凯尔希：敬重的前辈&#10;陈：并肩作战的盟友"></textarea></div>
       </div>
+      <div id="eeCustomSectionsBox" style="display:flex;flex-direction:column;gap:8px;"></div>
       <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:6px;">
         <button class="btn" onclick="closeModal('entityEditModal')">取消</button>
         <button class="btn primary" onclick="submitEntityEdit()">保存档案</button>
@@ -860,7 +861,7 @@
   <div id="themePopover" class="theme-popover" role="menu" aria-label="界面主题切换"></div>
   <div id="toast" class="toast"></div>
   <script src="/theme_ui.js?v=6"></script>
-  <script src="/updater_ui.js?v=9"></script>
+  <script src="/updater_ui.js?v=10"></script>
   <script src="/manage_actions.js?v=1"></script>
   <script src="/pack_export_ui.js?v=8"></script>
   <script src="/media_picker_ui.js?v=11"></script>
@@ -868,14 +869,14 @@
   <script src="/workshop_ui.js?v=9"></script>
   <script src="/avatar_ui.js?v=5"></script>
   <script src="/graph_ui.js?v=10"></script>
-  <script src="/lore_manager_ui.js?v=6"></script>
+  <script src="/lore_manager_ui.js?v=7"></script>
   <script src="/scenario_editor_ui.js?v=5"></script>
   <script src="/char_editor_ui.js?v=5"></script>
   <script src="/launch_setup_ui.js?v=1"></script>
   <script src="/ext_center_ui.js?v=4"></script>
-  <script src="/ambiance_tts.js?v=8"></script>
-  <script src="/vn_stage_ui.js?v=15"></script>
-  <script src="/st_native_ui.js?v=4"></script>
+  <script src="/ambiance_tts.js?v=9"></script>
+  <script src="/vn_stage_ui.js?v=16"></script>
+  <script src="/st_native_ui.js?v=5"></script>
   <script src="/quick_gen_ui.js?v=2"></script>
   <script src="/agy_cli_ui.js?v=5"></script>
   <script src="/task_resume.js?v=1"></script>
@@ -885,7 +886,8 @@
   <script src="/mascot_pet_ui.js?v=5"></script>
   <script src="/inspector_custom.js?v=3"></script>
   <script src="/onboarding.js?v=4"></script>
-  <script src="/app.js?v=79"></script>
+  <script src="/codex_template_ui.js?v=1"></script>
+  <script src="/app.js?v=81"></script>
   <script src="/mobile_nav.js?v=5"></script>
 </body>
 </html>
