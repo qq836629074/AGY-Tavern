@@ -469,17 +469,18 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             if isinstance(gcfg.get("distill_prefetch"), dict):
                 cur.update(gcfg["distill_prefetch"])
 
-            if "enabled" in src:
-                raw_en = src.get("enabled")
-                if isinstance(raw_en, bool):
-                    cur["enabled"] = raw_en
-                elif isinstance(raw_en, (int, float)) and raw_en in (0, 1):
-                    cur["enabled"] = bool(raw_en)
-                elif isinstance(raw_en, str) and raw_en.strip().lower() in ("true", "false", "1", "0", "yes", "no", "on", "off"):
-                    cur["enabled"] = raw_en.strip().lower() in ("true", "1", "yes", "on")
-                else:
-                    handler._send_json({"error": "enabled 必须为布尔值"}, 400)
-                    return True
+            for bool_field in ("enabled", "auto_micro_distill_on_enter"):
+                if bool_field in src:
+                    raw_val = src.get(bool_field)
+                    if isinstance(raw_val, bool):
+                        cur[bool_field] = raw_val
+                    elif isinstance(raw_val, (int, float)) and raw_val in (0, 1):
+                        cur[bool_field] = bool(raw_val)
+                    elif isinstance(raw_val, str) and raw_val.strip().lower() in ("true", "false", "1", "0", "yes", "no", "on", "off"):
+                        cur[bool_field] = raw_val.strip().lower() in ("true", "1", "yes", "on")
+                    else:
+                        handler._send_json({"error": f"{bool_field} 必须为布尔值"}, 400)
+                        return True
 
             for field, lo, hi, label in (
                 ("lookahead_steps", 1, 3, "提前预蒸幕数 (lookahead_steps)"),
@@ -544,15 +545,29 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
 
     if path == "/api/session/act_switch_settings":
         sid = str(body.get("session_id") or "").strip() or None
-        enabled = bool(body.get("auto_archive_on_act_switch", False))
-        try:
-            keep_recent = max(1, min(10, int(body.get("auto_archive_keep_recent") or 3)))
-        except (TypeError, ValueError):
-            keep_recent = 3
         with store._store_lock():
             cfg = store.get_config()
+            if "auto_archive_on_act_switch" in body:
+                enabled = bool(body.get("auto_archive_on_act_switch", False))
+            else:
+                enabled = bool(cfg.get("auto_archive_on_act_switch", False))
+            if "auto_archive_keep_recent" in body:
+                try:
+                    keep_recent = max(1, min(10, int(body.get("auto_archive_keep_recent") or 3)))
+                except (TypeError, ValueError):
+                    keep_recent = 3
+            else:
+                try:
+                    keep_recent = max(1, min(10, int(cfg.get("auto_archive_keep_recent") or 3)))
+                except (TypeError, ValueError):
+                    keep_recent = 3
+            if "auto_opening_on_act_switch" in body:
+                auto_opening = bool(body.get("auto_opening_on_act_switch", False))
+            else:
+                auto_opening = bool(cfg.get("auto_opening_on_act_switch", False))
             cfg["auto_archive_on_act_switch"] = enabled
             cfg["auto_archive_keep_recent"] = keep_recent
+            cfg["auto_opening_on_act_switch"] = auto_opening
             store.save_config(cfg)
             target_sid = sid or cfg.get("active_session")
             if target_sid:
@@ -561,6 +576,7 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                     if isinstance(sess, dict):
                         sess["auto_archive_on_act_switch"] = enabled
                         sess["auto_archive_keep_recent"] = keep_recent
+                        sess["auto_opening_on_act_switch"] = auto_opening
                         store.save_session(sess)
                 except Exception:
                     pass
@@ -569,6 +585,7 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                 "ok": True,
                 "auto_archive_on_act_switch": enabled,
                 "auto_archive_keep_recent": keep_recent,
+                "auto_opening_on_act_switch": auto_opening,
             }
         )
         return True
@@ -744,7 +761,14 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                 new_act_id = str((cur_act or {}).get("id") or "")
                 new_act_title = str((cur_act or {}).get("title") or f"第 {next_idx + 1} 幕")
                 distill_note = "已激活新幕"
-                if use_llm and nid and new_act_id and not (cur_act or {}).get("micro_distilled"):
+                from core.session import get_distill_prefetch_config
+
+                pf_cfg = get_distill_prefetch_config(store, sess)
+                auto_enter_distill = bool(pf_cfg.get("auto_micro_distill_on_enter", True))
+                prefetch_enabled = bool(pf_cfg.get("enabled", True))
+                if not auto_enter_distill and nid and new_act_id and not (cur_act or {}).get("micro_distilled"):
+                    distill_note = "已激活新幕（已关闭自动蒸本幕，跳过微蒸馏）"
+                elif auto_enter_distill and use_llm and nid and new_act_id and not (cur_act or {}).get("micro_distilled"):
                     try:
                         md_res = micro_distill_act(store, session_id=sess["id"], act_id=new_act_id, force=False, wait=True)
                         if isinstance(md_res, dict) and md_res.get("ok"):
@@ -753,10 +777,11 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                             distill_note = f"已激活新幕（微蒸降级：{md_res.get('error')}）"
                     except Exception as md_exc:
                         distill_note = f"已激活新幕（微蒸降级：{md_exc}）"
-                try:
-                    trigger_act_prefetch(store, sess["id"])
-                except Exception:
-                    pass
+                if prefetch_enabled:
+                    try:
+                        trigger_act_prefetch(store, sess["id"])
+                    except Exception:
+                        pass
 
                 sess = store.get_session(sess["id"])
                 pipe["to_act_id"] = new_act_id

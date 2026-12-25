@@ -435,6 +435,7 @@
     const info = computeSummary(_PF.status, cfg);
     openSheet("⚡ 后台预蒸馏设置", (body) => {
       const enabledChk = h("input", { type: "checkbox", checked: Boolean(cfg.enabled) });
+      const autoEnterChk = h("input", { type: "checkbox", checked: cfg.auto_micro_distill_on_enter !== false });
       const lookInput = h("input", { type: "number", min: "1", max: "3", step: "1", value: String(cfg.lookahead_steps) });
       const initInput = h("input", { type: "number", min: "1", max: "5", step: "1", value: String(cfg.workshop_initial_acts) });
       const cdInput = h("input", { type: "number", min: "10", max: "300", step: "5", value: String(cfg.cooldown_sec_on_rate_limit) });
@@ -445,6 +446,7 @@
         cls: "btn-primary", type: "button", on: {
           click: async () => {
             const enabled = Boolean(enabledChk.checked);
+            const autoEnter = Boolean(autoEnterChk.checked);
             const lookahead = parseInt(lookInput.value, 10);
             const initialActs = parseInt(initInput.value, 10);
             const cooldown = parseInt(cdInput.value, 10);
@@ -454,7 +456,7 @@
             saveBtn.disabled = true;
             try {
               const res = await apiPost("/api/novel/prefetch_config", {
-                enabled, lookahead_steps: lookahead, workshop_initial_acts: initialActs, cooldown_sec_on_rate_limit: cooldown,
+                enabled, auto_micro_distill_on_enter: autoEnter, lookahead_steps: lookahead, workshop_initial_acts: initialActs, cooldown_sec_on_rate_limit: cooldown,
               });
               const saved = Object.assign(_PF_DEF(), (res && res.distill_prefetch) ? res.distill_prefetch : res);
               _PF.config = saved;
@@ -492,6 +494,10 @@
         h("label", { cls: "pf-sheet-toggle" }, enabledChk, h("div", null,
           h("div", { cls: "set-label", style: { color: "var(--text-strong)" } }, "启用后台自动预蒸馏"),
           h("div", { cls: "pf-sheet-hint" }, "关闭后切回纯直读，不再后台消耗 Token")
+        )),
+        h("label", { cls: "pf-sheet-toggle" }, autoEnterChk, h("div", null,
+          h("div", { cls: "set-label", style: { color: "var(--text-strong)" } }, "进入新的一幕时自动蒸一次本幕"),
+          h("div", { cls: "pf-sheet-hint" }, "关闭后换幕时严格跳过微蒸馏，仅保留手动触发")
         )),
         h("div", { cls: "pf-sheet-grid" },
           h("div", { cls: "pf-sheet-field" }, h("label", { cls: "set-label" }, "提前预蒸幕数 (1～3)"), lookInput, h("div", { cls: "pf-sheet-hint" }, "提前后台蒸馏未来几幕")),

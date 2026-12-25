@@ -61,6 +61,7 @@ from .updater import record_deleted_builtin, unrecord_deleted_builtin
 
 DEFAULT_DISTILL_PREFETCH_CONFIG: dict[str, Any] = {
     "enabled": True,
+    "auto_micro_distill_on_enter": True,
     "lookahead_steps": 1,
     "workshop_initial_acts": 3,
     "cooldown_sec_on_rate_limit": 30,
@@ -75,6 +76,11 @@ def normalize_distill_prefetch_config(raw: Any) -> dict[str, Any]:
         enabled = raw_enabled.strip().lower() not in ("0", "false", "no", "off", "")
     else:
         enabled = bool(raw_enabled)
+    raw_auto_enter = src.get("auto_micro_distill_on_enter", DEFAULT_DISTILL_PREFETCH_CONFIG["auto_micro_distill_on_enter"])
+    if isinstance(raw_auto_enter, str):
+        auto_enter = raw_auto_enter.strip().lower() not in ("0", "false", "no", "off", "")
+    else:
+        auto_enter = bool(raw_auto_enter)
     try:
         lookahead = int(src.get("lookahead_steps", DEFAULT_DISTILL_PREFETCH_CONFIG["lookahead_steps"]))
     except (TypeError, ValueError):
@@ -94,6 +100,7 @@ def normalize_distill_prefetch_config(raw: Any) -> dict[str, Any]:
     cooldown_sec = max(10, min(300, cooldown_sec))
     return {
         "enabled": enabled,
+        "auto_micro_distill_on_enter": auto_enter,
         "lookahead_steps": lookahead,
         "workshop_initial_acts": initial_acts,
         "cooldown_sec_on_rate_limit": cooldown_sec,
@@ -426,6 +433,9 @@ class TavernStore:
         if "bindings" not in cfg or not isinstance(cfg["bindings"], dict):
             cfg["bindings"] = {}
         cfg["distill_prefetch"] = normalize_distill_prefetch_config(cfg.get("distill_prefetch"))
+        cfg.setdefault("auto_archive_on_act_switch", False)
+        cfg.setdefault("auto_archive_keep_recent", 3)
+        cfg.setdefault("auto_opening_on_act_switch", False)
         return cfg
 
     def save_config(self, cfg: dict[str, Any]) -> None:

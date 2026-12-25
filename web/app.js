@@ -538,13 +538,27 @@ function _buildTopbarActPopoverInnerHtml(sess) {
     <div style="margin:6px 0;padding:7px 9px;border-radius:8px;background:var(--bg-sub);border:1px solid var(--border);font-size:11.5px;display:flex;flex-direction:column;gap:5px;">
       <label style="display:flex;align-items:center;gap:6px;cursor:pointer;">
         <input type="checkbox" id="actAutoArchiveChk" ${sess.auto_archive_on_act_switch ? "checked" : ""} onchange="saveActSwitchSettings()" />
-        <span>🗜️ 换幕时自动压缩上一幕剧情（3 步流水线）</span>
+        <span>🗜️ 换幕时压缩上一幕旧楼层</span>
       </label>
       <div style="display:flex;align-items:center;gap:6px;color:var(--text-muted);padding-left:20px;">
         <span>保留末尾</span>
         <input type="number" id="actKeepRecentInput" min="1" max="10" value="${Number(sess.auto_archive_keep_recent || 3)}" style="width:52px;padding:2px 6px;" onchange="saveActSwitchSettings()" />
         <span>楼衔接文风（建议 2~4 楼）</span>
       </div>
+      <label style="display:flex;align-items:center;gap:6px;cursor:pointer;margin-top:2px;">
+        <input type="checkbox" id="actAutoOpeningChk" ${sess.auto_opening_on_act_switch ? "checked" : ""} onchange="saveActSwitchSettings()" />
+        <span>✍️ 换幕后自动生成新幕开场白</span>
+      </label>
+      ${(() => {
+        const _pf = (typeof _getEffectivePrefetchConfig === "function")
+          ? _getEffectivePrefetchConfig()
+          : ((DATA && DATA.config && DATA.config.distill_prefetch) || {});
+        const _aeOn = _pf.auto_micro_distill_on_enter !== false;
+        const _gotoAction = (sc.direct_read_mode && typeof openPrefetchConfigModal === "function")
+          ? "closeTopbarActPopover();openPrefetchConfigModal();"
+          : "closeTopbarActPopover();switchTab('settings');";
+        return `<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;color:var(--text-muted);padding-top:3px;border-top:1px dashed var(--border);font-size:11px;"><span>⚡ 进入新幕自动蒸本幕：<strong style="color:${_aeOn ? "var(--green)" : "var(--text-muted)"};">${_aeOn ? "已开启" : "已关闭"}</strong></span><a href="javascript:void(0)" style="color:var(--accent);text-decoration:none;" onclick="${_gotoAction}">去调整</a></div>`;
+      })()}
     </div>
     <div class="topbar-act-pop-foot">
       <button type="button" id="topbarNextActBtn" class="btn sm primary" style="flex:1;justify-content:center;" onclick="advanceToNextActFromTopbar(this)">${nextBtnLabel}</button>
@@ -626,27 +640,40 @@ async function saveActSwitchSettings() {
   const sess = DATA && DATA.active_session;
   const chk = document.getElementById("actAutoArchiveChk");
   const keepEl = document.getElementById("actKeepRecentInput");
+  const openChk = document.getElementById("actAutoOpeningChk");
   const enabled = Boolean(chk && chk.checked);
+  const autoOpening = Boolean(openChk && openChk.checked);
   const keepRecent = Math.max(1, Math.min(10, Number((keepEl && keepEl.value) || 3) || 3));
   try {
     const res = await api("/api/session/act_switch_settings", {
       session_id: sess ? sess.id : "",
       auto_archive_on_act_switch: enabled,
       auto_archive_keep_recent: keepRecent,
+      auto_opening_on_act_switch: autoOpening,
     });
     if (res && res.ok) {
+      if (DATA && DATA.config) {
+        DATA.config.auto_archive_on_act_switch = enabled;
+        DATA.config.auto_archive_keep_recent = keepRecent;
+        DATA.config.auto_opening_on_act_switch = autoOpening;
+      }
       if (sess) {
         sess.auto_archive_on_act_switch = enabled;
         sess.auto_archive_keep_recent = keepRecent;
+        sess.auto_opening_on_act_switch = autoOpening;
       }
-      toast(enabled ? `🗜️ 已开启换幕自动压缩（保留末尾 ${keepRecent} 楼）` : "已关闭换幕自动压缩");
+      if (ACTIVE_TAB === "settings") renderSettings();
+      const parts = [];
+      parts.push(enabled ? `压缩上一幕（留 ${keepRecent} 楼）` : "不自动压缩");
+      parts.push(autoOpening ? "自动生成开场白" : "不自动生成开场白");
+      toast(`已保存换幕选项：${parts.join(" · ")}`);
     }
   } catch (err) {
     toast(`保存换幕设置失败：${err.message || err}`);
   }
 }
 
-let _ACT_PIPE_STATE = { runId: "", sid: "", keepRecent: 3, steps: { 1: null, 2: null, 3: null }, running: false };
+let _ACT_PIPE_STATE = { runId: "", sid: "", keepRecent: 3, planSteps: [1, 2, 3], steps: { 1: null, 2: null, 3: null }, running: false };
 
 function _renderActPipelineModal() {
   let modal = document.getElementById("actPipelineModal");
@@ -657,13 +684,21 @@ function _renderActPipelineModal() {
     modal.onclick = e => { if (e.target === modal && !_ACT_PIPE_STATE.running) modal.classList.remove("open"); };
     document.body.appendChild(modal);
   }
-  const labels = {
-    1: "1/3 压缩上一幕进回忆录",
-    2: "2/3 读原著蒸馏新幕世界书与大纲",
-    3: "3/3 主模型生成新幕开场正文",
+  const planSteps = Array.isArray(_ACT_PIPE_STATE.planSteps) && _ACT_PIPE_STATE.planSteps.length
+    ? _ACT_PIPE_STATE.planSteps
+    : [1, 2, 3];
+  const totalN = planSteps.length;
+  const _pfCfg = (typeof _getEffectivePrefetchConfig === "function")
+    ? _getEffectivePrefetchConfig()
+    : ((DATA && DATA.config && DATA.config.distill_prefetch) || {});
+  const autoEnterOn = _pfCfg.auto_micro_distill_on_enter !== false;
+  const stepTitles = {
+    1: "压缩上一幕进回忆录",
+    2: autoEnterOn ? "切入下一幕并微蒸新幕" : "切入下一幕（已关自动蒸本幕）",
+    3: "主模型生成新幕开场正文",
   };
   let failedStep = 0;
-  const rows = [1, 2, 3].map(s => {
+  const rows = planSteps.map((s, idx) => {
     const st = _ACT_PIPE_STATE.steps[s];
     const status = st ? st.status : "pending";
     if (status === "failed" && !failedStep) failedStep = s;
@@ -672,18 +707,18 @@ function _renderActPipelineModal() {
     return `
       <div style="padding:9px 10px;border-radius:8px;border:1px solid var(--border);background:var(--bg-sub);display:flex;justify-content:space-between;align-items:flex-start;gap:8px;">
         <div style="min-width:0;flex:1;">
-          <div style="font-weight:700;font-size:13px;color:${color};">${icon} ${labels[s]}</div>
+          <div style="font-weight:700;font-size:13px;color:${color};">${icon} ${idx + 1}/${totalN} ${stepTitles[s]}</div>
           <div class="meta-text" style="font-size:11.5px;margin-top:3px;">${esc((st && (st.detail || st.error)) || (status === "running" ? "正在执行中…" : "等待执行"))}</div>
         </div>
-        ${status === "failed" && !_ACT_PIPE_STATE.running ? `<button type="button" class="btn sm primary" onclick="runActTransitionPipelineFromStep(${s})">🔄 重试第 ${s} 步</button>` : ""}
+        ${status === "failed" && !_ACT_PIPE_STATE.running ? `<button type="button" class="btn sm primary" onclick="runActTransitionPipelineFromStep(${s})">🔄 重试第 ${idx + 1} 步</button>` : ""}
       </div>
     `;
   }).join("");
-  const allDone = [1, 2, 3].every(s => _ACT_PIPE_STATE.steps[s] && (_ACT_PIPE_STATE.steps[s].status === "done" || _ACT_PIPE_STATE.steps[s].status === "skipped"));
+  const allDone = planSteps.every(s => _ACT_PIPE_STATE.steps[s] && (_ACT_PIPE_STATE.steps[s].status === "done" || _ACT_PIPE_STATE.steps[s].status === "skipped"));
   modal.innerHTML = `
     <div class="modal" style="width:min(540px,94vw);">
       <div style="display:flex;justify-content:space-between;align-items:center;">
-        <h3 style="margin:0;">🎬 换幕自动压缩流水线</h3>
+        <h3 style="margin:0;">🎬 换幕流程（共 ${totalN} 步）</h3>
         <button type="button" class="btn sm" ${_ACT_PIPE_STATE.running ? "disabled" : ""} onclick="document.getElementById('actPipelineModal').classList.remove('open')">✕</button>
       </div>
       <div style="display:flex;flex-direction:column;gap:8px;">${rows}</div>
@@ -699,7 +734,11 @@ function _renderActPipelineModal() {
 async function runActTransitionPipelineFromStep(startStep) {
   if (_ACT_PIPE_STATE.running) return;
   _ACT_PIPE_STATE.running = true;
-  for (let step = startStep; step <= 3; step++) {
+  const planSteps = Array.isArray(_ACT_PIPE_STATE.planSteps) && _ACT_PIPE_STATE.planSteps.length
+    ? _ACT_PIPE_STATE.planSteps
+    : [1, 2, 3];
+  for (const step of planSteps) {
+    if (step < startStep) continue;
     const cur = _ACT_PIPE_STATE.steps[step];
     if (cur && (cur.status === "done" || cur.status === "skipped")) continue;
     _ACT_PIPE_STATE.steps[step] = { status: "running", detail: "正在执行…" };
@@ -729,7 +768,7 @@ async function runActTransitionPipelineFromStep(startStep) {
   }
   _ACT_PIPE_STATE.running = false;
   _renderActPipelineModal();
-  toast("🎬 换幕 3 步流水线执行完成！");
+  toast("🎬 换幕流程执行完成！");
   await refresh(true);
   if (typeof syncPrefetchStatusForSession === "function") {
     syncPrefetchStatusForSession(_ACT_PIPE_STATE.sid);
@@ -741,18 +780,25 @@ async function advanceToNextActFromTopbar(btnEl = null) {
   const sess = DATA && DATA.active_session;
   const sid = sess ? sess.id : "";
   if (!sid) return toast("当前未进入剧本会话");
-  if (sess && sess.auto_archive_on_act_switch) {
+  const wantArchive = Boolean(sess && sess.auto_archive_on_act_switch);
+  const wantOpening = Boolean(sess && sess.auto_opening_on_act_switch);
+  if (wantArchive || wantOpening) {
     closeTopbarActPopover();
     const keepRecent = Math.max(1, Math.min(10, Number(sess.auto_archive_keep_recent || 3) || 3));
+    const planSteps = [];
+    if (wantArchive) planSteps.push(1);
+    planSteps.push(2);
+    if (wantOpening) planSteps.push(3);
     _ACT_PIPE_STATE = {
       runId: "act_" + Date.now().toString(36),
       sid,
       keepRecent,
+      planSteps,
       steps: { 1: null, 2: null, 3: null },
       running: false,
     };
     _renderActPipelineModal();
-    await runActTransitionPipelineFromStep(1);
+    await runActTransitionPipelineFromStep(planSteps[0]);
     return;
   }
   const prevText = btnEl ? btnEl.textContent : "";
@@ -3150,6 +3196,153 @@ function renderLorebooks() {
   }
 }
 
+function renderMemoryDistillSettingsCard() {
+  const cfg = (DATA && DATA.config) || {};
+  const autoArchive = Boolean(cfg.auto_archive_on_act_switch);
+  const keepRecent = Math.max(1, Math.min(10, Number(cfg.auto_archive_keep_recent || 3) || 3));
+  const autoOpening = Boolean(cfg.auto_opening_on_act_switch);
+  const pf = (typeof _getEffectivePrefetchConfig === "function")
+    ? _getEffectivePrefetchConfig()
+    : Object.assign({ enabled: true, auto_micro_distill_on_enter: true, lookahead_steps: 1, workshop_initial_acts: 3, cooldown_sec_on_rate_limit: 30 }, cfg.distill_prefetch || {});
+  const pfEnabled = Boolean(pf.enabled);
+  const pfAutoEnter = pf.auto_micro_distill_on_enter !== false;
+  const pfLookahead = Math.max(1, Math.min(3, Number(pf.lookahead_steps || 1) || 1));
+  const pfInitial = Math.max(1, Math.min(5, Number(pf.workshop_initial_acts || 3) || 3));
+  const pfCooldown = Math.max(10, Math.min(300, Number(pf.cooldown_sec_on_rate_limit || 30) || 30));
+
+  return `
+    <div class="panel-box" id="memoryDistillSettingsCard">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+        <div>
+          <h3 style="margin:0;font-size:14.5px;">🗜️ 记忆压缩与蒸馏</h3>
+          <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">统一管理向后压缩（旧剧情归档）与向前蒸馏（原著新幕预处理），与顶栏换幕弹窗及 ⚡ 预蒸馏按钮双向同步。</div>
+        </div>
+        <button type="button" class="btn sm primary" id="cfgMemDistillSaveBtn" onclick="saveMemoryDistillSettingsCard(this)">💾 保存记忆与蒸馏设置</button>
+      </div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;">
+        <div style="padding:11px 12px;border-radius:10px;border:1px solid var(--border);background:var(--bg-sub);display:flex;flex-direction:column;gap:8px;">
+          <div style="font-weight:700;font-size:13px;color:var(--text-strong);">📦 向后压缩（旧剧情归档）</div>
+          <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12.5px;">
+            <input type="checkbox" id="cfgAutoArchiveAct" ${autoArchive ? "checked" : ""} style="margin-top:2px;" />
+            <div>
+              <div>换幕时自动压缩上一幕旧楼层</div>
+              <div style="font-size:11.5px;color:var(--text-muted);">提炼进人物回忆录并折叠原文，节省 Token</div>
+            </div>
+          </label>
+          <div style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted);padding-left:22px;flex-wrap:wrap;">
+            <span>压缩时保留末尾</span>
+            <input type="number" id="cfgAutoArchiveKeep" min="1" max="10" value="${keepRecent}" style="width:56px;padding:3px 6px;" />
+            <span>楼衔接文风（1～10，默认 3）</span>
+          </div>
+          <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12.5px;margin-top:2px;">
+            <input type="checkbox" id="cfgAutoOpeningAct" ${autoOpening ? "checked" : ""} style="margin-top:2px;" />
+            <div>
+              <div>换幕后自动生成新幕开场白</div>
+              <div style="font-size:11.5px;color:var(--text-muted);">默认关闭，换幕后把开场输入权留给玩家</div>
+            </div>
+          </label>
+        </div>
+        <div style="padding:11px 12px;border-radius:10px;border:1px solid var(--border);background:var(--bg-sub);display:flex;flex-direction:column;gap:8px;">
+          <div style="font-weight:700;font-size:13px;color:var(--text-strong);">⚡ 向前蒸馏（原著新幕预处理）</div>
+          <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12.5px;">
+            <input type="checkbox" id="cfgPfEnabled" ${pfEnabled ? "checked" : ""} style="margin-top:2px;" />
+            <div>
+              <div>启用后台自动预蒸馏</div>
+              <div style="font-size:11.5px;color:var(--text-muted);">关闭后不再在后台提前消耗 Token 蒸馏后续幕</div>
+            </div>
+          </label>
+          <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12.5px;">
+            <input type="checkbox" id="cfgPfAutoEnter" ${pfAutoEnter ? "checked" : ""} style="margin-top:2px;" />
+            <div>
+              <div>进入新的一幕时自动蒸一次本幕</div>
+              <div style="font-size:11.5px;color:var(--text-muted);">关闭后换幕严格跳过微蒸馏，仅保留手动触发</div>
+            </div>
+          </label>
+          <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:2px;">
+            <label style="font-size:11.5px;color:var(--text-muted);display:flex;flex-direction:column;gap:3px;">
+              <span>提前预蒸(1~3)</span>
+              <input type="number" id="cfgPfLookahead" min="1" max="3" value="${pfLookahead}" style="width:100%;padding:3px 6px;" />
+            </label>
+            <label style="font-size:11.5px;color:var(--text-muted);display:flex;flex-direction:column;gap:3px;">
+              <span>首蒸幕数(1~5)</span>
+              <input type="number" id="cfgPfInitialActs" min="1" max="5" value="${pfInitial}" style="width:100%;padding:3px 6px;" />
+            </label>
+            <label style="font-size:11.5px;color:var(--text-muted);display:flex;flex-direction:column;gap:3px;">
+              <span>冷却秒(10~300)</span>
+              <input type="number" id="cfgPfCooldown" min="10" max="300" step="5" value="${pfCooldown}" style="width:100%;padding:3px 6px;" />
+            </label>
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+async function saveMemoryDistillSettingsCard(btnEl = null) {
+  const autoArchive = Boolean(document.getElementById("cfgAutoArchiveAct")?.checked);
+  const keepRecent = parseInt(document.getElementById("cfgAutoArchiveKeep")?.value || "3", 10);
+  const autoOpening = Boolean(document.getElementById("cfgAutoOpeningAct")?.checked);
+  const pfEnabled = Boolean(document.getElementById("cfgPfEnabled")?.checked);
+  const pfAutoEnter = Boolean(document.getElementById("cfgPfAutoEnter")?.checked);
+  const pfLookahead = parseInt(document.getElementById("cfgPfLookahead")?.value || "1", 10);
+  const pfInitial = parseInt(document.getElementById("cfgPfInitialActs")?.value || "3", 10);
+  const pfCooldown = parseInt(document.getElementById("cfgPfCooldown")?.value || "30", 10);
+
+  if (!Number.isFinite(keepRecent) || keepRecent < 1 || keepRecent > 10) return toast("保留末尾楼数需在 1～10 之间");
+  if (!Number.isFinite(pfLookahead) || pfLookahead < 1 || pfLookahead > 3) return toast("提前预蒸幕数需在 1～3 之间");
+  if (!Number.isFinite(pfInitial) || pfInitial < 1 || pfInitial > 5) return toast("首蒸幕数需在 1～5 之间");
+  if (!Number.isFinite(pfCooldown) || pfCooldown < 10 || pfCooldown > 300) return toast("限流冷却秒数需在 10～300 之间");
+
+  const sess = DATA && DATA.active_session;
+  if (btnEl) btnEl.disabled = true;
+  try {
+    const [actRes, pfRes] = await Promise.all([
+      api("/api/session/act_switch_settings", {
+        session_id: sess ? sess.id : "",
+        auto_archive_on_act_switch: autoArchive,
+        auto_archive_keep_recent: keepRecent,
+        auto_opening_on_act_switch: autoOpening,
+      }),
+      api("/api/novel/prefetch_config", {
+        enabled: pfEnabled,
+        auto_micro_distill_on_enter: pfAutoEnter,
+        lookahead_steps: pfLookahead,
+        workshop_initial_acts: pfInitial,
+        cooldown_sec_on_rate_limit: pfCooldown,
+      }),
+    ]);
+    if (DATA && DATA.config) {
+      DATA.config.auto_archive_on_act_switch = Boolean(actRes && actRes.auto_archive_on_act_switch);
+      DATA.config.auto_archive_keep_recent = Number((actRes && actRes.auto_archive_keep_recent) || keepRecent);
+      DATA.config.auto_opening_on_act_switch = Boolean(actRes && actRes.auto_opening_on_act_switch);
+    }
+    if (sess) {
+      sess.auto_archive_on_act_switch = Boolean(actRes && actRes.auto_archive_on_act_switch);
+      sess.auto_archive_keep_recent = Number((actRes && actRes.auto_archive_keep_recent) || keepRecent);
+      sess.auto_opening_on_act_switch = Boolean(actRes && actRes.auto_opening_on_act_switch);
+    }
+    const savedPf = (pfRes && pfRes.distill_prefetch) ? pfRes.distill_prefetch : {
+      enabled: pfEnabled,
+      auto_micro_distill_on_enter: pfAutoEnter,
+      lookahead_steps: pfLookahead,
+      workshop_initial_acts: pfInitial,
+      cooldown_sec_on_rate_limit: pfCooldown,
+    };
+    if (DATA && DATA.config) DATA.config.distill_prefetch = Object.assign({}, savedPf);
+    if (typeof window.syncPrefetchConfigFromExternal === "function") {
+      window.syncPrefetchConfigFromExternal(savedPf);
+    }
+    if (typeof _syncTopbarActPopoverIfOpen === "function") {
+      _syncTopbarActPopoverIfOpen();
+    }
+    toast("✅ 记忆压缩与蒸馏设置已保存并全局同步");
+  } catch (err) {
+    toast(`保存失败：${err.message || err}`);
+  } finally {
+    if (btnEl) btnEl.disabled = false;
+  }
+}
+
 function renderSettings() {
   const body = document.getElementById("viewBody");
   const personas = DATA.personas || [];
@@ -3163,6 +3356,7 @@ function renderSettings() {
       ${typeof renderReadingFontSettingsCard === "function" ? renderReadingFontSettingsCard() : ""}
       ${typeof renderTtsSettingsCard === "function" ? renderTtsSettingsCard() : ""}
       ${typeof renderTimeSenseSettingsCard === "function" ? renderTimeSenseSettingsCard() : ""}
+      ${renderMemoryDistillSettingsCard()}
       ${typeof renderUpdaterSettingsCard === "function" ? renderUpdaterSettingsCard() : ""}
       ${typeof renderBackupSettingsCard === "function" ? renderBackupSettingsCard() : ""}
       <div class="panel-box" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">

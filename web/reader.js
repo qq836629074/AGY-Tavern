@@ -40,7 +40,7 @@
       fontSize: 18, customFontSize: false, lineHeight: 1.75, fontFamily: "sans", moyu: false,
       pageMode: "scroll", brightness: 100, eyeCare: false, hideStatusBar: false,
       lastDayTheme: "parchment", lastNightTheme: "midnight", tocOrder: "asc",
-      orientation: "auto", wideLayout: "single",
+      orientation: "auto", wideLayout: "single", landscapeAvoidCutout: false,
     },
   };
   const defaultFontSize = () => (window.matchMedia && window.matchMedia("(min-width: 900px) and (hover: hover)").matches ? 17 : 18);
@@ -139,6 +139,7 @@
         S.prefs.tocOrder = p.tocOrder === "desc" ? "desc" : "asc";
         S.prefs.orientation = ORIENTATIONS.some((o) => o.id === p.orientation) ? p.orientation : "auto";
         S.prefs.wideLayout = p.wideLayout === "dual" ? "dual" : "single";
+        S.prefs.landscapeAvoidCutout = Boolean(p.landscapeAvoidCutout);
       }
     } catch (_) {}
     applyPrefs();
@@ -158,6 +159,7 @@
     root.style.setProperty("--reader-dim-opacity", totalDim.toFixed(3));
     if (S.prefs.eyeCare) root.dataset.eyeCare = "1";
     else delete root.dataset.eyeCare;
+    root.classList.toggle("landscape-avoid-cutout", Boolean(S.prefs.landscapeAvoidCutout));
     writePersistentItem(PREFS_KEY, JSON.stringify(S.prefs));
     syncNativeSystemBars();
     if (window.ReaderPager && S.view === "novel") window.ReaderPager.relayoutPreserve();
@@ -1754,6 +1756,15 @@
         wlGroup.append(b);
       });
 
+      const avoidCutoutBtn = h("button", { cls: "pill-opt" + (S.prefs.landscapeAvoidCutout ? " active" : ""), type: "button" }, S.prefs.landscapeAvoidCutout ? "已开启" : "已关闭");
+      avoidCutoutBtn.addEventListener("click", () => {
+        S.prefs.landscapeAvoidCutout = !S.prefs.landscapeAvoidCutout;
+        applyPrefs();
+        avoidCutoutBtn.classList.toggle("active", S.prefs.landscapeAvoidCutout);
+        avoidCutoutBtn.textContent = S.prefs.landscapeAvoidCutout ? "已开启" : "已关闭";
+        if (window.ReaderPager) window.ReaderPager.relayoutPreserve();
+      });
+
       const rows = [
         h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "字号与字体（14px ~ 36px）"), h("div", { cls: "stepper-pill" }, minusBtn, fsVal, plusBtn), ffGroup),
         h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "行距（1.5 ~ 2.2）"), h("div", { cls: "range-row" }, lhRange, lhVal)),
@@ -1768,6 +1779,7 @@
       }
       rows.push(h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "📱 屏幕方向（退出阅读器自动恢复）"), orGroup));
       rows.push(h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "↔️ 横屏 / 宽屏排版"), wlGroup));
+      rows.push(h("div", { cls: "set-row-inline" }, h("div", { cls: "set-label" }, "📐 横屏避让摄像头挖孔"), avoidCutoutBtn));
       rows.push(h("div", { cls: "set-row-inline" }, h("div", { cls: "set-label" }, "📱 隐藏安卓状态栏（沉浸全屏）"), hideBarBtn));
       rows.push(h("div", { cls: "set-row-inline" }, h("div", { cls: "set-label" }, "🐟 纯文字摸鱼模式（隐藏插画）"), moyuBtn));
       body.append(...rows);

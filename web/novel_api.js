@@ -247,6 +247,7 @@ const _PREFETCH_UI = {
 function _getDefaultPrefetchConfig() {
   return {
     enabled: true,
+    auto_micro_distill_on_enter: true,
     lookahead_steps: 1,
     workshop_initial_acts: 3,
     cooldown_sec_on_rate_limit: 30,
@@ -470,6 +471,13 @@ function _ensurePrefetchConfigModal() {
           <div style="font-size:11.5px;color:var(--text-muted);">关闭后切回纯直读，不再后台消耗 Token</div>
         </div>
       </label>
+      <label class="pf-toggle-row">
+        <input id="pfCfgAutoEnter" type="checkbox" />
+        <div>
+          <div style="font-size:13px;font-weight:600;color:var(--text);">进入新的一幕时自动蒸一次本幕</div>
+          <div style="font-size:11.5px;color:var(--text-muted);">关闭后切入未蒸馏幕或换幕时不再隐式微蒸馏，仅保留手动触发</div>
+        </div>
+      </label>
       <div class="pf-fields-grid">
         <div class="form-row">
           <label for="pfCfgLookahead">提前预蒸幕数（1～3）</label>
@@ -511,10 +519,12 @@ function closePrefetchConfigModal() {
 function _fillPrefetchConfigModal(cfg) {
   const c = Object.assign(_getDefaultPrefetchConfig(), cfg || {});
   const en = document.getElementById("pfCfgEnabled");
+  const ae = document.getElementById("pfCfgAutoEnter");
   const la = document.getElementById("pfCfgLookahead");
   const ia = document.getElementById("pfCfgInitialActs");
   const cd = document.getElementById("pfCfgCooldown");
   if (en) en.checked = Boolean(c.enabled);
+  if (ae) ae.checked = c.auto_micro_distill_on_enter !== false;
   if (la) la.value = String(c.lookahead_steps);
   if (ia) ia.value = String(c.workshop_initial_acts);
   if (cd) cd.value = String(c.cooldown_sec_on_rate_limit);
@@ -547,6 +557,8 @@ async function openPrefetchConfigModal() {
 async function savePrefetchConfigFromModal() {
   const btn = document.getElementById("pfModalSaveBtn");
   const enabled = Boolean(document.getElementById("pfCfgEnabled")?.checked);
+  const autoEnterEl = document.getElementById("pfCfgAutoEnter");
+  const autoEnter = autoEnterEl ? Boolean(autoEnterEl.checked) : true;
   const lookahead = parseInt(document.getElementById("pfCfgLookahead")?.value || "1", 10);
   const initialActs = parseInt(document.getElementById("pfCfgInitialActs")?.value || "3", 10);
   const cooldown = parseInt(document.getElementById("pfCfgCooldown")?.value || "30", 10);
@@ -563,12 +575,14 @@ async function savePrefetchConfigFromModal() {
   try {
     const res = await api("/api/novel/prefetch_config", {
       enabled,
+      auto_micro_distill_on_enter: autoEnter,
       lookahead_steps: lookahead,
       workshop_initial_acts: initialActs,
       cooldown_sec_on_rate_limit: cooldown,
     });
     const cfg = (res && res.distill_prefetch) ? res.distill_prefetch : {
       enabled,
+      auto_micro_distill_on_enter: autoEnter,
       lookahead_steps: lookahead,
       workshop_initial_acts: initialActs,
       cooldown_sec_on_rate_limit: cooldown,
@@ -583,6 +597,12 @@ async function savePrefetchConfigFromModal() {
     const sid = _d && _d.active_session && _d.active_session.id;
     if (sid) await syncPrefetchStatusForSession(sid, true);
     else _applyPrefetchPillDom();
+    if (typeof ACTIVE_TAB !== "undefined" && ACTIVE_TAB === "settings" && typeof renderSettings === "function") {
+      renderSettings();
+    }
+    if (typeof _syncTopbarActPopoverIfOpen === "function") {
+      _syncTopbarActPopoverIfOpen();
+    }
     closePrefetchConfigModal();
     toast(enabled ? "✅ 预蒸馏设置已保存" : "💤 已关闭后台自动预蒸馏");
   } catch (err) {
@@ -591,6 +611,21 @@ async function savePrefetchConfigFromModal() {
     if (btn) btn.disabled = false;
   }
 }
+
+window.syncPrefetchConfigFromExternal = function(cfg) {
+  const merged = Object.assign(_getDefaultPrefetchConfig(), cfg && typeof cfg === "object" ? cfg : {});
+  _PREFETCH_UI.config = merged;
+  const _d = (typeof DATA !== "undefined" && DATA) ? DATA : window.DATA;
+  if (_d && _d.config) _d.config.distill_prefetch = Object.assign({}, merged);
+  if (!merged.enabled) {
+    stopPrefetchStatusPoll();
+    if (_PREFETCH_UI.status) _PREFETCH_UI.status.enabled = false;
+  }
+  _applyPrefetchPillDom();
+  if (document.getElementById("prefetchConfigModal")) {
+    _fillPrefetchConfigModal(merged);
+  }
+};
 
 async function triggerNextActPrefetchFromModal() {
   const _d = (typeof DATA !== "undefined" && DATA) ? DATA : window.DATA;
@@ -768,6 +803,7 @@ function maybeAutoMicroDistill(sess) {
       triggerActPrefetchSilent(sess.id);
     }
   }
+  if (pfCfg.auto_micro_distill_on_enter === false) return;
   if (!activeAct || activeAct.micro_distilled || activeAct.micro_distill_status === "fallback") return;
   const key = `${sess.id}:${activeAct.id || activeAct.title}`;
   if (_AUTO_MICRO_TRIED.has(key)) return;

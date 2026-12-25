@@ -106,6 +106,52 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var nativeTtsInitFailed: Boolean = false
     @Volatile private var readerOrientationMode: String = "auto"
     @Volatile private var suppressNativeSelectionMenu: Boolean = false
+    @Volatile private var lastCutoutLeftDp: Int = 0
+    @Volatile private var lastCutoutRightDp: Int = 0
+    @Volatile private var lastSafeTopDp: Int = 0
+
+    private fun isCurrentlyLandscape(): Boolean =
+        resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+
+    private fun injectAndroidSafeAreaCssVars() {
+        if (!::webView.isInitialized) return
+        val l = lastCutoutLeftDp
+        val r = lastCutoutRightDp
+        val t = lastSafeTopDp
+        mainHandler.post {
+            if (!::webView.isInitialized) return@post
+            try {
+                webView.evaluateJavascript(
+                    "(function(){var s=document.documentElement&&document.documentElement.style;if(!s)return;s.setProperty('--android-cutout-left','${l}px');s.setProperty('--android-cutout-right','${r}px');s.setProperty('--android-safe-top','${t}px');})();",
+                    null
+                )
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun syncSystemBarVisibility() {
+        try {
+            val targetView = if (::rootContainer.isInitialized) rootContainer else window.decorView
+            val controller = WindowCompat.getInsetsController(window, targetView)
+            controller.isAppearanceLightStatusBars = currentSystemBarIsLight
+            controller.isAppearanceLightNavigationBars = currentSystemBarIsLight
+            if (isVnFullscreen) {
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+            } else if (isCurrentlyLandscape() || isImmersiveStatusBar) {
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                controller.hide(WindowInsetsCompat.Type.statusBars())
+                controller.show(WindowInsetsCompat.Type.navigationBars())
+            } else {
+                controller.show(WindowInsetsCompat.Type.statusBars())
+                controller.show(WindowInsetsCompat.Type.navigationBars())
+            }
+        } catch (_: Exception) {
+        }
+    }
 
     private inner class SuppressingActionModeCallback2(
         private val delegate: ActionMode.Callback
@@ -285,6 +331,7 @@ class MainActivity : AppCompatActivity() {
             else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         }
         applySystemBarStyle(currentSystemBarBgColor, currentSystemBarIsLight)
+        syncSystemBarVisibility()
         if (::rootContainer.isInitialized) {
             ViewCompat.requestApplyInsets(rootContainer)
         }
@@ -293,6 +340,7 @@ class MainActivity : AppCompatActivity() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         applySystemBarStyle(currentSystemBarBgColor, currentSystemBarIsLight)
+        syncSystemBarVisibility()
         if (::rootContainer.isInitialized) {
             ViewCompat.requestApplyInsets(rootContainer)
         }
@@ -420,7 +468,12 @@ class MainActivity : AppCompatActivity() {
         ensureNativeTtsInitialized()
         WindowCompat.setDecorFitsSystemWindows(window, false)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -490,6 +543,7 @@ class MainActivity : AppCompatActivity() {
                     if (!path.startsWith("/m")) {
                         suppressNativeSelectionMenu = false
                     }
+                    injectAndroidSafeAreaCssVars()
                     scheduleSplashExitIfNeeded()
                 }
 
@@ -585,26 +639,38 @@ class MainActivity : AppCompatActivity() {
         )
         setContentView(root)
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val density = resources.displayMetrics.density.coerceAtLeast(1f)
+            val cutout = insets.displayCutout
+            val cutoutLeftDp = ((cutout?.safeInsetLeft ?: 0) / density + 0.5f).toInt()
+            val cutoutRightDp = ((cutout?.safeInsetRight ?: 0) / density + 0.5f).toInt()
+            val landscape = isCurrentlyLandscape()
             if (isVnFullscreen) {
                 view.setPadding(0, 0, 0, 0)
+                lastSafeTopDp = 0
             } else {
                 val status = insets.getInsets(WindowInsetsCompat.Type.statusBars())
                 val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
                 val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-                val cutout = insets.displayCutout
-                val topPad = if (isImmersiveStatusBar) {
-                    cutout?.safeInsetTop ?: 0
+                val topPad = if (landscape || isImmersiveStatusBar) {
+                    0
                 } else {
                     maxOf(status.top, cutout?.safeInsetTop ?: 0)
                 }
-                val leftPad = maxOf(nav.left, cutout?.safeInsetLeft ?: 0)
-                val rightPad = maxOf(nav.right, cutout?.safeInsetRight ?: 0)
-                val bottomPad = maxOf(nav.bottom, ime.bottom)
-                view.setPadding(leftPad, topPad, rightPad, bottomPad)
+                val bottomPad = if (landscape) {
+                    ime.bottom
+                } else {
+                    maxOf(nav.bottom, ime.bottom)
+                }
+                view.setPadding(0, topPad, 0, bottomPad)
+                lastSafeTopDp = 0
             }
+            lastCutoutLeftDp = cutoutLeftDp
+            lastCutoutRightDp = cutoutRightDp
+            injectAndroidSafeAreaCssVars()
             WindowInsetsCompat.CONSUMED
         }
         applySystemBarStyle(currentSystemBarBgColor, currentSystemBarIsLight)
+        syncSystemBarVisibility()
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
@@ -925,20 +991,14 @@ class MainActivity : AppCompatActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             applySystemBarStyle(currentSystemBarBgColor, currentSystemBarIsLight)
-            if (isVnFullscreen) {
-                applyFullscreenLandscape(true)
-            } else if (isImmersiveStatusBar) {
-                applyImmersiveStatusBar(true)
-            }
+            syncSystemBarVisibility()
         }
     }
 
     override fun onResume() {
         super.onResume()
         applySystemBarStyle(currentSystemBarBgColor, currentSystemBarIsLight)
-        if (!isVnFullscreen && isImmersiveStatusBar) {
-            applyImmersiveStatusBar(true)
-        }
+        syncSystemBarVisibility()
         if (hasInitialLoaded && !pendingModeSwitchSplash && splashContainer.visibility == View.VISIBLE && !isSplashExiting) {
             stopSplashAnimations()
             splashContainer.visibility = View.GONE
@@ -1597,17 +1657,7 @@ class MainActivity : AppCompatActivity() {
             if (::rootContainer.isInitialized) {
                 rootContainer.setBackgroundColor(currentSystemBarBgColor)
             }
-            val targetView = if (::rootContainer.isInitialized) rootContainer else window.decorView
-            val controller = WindowCompat.getInsetsController(window, targetView)
-            controller.isAppearanceLightStatusBars = currentSystemBarIsLight
-            controller.isAppearanceLightNavigationBars = currentSystemBarIsLight
-            if (hidden) {
-                controller.systemBarsBehavior =
-                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                controller.hide(WindowInsetsCompat.Type.statusBars())
-            } else {
-                controller.show(WindowInsetsCompat.Type.statusBars())
-            }
+            syncSystemBarVisibility()
             if (::rootContainer.isInitialized) {
                 ViewCompat.requestApplyInsets(rootContainer)
             }

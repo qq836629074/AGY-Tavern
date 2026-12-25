@@ -1413,6 +1413,7 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                 "generating": _is_session_generating(s["id"]),
                 "auto_archive_on_act_switch": bool(s.get("auto_archive_on_act_switch", cfg.get("auto_archive_on_act_switch", False))),
                 "auto_archive_keep_recent": int(s.get("auto_archive_keep_recent") or cfg.get("auto_archive_keep_recent") or 3),
+                "auto_opening_on_act_switch": bool(s.get("auto_opening_on_act_switch", cfg.get("auto_opening_on_act_switch", False))),
                 "act_transition_pipeline": s.get("act_transition_pipeline"),
                 "updated_at": s.get("updated_at", ""),
             }
