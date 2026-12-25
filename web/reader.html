@@ -38,6 +38,7 @@
           }
           if (p && (p.fontFamily === "serif" || p.fontFamily === "kaiti")) root.dataset.readerFont = p.fontFamily;
           if (p && p.moyu) root.dataset.moyu = "1";
+          if (p && p.landscapeAvoidCutout) root.classList.add("landscape-avoid-cutout");
           var br = p && Number.isFinite(Number(p.brightness)) ? Math.min(100, Math.max(35, Number(p.brightness))) : 100;
           dim = (100 - br) / 100;
           if (p && p.eyeCare) {
@@ -69,8 +70,8 @@
       } catch (_) {}
     })();
   </script>
-  <link rel="stylesheet" href="/reader.css?v=17" />
-  <link rel="stylesheet" href="/reader_legado.css?v=7" />
+  <link rel="stylesheet" href="/reader.css?v=18" />
+  <link rel="stylesheet" href="/reader_legado.css?v=8" />
 </head>
 <body>
   <!-- Software Brightness & Eye-Care Overlay (never blocks clicks) -->
@@ -185,12 +186,12 @@
   <!-- Toast -->
   <div id="readerToast" class="reader-toast hidden" role="status" aria-live="polite"></div>
 
-  <script src="/reader_pager.js?v=4"></script>
+  <script src="/reader_pager.js?v=5"></script>
   <script src="/reader_tts.js?v=6"></script>
-  <script src="/reader_api.js?v=6"></script>
+  <script src="/reader_api.js?v=7"></script>
   <script src="/task_resume.js?v=1"></script>
   <script src="/reader_tools_ui.js?v=12"></script>
-  <script src="/reader.js?v=26"></script>
+  <script src="/reader.js?v=27"></script>
   <script src="/reader_legado.js?v=22"></script>
 </body>
 </html>

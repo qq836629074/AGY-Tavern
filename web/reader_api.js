@@ -284,7 +284,7 @@
 
   // v0.7.5 Background Pre-Distillation Status Pill & Settings Sheet for /m Theater
   const _PF = { sessionId: "", pollTimer: null, inFlight: false, status: null, config: null };
-  const _PF_DEF = () => ({ enabled: true, lookahead_steps: 1, workshop_initial_acts: 3, cooldown_sec_on_rate_limit: 30 });
+  const _PF_DEF = () => ({ enabled: true, auto_micro_distill_on_enter: true, lookahead_steps: 1, workshop_initial_acts: 3, cooldown_sec_on_rate_limit: 30 });
 
   function _pfCfg(live) {
     const fromLive = live && live.config && live.config.distill_prefetch;

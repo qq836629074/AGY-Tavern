@@ -656,11 +656,7 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     maxOf(status.top, cutout?.safeInsetTop ?: 0)
                 }
-                val bottomPad = if (landscape) {
-                    ime.bottom
-                } else {
-                    maxOf(nav.bottom, ime.bottom)
-                }
+                val bottomPad = maxOf(nav.bottom, ime.bottom)
                 view.setPadding(0, topPad, 0, bottomPad)
                 lastSafeTopDp = 0
             }

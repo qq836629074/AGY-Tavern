@@ -770,7 +770,8 @@ async function runActTransitionPipelineFromStep(startStep) {
   _renderActPipelineModal();
   toast("🎬 换幕流程执行完成！");
   await refresh(true);
-  if (typeof syncPrefetchStatusForSession === "function") {
+  const activeSidAfter = DATA && DATA.active_session ? DATA.active_session.id : "";
+  if (typeof syncPrefetchStatusForSession === "function" && activeSidAfter && activeSidAfter === _ACT_PIPE_STATE.sid) {
     syncPrefetchStatusForSession(_ACT_PIPE_STATE.sid);
   }
   _syncTopbarActPopoverIfOpen();
@@ -3296,7 +3297,7 @@ async function saveMemoryDistillSettingsCard(btnEl = null) {
   const sess = DATA && DATA.active_session;
   if (btnEl) btnEl.disabled = true;
   try {
-    const [actRes, pfRes] = await Promise.all([
+    const [actSettled, pfSettled] = await Promise.allSettled([
       api("/api/session/act_switch_settings", {
         session_id: sess ? sess.id : "",
         auto_archive_on_act_switch: autoArchive,
@@ -3311,31 +3312,62 @@ async function saveMemoryDistillSettingsCard(btnEl = null) {
         cooldown_sec_on_rate_limit: pfCooldown,
       }),
     ]);
-    if (DATA && DATA.config) {
-      DATA.config.auto_archive_on_act_switch = Boolean(actRes && actRes.auto_archive_on_act_switch);
-      DATA.config.auto_archive_keep_recent = Number((actRes && actRes.auto_archive_keep_recent) || keepRecent);
-      DATA.config.auto_opening_on_act_switch = Boolean(actRes && actRes.auto_opening_on_act_switch);
+
+    const actRes = actSettled.status === "fulfilled" ? actSettled.value : null;
+    const actOk = Boolean(actRes && actRes.ok);
+    const actErr = actSettled.status === "rejected"
+      ? (actSettled.reason?.message || String(actSettled.reason))
+      : (!actOk ? ((actRes && actRes.error) || "服务端未返回成功状态") : "");
+
+    const pfRes = pfSettled.status === "fulfilled" ? pfSettled.value : null;
+    const pfOk = Boolean(pfRes && pfRes.ok !== false);
+    const pfErr = pfSettled.status === "rejected"
+      ? (pfSettled.reason?.message || String(pfSettled.reason))
+      : (!pfOk ? ((pfRes && pfRes.error) || "服务端未返回成功状态") : "");
+
+    if (actOk) {
+      const savedAutoArchive = Boolean(actRes.auto_archive_on_act_switch);
+      const savedKeepRecent = Number(actRes.auto_archive_keep_recent || keepRecent);
+      const savedAutoOpening = Boolean(actRes.auto_opening_on_act_switch);
+      if (DATA && DATA.config) {
+        DATA.config.auto_archive_on_act_switch = savedAutoArchive;
+        DATA.config.auto_archive_keep_recent = savedKeepRecent;
+        DATA.config.auto_opening_on_act_switch = savedAutoOpening;
+      }
+      if (sess) {
+        sess.auto_archive_on_act_switch = savedAutoArchive;
+        sess.auto_archive_keep_recent = savedKeepRecent;
+        sess.auto_opening_on_act_switch = savedAutoOpening;
+      }
     }
-    if (sess) {
-      sess.auto_archive_on_act_switch = Boolean(actRes && actRes.auto_archive_on_act_switch);
-      sess.auto_archive_keep_recent = Number((actRes && actRes.auto_archive_keep_recent) || keepRecent);
-      sess.auto_opening_on_act_switch = Boolean(actRes && actRes.auto_opening_on_act_switch);
+
+    if (pfOk) {
+      const savedPf = (pfRes && pfRes.distill_prefetch) ? pfRes.distill_prefetch : {
+        enabled: pfEnabled,
+        auto_micro_distill_on_enter: pfAutoEnter,
+        lookahead_steps: pfLookahead,
+        workshop_initial_acts: pfInitial,
+        cooldown_sec_on_rate_limit: pfCooldown,
+      };
+      if (DATA && DATA.config) DATA.config.distill_prefetch = Object.assign({}, savedPf);
+      if (typeof window.syncPrefetchConfigFromExternal === "function") {
+        window.syncPrefetchConfigFromExternal(savedPf);
+      }
     }
-    const savedPf = (pfRes && pfRes.distill_prefetch) ? pfRes.distill_prefetch : {
-      enabled: pfEnabled,
-      auto_micro_distill_on_enter: pfAutoEnter,
-      lookahead_steps: pfLookahead,
-      workshop_initial_acts: pfInitial,
-      cooldown_sec_on_rate_limit: pfCooldown,
-    };
-    if (DATA && DATA.config) DATA.config.distill_prefetch = Object.assign({}, savedPf);
-    if (typeof window.syncPrefetchConfigFromExternal === "function") {
-      window.syncPrefetchConfigFromExternal(savedPf);
-    }
-    if (typeof _syncTopbarActPopoverIfOpen === "function") {
+
+    if ((actOk || pfOk) && typeof _syncTopbarActPopoverIfOpen === "function") {
       _syncTopbarActPopoverIfOpen();
     }
-    toast("✅ 记忆压缩与蒸馏设置已保存并全局同步");
+
+    if (actOk && pfOk) {
+      toast("✅ 记忆压缩与蒸馏设置已保存并全局同步");
+    } else if (actOk && !pfOk) {
+      toast(`⚠️ 归档/换幕设置已保存，但预蒸馏设置保存失败：${pfErr}`);
+    } else if (!actOk && pfOk) {
+      toast(`⚠️ 预蒸馏设置已保存，但归档/换幕设置保存失败：${actErr}`);
+    } else {
+      toast(`保存失败：归档设置（${actErr}）；预蒸馏设置（${pfErr}）`);
+    }
   } catch (err) {
     toast(`保存失败：${err.message || err}`);
   } finally {

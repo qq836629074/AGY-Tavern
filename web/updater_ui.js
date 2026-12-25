@@ -42,7 +42,7 @@
       var m = String(badge.firstChild.nodeValue || "").trim().match(/^v?(\d+\.\d+\.\d+(?:[-+][\w.]+)?)$/i);
       if (m) return m[1];
     }
-    return "0.8.1";
+    return "0.8.2";
   }
 
   function _syncUpdateBadges() {

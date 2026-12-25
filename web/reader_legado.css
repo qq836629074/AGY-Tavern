@@ -865,6 +865,12 @@ html.amoled-black .reader-scroll {
 .reader-scroll.paged-mode {
   padding: calc(8px + env(safe-area-inset-top, 0px)) 0 calc(26px + env(safe-area-inset-bottom, 0px));
 }
+@media (orientation: landscape) {
+  .reader-scroll.paged-mode {
+    padding-top: 8px;
+    padding-bottom: calc(32px + env(safe-area-inset-bottom, 0px));
+  }
+}
 
 .reader-scroll.paged-mode .novel-para {
   orphans: 1;

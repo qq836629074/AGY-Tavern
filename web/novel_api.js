@@ -254,6 +254,28 @@ function _getDefaultPrefetchConfig() {
   };
 }
 
+function _isPrefetchConfigReady() {
+  const _d = (typeof DATA !== "undefined" && DATA) ? DATA : window.DATA;
+  const fromData = _d && _d.config && _d.config.distill_prefetch;
+  const fromStatus = _PREFETCH_UI.status && _PREFETCH_UI.status.config;
+  return Boolean(
+    (fromData && typeof fromData === "object")
+    || (_PREFETCH_UI.config && typeof _PREFETCH_UI.config === "object")
+    || (fromStatus && typeof fromStatus === "object")
+  );
+}
+
+function _clearAutoDistillCachesOnConfigChange(prevCfg, nextCfg) {
+  if (!prevCfg || !nextCfg) return;
+  if (
+    Boolean(prevCfg.enabled) !== Boolean(nextCfg.enabled)
+    || (prevCfg.auto_micro_distill_on_enter !== false) !== (nextCfg.auto_micro_distill_on_enter !== false)
+  ) {
+    _AUTO_MICRO_TRIED.clear();
+    _PREFETCH_TRIGGERED.clear();
+  }
+}
+
 function _getEffectivePrefetchConfig() {
   const _d = (typeof DATA !== "undefined" && DATA) ? DATA : window.DATA;
   const fromData = _d && _d.config && _d.config.distill_prefetch;
@@ -587,7 +609,9 @@ async function savePrefetchConfigFromModal() {
       workshop_initial_acts: initialActs,
       cooldown_sec_on_rate_limit: cooldown,
     };
+    const prevCfg = _getEffectivePrefetchConfig();
     _PREFETCH_UI.config = Object.assign(_getDefaultPrefetchConfig(), cfg);
+    _clearAutoDistillCachesOnConfigChange(prevCfg, _PREFETCH_UI.config);
     const _d = (typeof DATA !== "undefined" && DATA) ? DATA : window.DATA;
     if (_d && _d.config) _d.config.distill_prefetch = Object.assign({}, _PREFETCH_UI.config);
     if (!enabled) {
@@ -613,8 +637,10 @@ async function savePrefetchConfigFromModal() {
 }
 
 window.syncPrefetchConfigFromExternal = function(cfg) {
+  const prevCfg = _getEffectivePrefetchConfig();
   const merged = Object.assign(_getDefaultPrefetchConfig(), cfg && typeof cfg === "object" ? cfg : {});
   _PREFETCH_UI.config = merged;
+  _clearAutoDistillCachesOnConfigChange(prevCfg, merged);
   const _d = (typeof DATA !== "undefined" && DATA) ? DATA : window.DATA;
   if (_d && _d.config) _d.config.distill_prefetch = Object.assign({}, merged);
   if (!merged.enabled) {
@@ -794,6 +820,7 @@ function maybeAutoMicroDistill(sess) {
   if (!sess || !sess.scenario || MICRO_DISTILLING) return;
   const sc = sess.scenario;
   if (!sc.direct_read_mode) return;
+  if (!_isPrefetchConfigReady()) return;
   const pfCfg = _getEffectivePrefetchConfig();
   const activeAct = (sc.acts || []).find(a => a && a.status === "active");
   if (pfCfg.enabled && activeAct && (sc.source_novel_id || sc.source_novel) && activeAct.micro_distilled && !_isSessionAllFutureActsDistilled(sess)) {

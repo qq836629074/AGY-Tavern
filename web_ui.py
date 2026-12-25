@@ -2234,7 +2234,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                         "content": store.node_text(n),
                     }
                     for n in chain_now[:win_start]
-                    if int(n.get("floor", 0)) > last_auto_floor
+                    if int(n.get("floor", 0)) > last_auto_floor and not n.get("archived_dossier_id")
                 ][-24:]
                 if overflow_slice:
                     pending_overflow = {

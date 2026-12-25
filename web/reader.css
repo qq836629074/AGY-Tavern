@@ -1512,7 +1512,7 @@ button, input, textarea { font-family: inherit; color: inherit; }
     padding-left: var(--pager-pad-x, 16px);
     padding-right: var(--pager-pad-x, 16px);
   }
-  .pager-footer {
+  .pager-foot {
     padding-left: 16px;
     padding-right: 16px;
   }
@@ -1540,11 +1540,20 @@ button, input, textarea { font-family: inherit; color: inherit; }
     padding-left: calc(20px + var(--cutout-l));
     padding-right: calc(20px + var(--cutout-r));
   }
-  :root.landscape-avoid-cutout .reader-scroll.paged-mode .paged-viewport {
-    padding-left: calc(var(--pager-pad-x, 16px) + var(--cutout-l));
-    padding-right: calc(var(--pager-pad-x, 16px) + var(--cutout-r));
+  :root.landscape-avoid-cutout .reader-scroll.theater-mode {
+    padding-left: calc(16px + var(--cutout-l));
+    padding-right: calc(16px + var(--cutout-r));
   }
-  :root.landscape-avoid-cutout .pager-footer {
+  :root.landscape-avoid-cutout .theater-dock,
+  :root.landscape-avoid-cutout .theater-dock.expanded {
+    padding-left: calc(12px + var(--cutout-l));
+    padding-right: calc(12px + var(--cutout-r));
+  }
+  :root.landscape-avoid-cutout .reader-scroll.paged-mode {
+    padding-left: var(--cutout-l);
+    padding-right: var(--cutout-r);
+  }
+  :root.landscape-avoid-cutout .pager-foot {
     padding-left: calc(16px + var(--cutout-l));
     padding-right: calc(16px + var(--cutout-r));
   }
@@ -1561,7 +1570,7 @@ button, input, textarea { font-family: inherit; color: inherit; }
   position: absolute;
   top: 4%;
   bottom: 4%;
-  left: 50%;
+  left: var(--pager-spine-left, 50%);
   width: 1px;
   pointer-events: none;
   background: linear-gradient(180deg, transparent, var(--border, rgba(127, 127, 127, 0.22)) 20%, var(--border, rgba(127, 127, 127, 0.22)) 80%, transparent);

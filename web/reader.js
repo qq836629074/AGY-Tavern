@@ -162,7 +162,9 @@
     root.classList.toggle("landscape-avoid-cutout", Boolean(S.prefs.landscapeAvoidCutout));
     writePersistentItem(PREFS_KEY, JSON.stringify(S.prefs));
     syncNativeSystemBars();
-    if (window.ReaderPager && S.view === "novel") window.ReaderPager.relayoutPreserve();
+    const rv = $("readerView");
+    const isNovelReading = S.view === "novel" || Boolean(rv && !rv.classList.contains("hidden") && rv.dataset.legadoOnline === "1");
+    if (window.ReaderPager && isNovelReading) window.ReaderPager.relayoutPreserve();
   }
 
   window.__agyReaderPrefs = {
@@ -1748,7 +1750,6 @@
           applyPrefs();
           wlGroup.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
           b.classList.add("active");
-          if (window.ReaderPager) window.ReaderPager.relayoutPreserve();
           if (wl.id === "dual" && !(window.ReaderPager && window.ReaderPager.isPaged())) {
             showToast("双栏需配合「左右平移 / 覆盖 / 无动画」翻页模式，并在横屏或宽屏下生效", 2600);
           }
@@ -1762,7 +1763,6 @@
         applyPrefs();
         avoidCutoutBtn.classList.toggle("active", S.prefs.landscapeAvoidCutout);
         avoidCutoutBtn.textContent = S.prefs.landscapeAvoidCutout ? "已开启" : "已关闭";
-        if (window.ReaderPager) window.ReaderPager.relayoutPreserve();
       });
 
       const rows = [

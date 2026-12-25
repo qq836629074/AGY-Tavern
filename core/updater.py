@@ -19,7 +19,7 @@ from datetime import datetime
 
 from .win_subproc import hidden_subprocess_kwargs
 
-APP_VERSION = "0.8.1"
+APP_VERSION = "0.8.2"
 GITHUB_REPO = "qq836629074/AGY-Tavern"
 LATEST_RELEASE_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 MAX_UPDATE_ZIP_BYTES = 80 * 1024 * 1024

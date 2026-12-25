@@ -130,8 +130,14 @@
     const art = $("readerArticle");
     if (!scroll || !vp || !art) return;
 
-    const vpW = Math.max(240, Math.floor(vp.clientWidth || window.innerWidth || 360));
+    const rawClientW = vp.clientWidth || window.innerWidth || 360;
+    const prevPadX = parseFloat(scroll.style.getPropertyValue("--pager-pad-x")) || 0;
+    const cs = window.getComputedStyle ? window.getComputedStyle(vp) : null;
+    const extraL = cs ? Math.max(0, (parseFloat(cs.paddingLeft) || 0) - prevPadX) : 0;
+    const extraR = cs ? Math.max(0, (parseFloat(cs.paddingRight) || 0) - prevPadX) : 0;
+    const vpW = Math.max(240, Math.floor(rawClientW - extraL - extraR));
     const vpH = Math.max(240, Math.floor(vp.clientHeight || window.innerHeight || 640));
+    scroll.style.setProperty("--pager-spine-left", (extraL === extraR) ? "50%" : (((rawClientW - extraL - extraR) / 2 + extraL) + "px"));
     const isWide = vpW > vpH && vpW >= 600;
     const wantDual = readPref("getWideLayout", "single") === "dual" && vpW >= 640 && vpW > vpH * 1.15;
     let padX, colW, colGap, stride, artW;

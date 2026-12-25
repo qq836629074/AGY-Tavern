@@ -1598,22 +1598,38 @@ def archive_early_floors_to_dossier(
                 "entries": [],
             }
         entries = list(book.get("entries") or [])
-        max_uid = max((_safe_int(e.get("uid"), 0) for e in entries if isinstance(e, dict)), default=0)
-        entries.append(
-            {
-                "uid": max_uid + 1,
-                "comment": f"📚 {label}",
-                "keys": merged_keys[:14],
-                "content": body,
-                "constant": False,
-                "enabled": True,
-                "order": 90,
-                "sticky": 1,
-                "_dossier_id": dossier_id,
-                "summary_mode": summary_mode,
-                "updated_at": _now_iso(),
-            }
+        existing_entry = next(
+            (e for e in entries if isinstance(e, dict) and e.get("_dossier_id") == dossier_id),
+            None,
         )
+        if existing_entry is not None:
+            existing_entry.update(
+                {
+                    "comment": f"📚 {label}",
+                    "keys": merged_keys[:14],
+                    "content": body,
+                    "enabled": True,
+                    "summary_mode": summary_mode,
+                    "updated_at": _now_iso(),
+                }
+            )
+        else:
+            max_uid = max((_safe_int(e.get("uid"), 0) for e in entries if isinstance(e, dict)), default=0)
+            entries.append(
+                {
+                    "uid": max_uid + 1,
+                    "comment": f"📚 {label}",
+                    "keys": merged_keys[:14],
+                    "content": body,
+                    "constant": False,
+                    "enabled": True,
+                    "order": 90,
+                    "sticky": 1,
+                    "_dossier_id": dossier_id,
+                    "summary_mode": summary_mode,
+                    "updated_at": _now_iso(),
+                }
+            )
         book["entries"] = entries
         store._write_json(safe_id_path(store.lore_dir, book["id"], ".json"), book)
 
@@ -1626,19 +1642,29 @@ def archive_early_floors_to_dossier(
             lb_ids.append(book_id)
             session["lorebook_ids"] = lb_ids
 
+        prev_auto_floor = _safe_int(session.get("last_auto_summary_floor"), -1)
+        if f_end > prev_auto_floor:
+            session["last_auto_summary_floor"] = f_end
+
         dossiers = list(session.get("archived_dossiers") or [])
-        dossiers.append(
-            {
-                "id": dossier_id,
-                "label": label,
-                "floor_start": f_start,
-                "floor_end": f_end,
-                "count": len(targets),
-                "lorebook_id": book_id,
-                "summary_mode": summary_mode,
-                "created_at": _now_iso(),
-            }
+        existing_dossier = next(
+            (d for d in dossiers if isinstance(d, dict) and d.get("id") == dossier_id),
+            None,
         )
+        dossier_record = {
+            "id": dossier_id,
+            "label": label,
+            "floor_start": f_start,
+            "floor_end": f_end,
+            "count": len(targets),
+            "lorebook_id": book_id,
+            "summary_mode": summary_mode,
+            "created_at": _now_iso(),
+        }
+        if existing_dossier is not None:
+            existing_dossier.update(dossier_record)
+        else:
+            dossiers.append(dossier_record)
         session["archived_dossiers"] = dossiers
         store.save_session(session)
 
