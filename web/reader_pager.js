@@ -273,6 +273,10 @@
     P.touch.dy = dy;
 
     if (!P.touch.locked) {
+      if (Date.now() - P.touch.startTime > 260) {
+        P.touch = null;
+        return;
+      }
       if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy) * 1.3) {
         P.touch.locked = true;
       } else if (Math.abs(dy) > 14) {

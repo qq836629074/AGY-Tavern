@@ -17,6 +17,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .codex_schema import (
+    load_codex_templates_config,
+    normalize_codex_template,
+    save_codex_templates_config,
+)
 from .models import (
     PNG_SIGNATURE,
     normalize_character_card,
@@ -61,6 +66,7 @@ ALLOWED_PREFIXES = (
     "personas/",
     "presets/",
     "directives/",
+    "codex_templates/",
 )
 
 
@@ -517,6 +523,7 @@ def _parse_pack_payload(zip_bytes: bytes) -> tuple[dict[str, Any], dict[str, byt
 
 
 def _existing_ids_map(store: TavernStore) -> dict[str, set[str]]:
+    tpl_cfg = load_codex_templates_config(store.root)
     return {
         "scenarios": {p.stem for p in store.scenarios_dir.glob("*.json")},
         "characters": {p.stem for p in store.chars_dir.glob("*.json")},
@@ -524,6 +531,7 @@ def _existing_ids_map(store: TavernStore) -> dict[str, set[str]]:
         "personas": {p.stem for p in store.personas_dir.glob("*.json")},
         "presets": {p.stem for p in store.presets_dir.glob("*.json")},
         "directives": {str(d.get("id") or "") for d in store.list_directives()},
+        "codex_templates": set((tpl_cfg.get("templates") or {}).keys()),
     }
 
 
@@ -539,6 +547,7 @@ def inspect_world_pack(store: TavernStore, zip_bytes: bytes) -> dict[str, Any]:
         "personas": [],
         "presets": [],
         "directives": [],
+        "codex_templates": [],
         "avatars": [],
     }
     conflicts: list[dict[str, str]] = []
@@ -624,6 +633,7 @@ def import_world_pack(
         "presets": [],
         "scenarios": [],
         "directives": [],
+        "codex_templates": [],
     }
     raw_avatars: dict[str, tuple[str, bytes]] = {}
 
@@ -816,5 +826,26 @@ def import_world_pack(
                 changed_dirs = True
             if changed_dirs:
                 store._save_directives(cur_dirs)
+
+        # 7. Codex custom templates
+        if raw_assets["codex_templates"]:
+            tpl_cfg = load_codex_templates_config(store.root)
+            templates_map = tpl_cfg.setdefault("templates", {})
+            changed_tpls = False
+            for orig_id, tpl_obj in raw_assets["codex_templates"]:
+                if not isinstance(tpl_obj, dict):
+                    continue
+                norm_tpl = normalize_codex_template({**tpl_obj, "id": orig_id or tpl_obj.get("id") or "custom"})
+                tid_raw = str(norm_tpl["id"]).strip()
+                tid, action = _resolve_target_id("codex_templates", tid_raw)
+                if tid is None:
+                    report["skipped"].append(f"codex_templates:{tid_raw}")
+                    continue
+                norm_tpl["id"] = tid
+                templates_map[tid] = norm_tpl
+                report[action].append(f"codex_templates:{tid}")
+                changed_tpls = True
+            if changed_tpls:
+                save_codex_templates_config(store.root, tpl_cfg)
 
     return report

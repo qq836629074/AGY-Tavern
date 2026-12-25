@@ -8,7 +8,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import ParseResult, parse_qs, quote, unquote
 
-from core.exporter import export_session_html, export_session_markdown, inspect_session_export
+from core.exporter import (
+    export_session_epub,
+    export_session_html,
+    export_session_markdown,
+    inspect_session_export,
+    publish_session_to_bookshelf,
+)
 from core.llm_api import LLMApiManager
 from core.models import safe_id_path
 from core.novel import NovelWorkshop
@@ -60,9 +66,29 @@ def handle_get(handler: Any, path: str, parsed: ParseResult) -> bool:
         engine_mode = str(LLMApiManager(store).get_public_config().get("engine_mode") or "antigravity")
         recover_raw = str((qs.get("recover_agy") or ["1"])[0]).strip().lower()
         include_player_raw = str((qs.get("include_player") or ["1"])[0]).strip().lower()
+        strip_ooc_raw = str((qs.get("strip_ooc") or ["1"])[0]).strip().lower()
         recover_agy = (engine_mode != "api") and (recover_raw not in ("0", "false", "no"))
         include_player = include_player_raw not in ("0", "false", "no")
-        if fmt in ("md", "markdown"):
+        strip_ooc = strip_ooc_raw not in ("0", "false", "no")
+        if fmt == "epub":
+            try:
+                fname, epub_bytes = export_session_epub(
+                    store,
+                    session_id=sid,
+                    recover_antigravity=recover_agy,
+                    include_player_turns=include_player,
+                    strip_ooc=strip_ooc,
+                )
+            except ValueError as exc:
+                handler._send_json({"error": w._sanitize_error_msg(exc)}, 400)
+                return True
+            disp = f"attachment; filename=\"story.epub\"; filename*=UTF-8''{quote(fname)}"
+            handler._send_bytes(
+                epub_bytes,
+                "application/epub+zip",
+                extra_headers={"Content-Disposition": disp},
+            )
+        elif fmt in ("md", "markdown"):
             fname, content = export_session_markdown(
                 store,
                 session_id=sid,
@@ -265,6 +291,31 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         nw = NovelWorkshop(store.root)
         manifest = nw.import_novel_bytes(filename, raw_bytes)
         handler._send_json({"ok": True, "novel": manifest})
+        return True
+
+    if path == "/api/session/publish_to_shelf":
+        from core.llm_api import LLMApiManager as _LLMApiManager
+
+        sid = str(body.get("session_id") or "").strip() or None
+        engine_mode = str(_LLMApiManager(store).get_public_config().get("engine_mode") or "antigravity")
+        recover_agy = (engine_mode != "api") and bool(body.get("recover_agy", True))
+        include_player = bool(body.get("include_player", True))
+        strip_ooc = bool(body.get("strip_ooc", True))
+        custom_title = str(body.get("title") or "").strip()
+        try:
+            res = publish_session_to_bookshelf(
+                store,
+                session_id=sid,
+                recover_antigravity=recover_agy,
+                include_player_turns=include_player,
+                strip_ooc=strip_ooc,
+                custom_title=custom_title,
+            )
+        except ValueError as exc:
+            handler._send_json({"error": w._sanitize_error_msg(exc)}, 400)
+            return True
+        w._invalidate_live_cache()
+        handler._send_json(res)
         return True
 
     if path == "/api/pack/inspect":

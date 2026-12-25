@@ -400,6 +400,185 @@ class TestWorkshop(unittest.TestCase):
             with self.assertRaises(ValueError):
                 fetch_workshop_cover(store, "http://127.0.0.1:8080/secret.png")
 
+    def test_mirror_candidates_racing_and_fake_200_rejection(self):
+        import time as _time
+
+        raw_idx = "https://raw.githubusercontent.com/qq836629074/AGY-Tavern-Workshop/main/index.json"
+        cands = workshop._build_workshop_download_candidates(raw_idx)
+        self.assertTrue(cands[0].startswith("https://cdn.jsdelivr.net/gh/qq836629074/AGY-Tavern-Workshop@main/index.json"))
+        self.assertIn("https://fastly.jsdelivr.net/gh/qq836629074/AGY-Tavern-Workshop@main/index.json", cands)
+        self.assertIn(raw_idx, cands)
+
+        valid_index = json.dumps({"items": [{"id": "ok_pack", "name": "正常包", "download_url": "https://example.com/a.zip"}]}).encode("utf-8")
+        valid_zip = _make_sample_pack_zip()
+
+        class _FakeResp:
+            def __init__(self, payload: bytes):
+                self._payload = payload
+
+            def read(self, n: int = -1) -> bytes:
+                return self._payload if n < 0 else self._payload[:n]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _race_open_index(req, timeout=6.0):
+            u = req.full_url if hasattr(req, "full_url") else str(req)
+            if "cdn.jsdelivr.net" in u:
+                # Fake 200 HTML intercept page -> must be rejected
+                return _FakeResp(b"<!DOCTYPE html><html>blocked</html>")
+            if "fastly.jsdelivr.net" in u:
+                _time.sleep(0.05)
+                return _FakeResp(valid_index)
+            _time.sleep(0.4)
+            return _FakeResp(b'{"bad": true}')
+
+        with mock.patch("core.workshop._open_public_url", side_effect=_race_open_index):
+            raw, used = workshop._fetch_bytes_with_mirrors(
+                raw_idx,
+                timeout=3.0,
+                validator=workshop._validate_catalog_index_bytes,
+            )
+        self.assertEqual(raw, valid_index)
+        self.assertIn("fastly.jsdelivr.net", used)
+
+        def _race_open_zip(req, timeout=6.0):
+            u = req.full_url if hasattr(req, "full_url") else str(req)
+            if "cdn.jsdelivr.net" in u:
+                return _FakeResp(b"<html>fake zip</html>")
+            if "fastly.jsdelivr.net" in u:
+                return _FakeResp(valid_zip)
+            _time.sleep(0.4)
+            raise TimeoutError("slow node")
+
+        with mock.patch("core.workshop._open_public_url", side_effect=_race_open_zip):
+            zraw, zused = workshop._fetch_bytes_with_mirrors(
+                "https://raw.githubusercontent.com/qq836629074/AGY-Tavern-Workshop/main/packs/a/a.agypack.zip",
+                timeout=3.0,
+                validator=workshop._validate_zip_magic_bytes,
+            )
+        self.assertEqual(zraw, valid_zip)
+        self.assertIn("fastly.jsdelivr.net", zused)
+
+    def test_persistent_catalog_cache_offline_fallback(self):
+        index_bytes = json.dumps({
+            "schema_version": 1,
+            "items": [{
+                "id": "cached_pack",
+                "name": "离线缓存作品",
+                "category": "character",
+                "author": "Tester",
+                "version": "1.0.0",
+                "description": "断网也要能看到",
+                "download_url": "https://raw.githubusercontent.com/qq836629074/AGY-Tavern-Workshop/main/packs/cached/cached.agypack.zip",
+            }],
+        }, ensure_ascii=False).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            store = TavernStore(Path(td))
+            with mock.patch("core.workshop._fetch_bytes_with_mirrors", return_value=(index_bytes, "mock://cdn")):
+                cat1 = workshop.fetch_workshop_catalog(store, force_refresh=True)
+            self.assertFalse(cat1["from_cache"])
+            self.assertTrue((store.data_dir / "workshop_catalog_cache.json").is_file())
+
+            workshop._CATALOG_CACHE.clear()
+            with mock.patch("core.workshop._fetch_bytes_with_mirrors", side_effect=RuntimeError("network down")):
+                cat2 = workshop.fetch_workshop_catalog(store, force_refresh=True)
+            self.assertTrue(cat2["from_cache"])
+            self.assertEqual(len(cat2["items"]), 1)
+            self.assertEqual(cat2["items"][0]["id"], "cached_pack")
+            self.assertTrue(cat2["cache_notice"])
+
+    def test_uninstall_removes_only_pack_assets_and_preserves_sessions_and_shared(self):
+        from core.codex_schema import load_codex_templates_config, save_codex_templates_config
+
+        with tempfile.TemporaryDirectory() as td:
+            store = TavernStore(Path(td))
+            # Create a user session save that must NEVER be touched
+            sess_file = store.sessions_dir / "my_save.json"
+            sess_file.parent.mkdir(parents=True, exist_ok=True)
+            sess_file.write_text('{"id": "my_save", "messages": []}', encoding="utf-8")
+
+            # Add a custom codex template and export it with a pack
+            tpl_cfg = load_codex_templates_config(store.root)
+            tpl_cfg["templates"]["custom_ws_tpl"] = {
+                "id": "custom_ws_tpl",
+                "name": "工坊自定义图鉴",
+                "blocks": [],
+                "custom_sections": [{"id": "gear", "title": "装备", "type": "tags", "enabled": True, "slots": [], "ai_sync": False}],
+            }
+            tpl_cfg["active_template_id"] = "custom_ws_tpl"
+            save_codex_templates_config(store.root, tpl_cfg)
+
+            (store.chars_dir / "u_hero.json").write_text(
+                json.dumps({"id": "u_hero", "name": "卸载测试主角", "first_mes": "hi"}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            (store.chars_dir / "shared_hero.json").write_text(
+                json.dumps({"id": "shared_hero", "name": "共用角色", "first_mes": "yo"}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            _, outer_zip, info = workshop.export_workshop_submission(
+                store,
+                pack_id="uninst_demo",
+                name="卸载测试包",
+                category="character",
+                author="Tester",
+                description="含自定义图鉴模板",
+                character_ids=["u_hero", "shared_hero"],
+                include_codex_template=True,
+            )
+            self.assertEqual(info["counts"].get("codex_templates"), 1)
+            self.assertEqual(info["index_entry"]["sha256"], info["inner_sha256"])
+            self.assertEqual(info["index_entry"]["size_bytes"], info["inner_size_bytes"])
+            self.assertEqual(info["index_entry"]["counts"]["codex_templates"], 1)
+
+            # Reset target store to verify clean import of codex_templates + local unwrap
+            (store.chars_dir / "u_hero.json").unlink()
+            (store.chars_dir / "shared_hero.json").unlink()
+            tpl_cfg2 = load_codex_templates_config(store.root)
+            tpl_cfg2["templates"].pop("custom_ws_tpl", None)
+            tpl_cfg2["active_template_id"] = "general_trpg"
+            save_codex_templates_config(store.root, tpl_cfg2)
+
+            # Inspect & import outer submission zip directly
+            insp = workshop.inspect_local_workshop_pack(store, outer_zip)
+            self.assertTrue(insp["security_passed"])
+            self.assertEqual(insp["preview"]["counts"]["codex_templates"], 1)
+
+            imp = workshop.import_local_workshop_pack(store, outer_zip, conflict_policy="overwrite")
+            self.assertTrue(imp["ok"])
+            self.assertTrue((store.chars_dir / "u_hero.json").is_file())
+            self.assertIn("custom_ws_tpl", load_codex_templates_config(store.root)["templates"])
+
+            # Pretend another pack also references shared_hero
+            recs = workshop.load_installed_records(store)
+            recs["other_pack"] = {
+                "id": "other_pack",
+                "name": "另一个包",
+                "version": "1.0.0",
+                "installed_assets": ["characters:shared_hero"],
+            }
+            workshop._save_installed_records(store, recs)
+
+            # Uninstall uninst_demo
+            un = workshop.uninstall_workshop_item(store, imp["pack_id"])
+            self.assertTrue(un["ok"])
+            self.assertFalse((store.chars_dir / "u_hero.json").is_file())
+            self.assertTrue((store.chars_dir / "shared_hero.json").is_file())
+            self.assertNotIn("custom_ws_tpl", load_codex_templates_config(store.root)["templates"])
+            self.assertTrue(sess_file.is_file())
+            self.assertIn("characters:shared_hero", un["kept_shared"])
+
+            # Malicious local zip must be blocked by inspect
+            evil_zip = _make_sample_pack_zip({"characters/bad.py": b"print(1)"})
+            with self.assertRaises(ValueError):
+                workshop.inspect_local_workshop_pack(store, evil_zip)
+
 
 if __name__ == "__main__":
     unittest.main()

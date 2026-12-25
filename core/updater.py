@@ -58,6 +58,10 @@ PROTECTED_EXACT_FILES: frozenset[str] = frozenset(
         "data/webdav_config.json",
         "data/deleted_builtins.json",
         "data/codex_templates.json",
+        "data/asset_groups.json",
+        "data/workshop_catalog_cache.json",
+        "data/workshop_sources.json",
+        "data/workshop_installed.json",
         ".env",
     }
 )

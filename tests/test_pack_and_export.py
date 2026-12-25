@@ -1062,6 +1062,125 @@ class PackAndExportTests(unittest.TestCase):
             )
             self.assertIn("星塔深处传来清越钟鸣", md_text)
 
+    def test_export_session_epub_valid_structure_ooc_clean_and_roundtrip(self) -> None:
+        import xml.etree.ElementTree as ET
+        from core.exporter import export_session_epub
+        from core.novel_parsers import parse_novel_bytes
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            store = _seed_sandbox(root)
+            sample_png = generate_fallback_png("epub_cover_seed", 64, 64)
+            (store.avatars_dir / "char_frost.png").write_bytes(sample_png)
+            sess = store.start_session(scenario_id="sc_north")
+            store.commit_turn(
+                user_input="踏入星塔正门",
+                assistant_reply=(
+                    "风雪顺着门缝卷进星塔大厅，石柱上的符文依次亮起。\n\n"
+                    "(OOC: 本段调试信息不应出现在电子书中)\n\n"
+                    "霜华抬起手，替你挡住了迎面扑来的寒气。\n\n"
+                    "接下来你可以：\n"
+                    "A. 走近祭坛\n"
+                    "B. 询问塔顶情况"
+                ),
+                session_id=sess["id"],
+            )
+            fname, epub_bytes = export_session_epub(
+                store,
+                session_id=sess["id"],
+                recover_antigravity=False,
+                strip_ooc=True,
+            )
+            self.assertTrue(fname.endswith(".epub"))
+            with zipfile.ZipFile(io.BytesIO(epub_bytes), "r") as zf:
+                infos = zf.infolist()
+                self.assertEqual(infos[0].filename, "mimetype")
+                self.assertEqual(infos[0].compress_type, zipfile.ZIP_STORED)
+                self.assertEqual(zf.read("mimetype"), b"application/epub+zip")
+                names = set(zf.namelist())
+                self.assertIn("META-INF/container.xml", names)
+                self.assertIn("OEBPS/content.opf", names)
+                self.assertIn("OEBPS/toc.ncx", names)
+                self.assertIn("OEBPS/nav.xhtml", names)
+                self.assertIn("OEBPS/cover.png", names)
+                # Validate XML well-formedness for OPF/NCX/nav/chapters
+                for xml_name in ("OEBPS/content.opf", "OEBPS/toc.ncx", "OEBPS/nav.xhtml", "OEBPS/title.xhtml", "OEBPS/ch_0001.xhtml"):
+                    ET.fromstring(zf.read(xml_name))
+                ch_xml = "".join(zf.read(n).decode("utf-8") for n in names if n.startswith("OEBPS/ch_"))
+                self.assertIn("风雪顺着门缝卷进星塔大厅", ch_xml)
+                self.assertNotIn("本段调试信息不应出现在电子书中", ch_xml)
+                self.assertNotIn("接下来你可以", ch_xml)
+
+            # Verify our own EPUB parser reads the exported EPUB back cleanly
+            parsed = parse_novel_bytes(fname, epub_bytes)
+            self.assertEqual(parsed.get("format"), "epub")
+            self.assertGreaterEqual(len(parsed.get("chapters") or []), 1)
+            self.assertIn("风雪顺着门缝卷进星塔大厅", str(parsed.get("full_text") or ""))
+
+    def test_publish_session_to_bookshelf_and_http_routes(self) -> None:
+        from core.exporter import publish_session_to_bookshelf
+
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+            root = Path(tmp)
+            store = _seed_sandbox(root)
+            sample_png = generate_fallback_png("shelf_cover_seed", 64, 64)
+            (store.avatars_dir / "char_frost.png").write_bytes(sample_png)
+            sess = store.start_session(scenario_id="sc_north")
+            store.commit_turn(
+                user_input="点亮第一盏灯",
+                assistant_reply="青色微光驱散了大厅里的寒意。\n\n（OOC：测试清理）\n\n霜华轻轻呼出一口气。",
+                session_id=sess["id"],
+            )
+
+            res1 = publish_session_to_bookshelf(store, session_id=sess["id"], recover_antigravity=False, strip_ooc=True)
+            self.assertTrue(res1["ok"])
+            self.assertTrue(res1["novel_id"].startswith("story_"))
+            self.assertIn(f"/m?novel={res1['novel_id']}", res1["reader_url"])
+            novel_dir = store.data_dir / "novels" / res1["novel_id"]
+            self.assertTrue((novel_dir / "manifest.json").is_file())
+            self.assertTrue((novel_dir / "cover.png").is_file())
+            ch_txt = "\n".join(
+                p.read_text(encoding="utf-8")
+                for p in sorted((novel_dir / "chapters").glob("ch_*.txt"))
+            )
+            self.assertIn("青色微光驱散了大厅里的寒意", ch_txt)
+            self.assertNotIn("测试清理", ch_txt)
+
+            # Re-publishing the same session+branch updates in place (idempotent novel_id)
+            res2 = publish_session_to_bookshelf(store, session_id=sess["id"], recover_antigravity=False, strip_ooc=True)
+            self.assertEqual(res1["novel_id"], res2["novel_id"])
+
+            # Verify HTTP GET /api/session/export?format=epub and POST /api/session/publish_to_shelf
+            web_ui.TavernRequestHandler.store = store
+            srv = web_ui.ThreadingHTTPServer(("127.0.0.1", 0), web_ui.TavernRequestHandler)
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, daemon=True)
+            th.start()
+            try:
+                with urllib.request.urlopen(
+                    f"http://127.0.0.1:{port}/api/session/export?format=epub&session_id={sess['id']}&recover_agy=0&strip_ooc=1",
+                    timeout=5,
+                ) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertIn("application/epub+zip", r.headers.get("Content-Type", ""))
+                    body_epub = r.read()
+                    self.assertTrue(body_epub.startswith(b"PK\x03\x04"))
+
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/session/publish_to_shelf",
+                    data=json.dumps({"session_id": sess["id"], "recover_agy": False, "strip_ooc": True}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "Origin": f"http://127.0.0.1:{port}"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=5) as r2:
+                    self.assertEqual(r2.status, 200)
+                    payload = json.loads(r2.read().decode("utf-8"))
+                    self.assertTrue(payload["ok"])
+                    self.assertEqual(payload["novel_id"], res1["novel_id"])
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

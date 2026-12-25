@@ -131,13 +131,17 @@ from core.magius_search import (
     magius_autocomplete,
     magius_search_artworks,
 )
+from core.asset_groups import load_asset_groups, mutate_asset_groups
 from core.workshop import (
     bind_local_novel_to_scenario,
     export_workshop_submission,
     fetch_workshop_catalog,
     fetch_workshop_cover,
+    import_local_workshop_pack,
+    inspect_local_workshop_pack,
     install_workshop_item,
     save_workshop_sources,
+    uninstall_workshop_item,
 )
 from core.online_voices import (
     cancel_offline_download,
@@ -666,6 +670,7 @@ def compute_data_etag(store: TavernStore) -> str:
         store.directives_path,
         store.data_dir / "api_config.json",
         store.data_dir / "agy_cli_config.json",
+        store.data_dir / "asset_groups.json",
     ]
     with _ACTIVE_GENERATING_LOCK:
         _gen_seq = _GENERATING_STATE_SEQ
@@ -1431,6 +1436,7 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
         "config": cfg,
         "codex_template": _codex_tpl_active,
         "codex_templates_config": _codex_tpl_cfg,
+        "asset_groups": load_asset_groups(store.root),
         "inspector_layout": store.get_inspector_layout(),
         "inspector_catalog": [{"id": pid, "label": lbl} for pid, lbl in INSPECTOR_PANEL_CATALOG],
         "time_sense": get_time_sense_snapshot(
@@ -1852,6 +1858,10 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if path == "/api/asset_groups":
+                self._send_json({"ok": True, "asset_groups": load_asset_groups(store.root)})
+                return
+
             if path == "/api/workshop/catalog":
                 qs = parse_qs(parsed.query)
                 force_ref = str((qs.get("refresh") or ["0"])[0]).strip() in ("1", "true", "yes")
@@ -1862,7 +1872,7 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     force_refresh=force_ref,
                     category=cat,
                     query=q,
-                    timeout=10.0,
+                    timeout=6.0,
                 )
                 self._send_json(res)
                 return
@@ -3530,6 +3540,60 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(res)
                 return
 
+            if path == "/api/asset_groups":
+                try:
+                    res = mutate_asset_groups(
+                        store.root,
+                        str(body.get("action") or "").strip(),
+                        body,
+                    )
+                    _invalidate_live_cache()
+                    self._send_json(res)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, 400)
+                return
+
+            if path == "/api/workshop/uninstall":
+                res = uninstall_workshop_item(
+                    store,
+                    pack_id=str(body.get("pack_id") or "").strip(),
+                )
+                _invalidate_live_cache()
+                self._send_json(res)
+                return
+
+            if path == "/api/workshop/local/inspect":
+                b64 = str(body.get("data_base64") or "").strip()
+                if "," in b64 and b64.lower().startswith("data:"):
+                    b64 = b64.split(",", 1)[1]
+                try:
+                    raw_zip = base64.b64decode(b64)
+                except Exception:
+                    self._send_json({"error": "压缩包编码无效，请重新选择 .agypack.zip 文件"}, 400)
+                    return
+                res = inspect_local_workshop_pack(store, raw_zip)
+                self._send_json(res)
+                return
+
+            if path == "/api/workshop/local/import":
+                b64 = str(body.get("data_base64") or "").strip()
+                if "," in b64 and b64.lower().startswith("data:"):
+                    b64 = b64.split(",", 1)[1]
+                try:
+                    raw_zip = base64.b64decode(b64)
+                except Exception:
+                    self._send_json({"error": "压缩包编码无效，请重新选择 .agypack.zip 文件"}, 400)
+                    return
+                res = import_local_workshop_pack(
+                    store,
+                    raw_zip,
+                    conflict_policy=str(body.get("conflict_policy") or "overwrite").strip(),
+                    filename=str(body.get("filename") or "").strip(),
+                )
+                _invalidate_live_cache()
+                self._send_json(res)
+                return
+
             if path == "/api/workshop/export_submission":
                 tags_raw = body.get("tags")
                 if isinstance(tags_raw, str):
@@ -3565,6 +3629,8 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     preset_ids=list(body.get("preset_ids") or []),
                     directive_ids=list(body.get("directive_ids") or []),
                     include_directives=bool(body.get("include_directives", False)),
+                    include_codex_template=bool(body.get("include_codex_template", False)),
+                    codex_template_ids=list(body.get("codex_template_ids") or []),
                     cover_bytes=cover_raw_bytes,
                     auto_cover_from_avatar=bool(body.get("auto_cover_from_avatar", True)),
                 )

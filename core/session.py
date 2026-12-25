@@ -961,15 +961,29 @@ class TavernStore:
         if not name:
             raise ValueError("文风预设名称不能为空")
         pid = slugify(str(data.get("id") or name))
-        preset = {
-            "id": pid,
-            "name": name,
-            "system_instructions": str(data.get("system_instructions") or "").strip(),
-            "style_guidelines": str(data.get("style_guidelines") or "").strip(),
-            "custom": True,
-        }
         with self._store_lock():
             out_path = safe_id_path(self.presets_dir, pid, ".json")
+            existing: dict[str, Any] = {}
+            exists = out_path.exists()
+            if exists:
+                try:
+                    existing = self._read_json(out_path, {})
+                except Exception:
+                    existing = {}
+            if "custom" in data:
+                is_custom = bool(data.get("custom"))
+            elif exists:
+                is_custom = bool(existing.get("custom"))
+            else:
+                is_custom = True
+            preset = {
+                "id": pid,
+                "name": name,
+                "system_instructions": str(data.get("system_instructions") or "").strip(),
+                "style_guidelines": str(data.get("style_guidelines") or "").strip(),
+            }
+            if is_custom:
+                preset["custom"] = True
             self._write_json(out_path, preset)
         unrecord_deleted_builtin(self.root, f"data/presets/{out_path.name}")
         return preset

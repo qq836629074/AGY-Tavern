@@ -1,18 +1,133 @@
-/* One-time interactive spotlight onboarding tour for first-time AGY-Tavern users. */
+/* AGY-Tavern 30-Second Interactive 3-Step Onboarding Wizard & Empty-Stage Starter Checklist.
+ * Preserves localStorage key `agy_tavern_onboarding_v1` and public API compatibility.
+ */
 
 (function () {
   const STORAGE_KEY = "agy_tavern_onboarding_v1";
 
+  const QUICK_API_PRESETS = {
+    deepseek: {
+      id: "deepseek_official",
+      name: "DeepSeek 官方",
+      provider: "openai_compat",
+      base_url: "https://api.deepseek.com/v1",
+      model: "deepseek-chat",
+      temperature: 0.85,
+      max_tokens: 4096,
+      context_turns: 24,
+      hint: "前往 platform.deepseek.com 创建 API Key 粘贴即可开玩，性价比极高～",
+    },
+    zhipu_free: {
+      id: "zhipu_free_flash",
+      name: "智谱 GLM 免费版（个人免费 Key）",
+      provider: "openai_compat",
+      base_url: "https://open.bigmodel.cn/api/paas/v4",
+      model: "glm-4-flash",
+      temperature: 0.85,
+      max_tokens: 4096,
+      context_turns: 16,
+      hint: "前往 open.bigmodel.cn 注册即可 0 元免费领 Key，glm-4-flash 免费额度充足～",
+    },
+    siliconflow_free: {
+      id: "siliconflow_free",
+      name: "硅基流动免费模型（个人免费 Key）",
+      provider: "openai_compat",
+      base_url: "https://api.siliconflow.cn/v1",
+      model: "Qwen/Qwen2.5-7B-Instruct",
+      temperature: 0.85,
+      max_tokens: 4096,
+      context_turns: 16,
+      hint: "前往 cloud.siliconflow.cn 注册即可 0 元免费领 Key，7B/9B 系列免费可用～",
+    },
+    gemini_free: {
+      id: "gemini_native",
+      name: "Google Gemini 原生（免费层 Key）",
+      provider: "gemini",
+      base_url: "https://generativelanguage.googleapis.com/v1beta",
+      model: "gemini-2.5-flash",
+      temperature: 0.85,
+      max_tokens: 6144,
+      context_turns: 20,
+      hint: "前往 aistudio.google.com 免费生成 Gemini API Key，粘贴到下方即可～",
+    },
+  };
+
   let tourActive = false;
+  let tourMode = "wizard"; // "wizard" | "spotlight"
   let tourIndex = 0;
   let tourSteps = [];
   let autoChecked = false;
+  let keyBound = false;
   let resizeBound = false;
   let tourOpenedAt = 0;
+  let selectedPresetKey = "deepseek";
+  let quickApiStatus = { kind: "", text: "" };
+  let quickApiBusy = false;
+
+  function _esc(s) {
+    if (typeof esc === "function") return esc(String(s == null ? "" : s));
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#39;");
+  }
+
+  function _escJs(s) {
+    if (typeof escJs === "function") return escJs(String(s == null ? "" : s));
+    return _esc(
+      String(s == null ? "" : s)
+        .replace(/\\/g, "\\\\")
+        .replace(/'/g, "\\'")
+        .replace(/"/g, '\\"')
+        .replace(/\r/g, "\\r")
+        .replace(/\n/g, "\\n")
+    );
+  }
 
   function getLiveData() {
     if (typeof DATA !== "undefined" && DATA) return DATA;
     return window.DATA || null;
+  }
+
+  function isApiModeNow() {
+    return typeof isApiMode === "function" && isApiMode();
+  }
+
+  function getActiveApiProfile() {
+    const d = getLiveData();
+    const cfg = d && d.api_config;
+    const profiles = (cfg && cfg.profiles) || [];
+    if (!profiles.length) return null;
+    return profiles.find(p => p && p.id === cfg.active_profile) || profiles[0] || null;
+  }
+
+  function hasReadyApi() {
+    const d = getLiveData();
+    const cfg = d && d.api_config;
+    const profiles = (cfg && cfg.profiles) || [];
+    const active = getActiveApiProfile();
+    if (active && typeof isLocalNoKeyProfile === "function" && isLocalNoKeyProfile(active) && active.model) {
+      return true;
+    }
+    return profiles.some(p => p && p.has_key && p.id !== "ollama_local");
+  }
+
+  function isAiReadyNow() {
+    if (!isApiModeNow()) return true; // Antigravity direct mode
+    return hasReadyApi();
+  }
+
+  function hasSessionsNow() {
+    const d = getLiveData();
+    return Boolean(d && Array.isArray(d.sessions) && d.sessions.length > 0);
+  }
+
+  function getFeaturedScenarios(limit = 3) {
+    const d = getLiveData();
+    const arr = (d && Array.isArray(d.scenarios)) ? d.scenarios : [];
+    return arr.slice(0, limit);
   }
 
   function isMobileLayout() {
@@ -20,26 +135,6 @@
     if (window.innerWidth <= 960) return true;
     const ua = (typeof navigator !== "undefined" && navigator.userAgent) ? String(navigator.userAgent) : "";
     return /Android|iPhone|iPad|Mobile/i.test(ua);
-  }
-
-  function hasUserApiKey() {
-    const d = getLiveData();
-    const cfg = d && d.api_config;
-    const profiles = (cfg && cfg.profiles) || [];
-    const active = profiles.find(p => p && p.id === cfg.active_profile) || profiles[0];
-    if (active && typeof isLocalNoKeyProfile === "function" && isLocalNoKeyProfile(active) && active.model) {
-      return true;
-    }
-    return profiles.some(p => p && p.has_key && p.id !== "ollama_local");
-  }
-
-  function isApiModeNow() {
-    return typeof isApiMode === "function" && isApiMode();
-  }
-
-  function hasSessionsNow() {
-    const d = getLiveData();
-    return Boolean(d && Array.isArray(d.sessions) && d.sessions.length > 0);
   }
 
   function isElVisible(el) {
@@ -50,9 +145,175 @@
     return r.width > 0 && r.height > 0;
   }
 
-  function buildSteps() {
+  function buildWizardSteps() {
     const apiOn = isApiModeNow();
-    const keyReady = hasUserApiKey();
+    const keyReady = hasReadyApi();
+    const activeProf = getActiveApiProfile();
+    const scenarios = getFeaturedScenarios(3);
+    const hasSess = hasSessionsNow();
+    const preset = QUICK_API_PRESETS[selectedPresetKey] || QUICK_API_PRESETS.deepseek;
+
+    const statusHtml = quickApiStatus.text
+      ? `<div class="ob-callout ${quickApiStatus.kind === "ok" ? "ok" : (quickApiStatus.kind === "err" ? "warn" : "")}">${_esc(quickApiStatus.text)}</div>`
+      : "";
+
+    let step1Body = "";
+    if (!apiOn) {
+      step1Body = `
+        <div class="ob-callout ok">
+          ✅ 当前已启用 <strong>🌌 反重力模式</strong>（免填 Key，直接在 Antigravity 对话里驱动酒馆即可开玩）。
+        </div>
+        <div class="ob-quick-api" style="margin-top:10px;">
+          <div class="ob-quick-title">想在网页 / 手机里直接打字聊天？10 秒快配 API Key：</div>
+          <div class="ob-quick-row">
+            <select id="obPresetSel" class="ob-input" onchange="obSelectQuickPreset(this.value)">
+              <option value="deepseek"${selectedPresetKey === "deepseek" ? " selected" : ""}>DeepSeek 官方（高性价比）</option>
+              <option value="zhipu_free"${selectedPresetKey === "zhipu_free" ? " selected" : ""}>智谱 GLM 免费版（0 元 Key）</option>
+              <option value="siliconflow_free"${selectedPresetKey === "siliconflow_free" ? " selected" : ""}>硅基流动免费模型（0 元 Key）</option>
+              <option value="gemini_free"${selectedPresetKey === "gemini_free" ? " selected" : ""}>Google Gemini 免费层</option>
+            </select>
+            <input id="obQuickKeyInput" class="ob-input" type="password" autocomplete="off" placeholder="粘贴 API Key（sk-... / AIza...）" />
+          </div>
+          <div class="ob-quick-hint">${_esc(preset.hint)}</div>
+          <div class="ob-quick-actions">
+            <button id="obQuickSaveBtn" class="btn sm primary" type="button" onclick="obQuickSaveApi()" ${quickApiBusy ? "disabled" : ""}>${quickApiBusy ? "⏳ 保存并测试中…" : "⚡ 保存并测试连接"}</button>
+            <button class="btn sm" type="button" onclick="obJumpToTab('api')">前往完整 API 页面</button>
+          </div>
+          ${statusHtml}
+        </div>
+      `;
+    } else if (keyReady) {
+      const label = (activeProf && (activeProf.name || activeProf.model)) || "默认 API 方案";
+      step1Body = `
+        <div class="ob-callout ok">
+          ✅ <strong>AI 大脑已就绪！</strong> 当前激活：<code>${_esc(label)}</code>，可直接进入下一步挑世界开玩。
+        </div>
+        ${statusHtml}
+        <div class="ob-quick-actions" style="margin-top:12px;">
+          <button class="btn sm" type="button" onclick="obJumpToTab('api')">🔌 查看 / 切换其他模型</button>
+          <button class="btn sm" type="button" onclick="obSwitchToAgy()">🌌 切回反重力模式</button>
+        </div>
+      `;
+    } else {
+      step1Body = `
+        <div class="ob-callout warn">
+          💡 还没填 AI 密钥哦！挑一个常用渠道粘贴 Key，<strong>10 秒完成接入</strong>（密钥仅存在你本机）。
+        </div>
+        <div class="ob-quick-api" style="margin-top:10px;">
+          <div class="ob-quick-row">
+            <select id="obPresetSel" class="ob-input" onchange="obSelectQuickPreset(this.value)">
+              <option value="deepseek"${selectedPresetKey === "deepseek" ? " selected" : ""}>DeepSeek 官方（高性价比）</option>
+              <option value="zhipu_free"${selectedPresetKey === "zhipu_free" ? " selected" : ""}>智谱 GLM 免费版（0 元 Key）</option>
+              <option value="siliconflow_free"${selectedPresetKey === "siliconflow_free" ? " selected" : ""}>硅基流动免费模型（0 元 Key）</option>
+              <option value="gemini_free"${selectedPresetKey === "gemini_free" ? " selected" : ""}>Google Gemini 免费层</option>
+            </select>
+            <input id="obQuickKeyInput" class="ob-input" type="password" autocomplete="off" placeholder="粘贴 API Key（sk-... / AIza...）" />
+          </div>
+          <div class="ob-quick-hint">${_esc(preset.hint)}</div>
+          <div class="ob-quick-actions">
+            <button id="obQuickSaveBtn" class="btn sm primary" type="button" onclick="obQuickSaveApi()" ${quickApiBusy ? "disabled" : ""}>${quickApiBusy ? "⏳ 保存并测试中…" : "⚡ 保存并测试连接"}</button>
+            <button class="btn sm" type="button" onclick="obSwitchToAgy()">🌌 我在用 Antigravity 直驱</button>
+            <button class="btn sm" type="button" onclick="obJumpToTab('api')">前往完整 API 页面</button>
+          </div>
+          ${statusHtml}
+        </div>
+      `;
+    }
+
+    const scMiniHtml = scenarios.length
+      ? `<div class="ob-sc-mini-list">${scenarios.map(sc => `
+          <div class="ob-sc-mini-item">
+            <div class="ob-sc-mini-text">
+              <strong>${_esc(sc.name || sc.id)}</strong>
+              <span>${_esc((sc.summary || sc.world || "内置剧本").slice(0, 36))}</span>
+            </div>
+            <button class="btn sm primary" type="button" onclick="obStartScenario('${_escJs(sc.id)}')">▶ 开玩</button>
+          </div>
+        `).join("")}</div>`
+      : `<div class="ob-callout">暂无内置剧本，可先去「🎨 创意工坊」一键安装一个～</div>`;
+
+    const finishAction = (apiOn && !keyReady)
+      ? { label: "🔌 去完善 AI 接口", tab: "api" }
+      : (!hasSess && scenarios.length
+        ? { label: "📜 去剧本库开玩", tab: "scenarios" }
+        : { label: "🎭 开始畅玩", tab: null });
+
+    return [
+      {
+        id: "connect_ai",
+        shortLabel: "1 连 AI",
+        badge: "第 1 / 3 步 · 约 10 秒",
+        title: "先给酒馆连上「AI 大脑」",
+        html: step1Body,
+      },
+      {
+        id: "pick_world",
+        shortLabel: "2 选世界",
+        badge: "第 2 / 3 步 · 3 种爽玩入口",
+        title: "挑一个想玩的世界",
+        html: `
+          <div class="ob-path-grid">
+            <div class="ob-path-card">
+              <div class="ob-path-head">🎨 逛创意工坊</div>
+              <p>一键安装社区精选剧本、角色卡与世界书，零脚本纯数据。</p>
+              <button class="btn sm primary" type="button" onclick="obJumpToTab('workshop')">去创意工坊逛逛</button>
+            </div>
+            <div class="ob-path-card">
+              <div class="ob-path-head">📖 极简阅读 · 看书穿书</div>
+              <p>导入本地 <code>.txt/.epub</code> 或搜在线书源，随时从任意章穿书开团。</p>
+              <div class="ob-path-btns">
+                <button class="btn sm" type="button" onclick="obJumpToTab('novels')">去小说工坊</button>
+                <a class="btn sm" href="/m" onclick="finishOnboardingTour(true)">打开极简阅读版</a>
+              </div>
+            </div>
+          </div>
+          <div class="ob-sc-section">
+            <div class="ob-quick-title">📜 或立刻开一局内置剧本：</div>
+            ${scMiniHtml}
+          </div>
+        `,
+      },
+      {
+        id: "ready_tips",
+        shortLabel: "3 开玩",
+        badge: "第 3 / 3 步 · 完成",
+        title: "记住这 3 个最爽神技就够了 ✨",
+        html: `
+          <div class="ob-tips-grid">
+            <div class="ob-tip-card">
+              <div class="ob-tip-ico">🎮</div>
+              <div>
+                <strong>Galgame 舞台 & 听书语音</strong>
+                <p>剧场顶栏一键切立绘视觉舞台；剧情与小说都支持语音朗读。</p>
+              </div>
+            </div>
+            <div class="ob-tip-card">
+              <div class="ob-tip-ico">🌳</div>
+              <div>
+                <strong>世界树随时悔棋分叉</strong>
+                <p>选错分支或想看另一条结局？随时回溯任意楼层，绝不坏档。</p>
+              </div>
+            </div>
+            <div class="ob-tip-card">
+              <div class="ob-tip-ico">🤖</div>
+              <div>
+                <strong>AI 管家 & 本地存档保护</strong>
+                <p>右下角悬浮球可帮忙捏卡/找图；所有存档存本机，更新永不丢失。</p>
+              </div>
+            </div>
+          </div>
+          <div class="ob-callout ok" style="margin-top:12px;">
+            🎉 全部搞定啦！以后随时点左上角 <strong>?</strong> 或在「⚙️ 预设与人设」里重看本向导。
+          </div>
+        `,
+        finishAction,
+      },
+    ];
+  }
+
+  function buildSpotlightSteps() {
+    const apiOn = isApiModeNow();
+    const keyReady = hasReadyApi();
     const hasSess = hasSessionsNow();
     const mobile = isMobileLayout();
     const deviceWord = mobile ? "你的手机本地" : "你的电脑本地";
@@ -69,7 +330,7 @@
         ? { label: "📜 去挑个剧本开玩", tab: "scenarios" }
         : { label: "🎭 回到剧场畅玩", tab: null });
 
-    const steps = [
+    return [
       {
         id: "welcome",
         selector: null,
@@ -187,98 +448,6 @@
             finishAction,
           },
     ];
-
-    return steps;
-  }
-
-  function ensureOverlayDom() {
-    let root = document.getElementById("onboardingRoot");
-    if (root) return root;
-    root = document.createElement("div");
-    root.id = "onboardingRoot";
-    root.className = "ob-root";
-    root.innerHTML = `
-      <div id="obBackdrop" class="ob-backdrop"></div>
-      <div id="obSpotlight" class="ob-spotlight" style="display:none"></div>
-      <div id="obCard" class="ob-card" role="dialog" aria-modal="true" aria-labelledby="obTitle">
-        <div class="ob-card-head">
-          <span id="obBadge" class="ob-badge"></span>
-          <button id="obCloseBtn" class="ob-close" type="button" title="跳过引导（Esc）">✕</button>
-        </div>
-        <h3 id="obTitle" class="ob-title"></h3>
-        <div id="obBody" class="ob-body"></div>
-        <div class="ob-card-foot">
-          <div id="obDots" class="ob-dots"></div>
-          <div class="ob-actions">
-            <button id="obSkipBtn" class="btn sm" type="button">跳过</button>
-            <button id="obPrevBtn" class="btn sm" type="button">上一步</button>
-            <button id="obNextBtn" class="btn sm primary" type="button">下一步</button>
-          </div>
-        </div>
-      </div>
-    `;
-    document.body.appendChild(root);
-
-    document.getElementById("obCloseBtn").addEventListener("click", () => finishOnboarding(true));
-    document.getElementById("obSkipBtn").addEventListener("click", () => finishOnboarding(true));
-    document.getElementById("obPrevBtn").addEventListener("click", () => {
-      if (tourIndex > 0) {
-        tourIndex -= 1;
-        renderStep();
-      }
-    });
-    document.getElementById("obNextBtn").addEventListener("click", () => {
-      const cur = tourSteps[tourIndex];
-      if (tourIndex < tourSteps.length - 1) {
-        tourIndex += 1;
-        renderStep();
-      } else {
-        const targetTab = cur && cur.finishAction ? cur.finishAction.tab : null;
-        finishOnboarding(true);
-        if (targetTab && typeof switchTab === "function") {
-          switchTab(targetTab);
-        }
-      }
-    });
-
-    if (!resizeBound) {
-      resizeBound = true;
-      window.addEventListener("resize", () => {
-        if (tourActive) positionCurrentStep();
-      });
-      const sidebar = document.querySelector(".sidebar");
-      if (sidebar) {
-        sidebar.addEventListener("scroll", () => {
-          if (tourActive) positionCurrentStep(true);
-        }, { passive: true });
-      }
-      document.addEventListener("keydown", (e) => {
-        if (!tourActive) return;
-        if (e.key === "Escape") {
-          e.preventDefault();
-          finishOnboarding(true);
-        } else if (e.key === "ArrowRight") {
-          e.preventDefault();
-          document.getElementById("obNextBtn").click();
-        } else if (e.key === "Enter") {
-          if (Date.now() - tourOpenedAt < 220) return;
-          const activeEl = document.activeElement;
-          const tag = activeEl ? String(activeEl.tagName || "").toUpperCase() : "";
-          if (tag === "BUTTON" || tag === "A" || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") {
-            return;
-          }
-          e.preventDefault();
-          document.getElementById("obNextBtn").click();
-        } else if (e.key === "ArrowLeft") {
-          e.preventDefault();
-          if (tourIndex > 0) {
-            tourIndex -= 1;
-            renderStep();
-          }
-        }
-      });
-    }
-    return root;
   }
 
   function getTargetRect(step, skipScroll = false) {
@@ -289,7 +458,6 @@
     const el1 = document.querySelector(sel);
     if (!isElVisible(el1)) return null;
     const rCheck = el1.getBoundingClientRect();
-    // Skip elements translated off-screen (e.g. collapsed mobile drawers)
     if (rCheck.right <= 2 || rCheck.left >= (window.innerWidth || 1280) - 2) return null;
     if (!skipScroll) {
       try {
@@ -332,6 +500,7 @@
   }
 
   function positionCurrentStep(skipScroll = false) {
+    if (tourMode !== "spotlight") return;
     const step = tourSteps[tourIndex];
     const backdrop = document.getElementById("obBackdrop");
     const spot = document.getElementById("obSpotlight");
@@ -344,7 +513,6 @@
     const rect = getTargetRect(step, skipScroll);
     const margin = 16;
 
-    // Measure current layout dimensions without jumping left/top back to (0,0)
     card.style.transform = "none";
     const cw = card.offsetWidth || card.getBoundingClientRect().width || 420;
     const ch = card.offsetHeight || card.getBoundingClientRect().height || 260;
@@ -370,7 +538,6 @@
     let left;
     let top;
 
-    // Prefer right of sidebar targets; left of right-edge targets (like copilotFab)
     if (rect.right + gap + cw <= vw - margin) {
       left = rect.right + gap;
       top = rect.top + (rect.height - ch) / 2;
@@ -394,20 +561,161 @@
     card.style.top = `${top}px`;
   }
 
+  function ensureOverlayDom() {
+    let root = document.getElementById("onboardingRoot");
+    if (root) return root;
+    root = document.createElement("div");
+    root.id = "onboardingRoot";
+    root.className = "ob-root";
+    root.innerHTML = `
+      <div id="obBackdrop" class="ob-backdrop"></div>
+      <div id="obSpotlight" class="ob-spotlight" style="display:none"></div>
+      <div id="obCard" class="ob-card ob-card-wizard" role="dialog" aria-modal="true" aria-labelledby="obTitle">
+        <div class="ob-card-head">
+          <span id="obBadge" class="ob-badge"></span>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <button id="obModeSwitchBtn" class="btn sm" type="button" style="white-space:nowrap;"></button>
+            <button id="obCloseBtn" class="ob-close" type="button" title="跳过引导（Esc）">✕</button>
+          </div>
+        </div>
+        <div id="obStepper" class="ob-stepper"></div>
+        <h3 id="obTitle" class="ob-title"></h3>
+        <div id="obBody" class="ob-body"></div>
+        <div class="ob-card-foot">
+          <div id="obDots" class="ob-dots"></div>
+          <div class="ob-actions">
+            <button id="obSkipBtn" class="btn sm" type="button">跳过</button>
+            <button id="obPrevBtn" class="btn sm" type="button">上一步</button>
+            <button id="obNextBtn" class="btn sm primary" type="button">下一步</button>
+          </div>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(root);
+
+    document.getElementById("obBackdrop").addEventListener("click", () => finishOnboarding(true));
+    document.getElementById("obCloseBtn").addEventListener("click", () => finishOnboarding(true));
+    document.getElementById("obSkipBtn").addEventListener("click", () => finishOnboarding(true));
+    document.getElementById("obModeSwitchBtn").addEventListener("click", () => {
+      tourMode = tourMode === "wizard" ? "spotlight" : "wizard";
+      tourIndex = 0;
+      renderStep();
+    });
+    document.getElementById("obPrevBtn").addEventListener("click", () => {
+      if (tourIndex > 0) {
+        tourIndex -= 1;
+        renderStep();
+      }
+    });
+    document.getElementById("obNextBtn").addEventListener("click", () => {
+      const cur = tourSteps[tourIndex];
+      if (tourIndex < tourSteps.length - 1) {
+        tourIndex += 1;
+        renderStep();
+      } else {
+        const targetTab = cur && cur.finishAction ? cur.finishAction.tab : null;
+        finishOnboarding(true);
+        if (targetTab && typeof switchTab === "function") {
+          switchTab(targetTab);
+        }
+      }
+    });
+
+    if (!resizeBound) {
+      resizeBound = true;
+      window.addEventListener("resize", () => {
+        if (tourActive && tourMode === "spotlight") positionCurrentStep(true);
+      });
+      const sidebar = document.querySelector(".sidebar");
+      if (sidebar) {
+        sidebar.addEventListener("scroll", () => {
+          if (tourActive && tourMode === "spotlight") positionCurrentStep(true);
+        }, { passive: true });
+      }
+    }
+
+    if (!keyBound) {
+      keyBound = true;
+      document.addEventListener("keydown", (e) => {
+        if (!tourActive) return;
+        if (e.key === "Escape") {
+          e.preventDefault();
+          finishOnboarding(true);
+          return;
+        }
+        const activeEl = document.activeElement;
+        const tag = activeEl ? String(activeEl.tagName || "").toUpperCase() : "";
+        const inField = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+        if (e.key === "ArrowRight" && !inField) {
+          e.preventDefault();
+          document.getElementById("obNextBtn").click();
+        } else if (e.key === "ArrowLeft" && !inField) {
+          e.preventDefault();
+          if (tourIndex > 0) {
+            tourIndex -= 1;
+            renderStep();
+          }
+        } else if (e.key === "Enter" && !inField && tag !== "BUTTON" && tag !== "A") {
+          if (Date.now() - tourOpenedAt < 220) return;
+          e.preventDefault();
+          document.getElementById("obNextBtn").click();
+        }
+      });
+    }
+    return root;
+  }
+
   function renderStep() {
     if (isMobileLayout() && window.MobileNav && typeof window.MobileNav.close === "function") {
       window.MobileNav.close();
     }
-    const step = tourSteps[tourIndex];
+    const isWizard = tourMode === "wizard";
+    tourSteps = isWizard ? buildWizardSteps() : buildSpotlightSteps();
+    if (tourIndex >= tourSteps.length) tourIndex = tourSteps.length - 1;
+    if (tourIndex < 0) tourIndex = 0;
+    const step = tourSteps[tourIndex] || tourSteps[0];
     if (!step) return;
+
+    const card = document.getElementById("obCard");
+    const spot = document.getElementById("obSpotlight");
+    const backdrop = document.getElementById("obBackdrop");
+    const stepper = document.getElementById("obStepper");
+    const modeBtn = document.getElementById("obModeSwitchBtn");
+
+    if (card) {
+      card.classList.toggle("ob-card-wizard", isWizard);
+      if (isWizard) {
+        card.style.left = "";
+        card.style.top = "";
+        card.style.transform = "";
+      }
+    }
+    if (isWizard) {
+      if (spot) spot.style.display = "none";
+      if (backdrop) backdrop.style.display = "block";
+    }
+    if (stepper) {
+      stepper.style.display = isWizard ? "" : "none";
+      if (isWizard) {
+        stepper.innerHTML = tourSteps.map((st, idx) =>
+          `<button type="button" class="ob-step-tab ${idx === tourIndex ? "active" : (idx < tourIndex ? "done" : "")}" onclick="obGoStep(${idx})">${_esc(st.shortLabel || (idx + 1))}</button>`
+        ).join("");
+      }
+    }
+    if (modeBtn) {
+      modeBtn.textContent = isWizard ? "🧭 5 步界面导览" : "⚡ 30 秒快速上手";
+    }
+
     document.getElementById("obBadge").textContent = step.badge || "";
     document.getElementById("obTitle").textContent = step.title || "";
     document.getElementById("obBody").innerHTML = step.html || "";
 
     const dots = document.getElementById("obDots");
-    dots.innerHTML = tourSteps.map((_, idx) =>
-      `<span class="ob-dot ${idx === tourIndex ? "active" : (idx < tourIndex ? "done" : "")}"></span>`
-    ).join("");
+    if (dots) {
+      dots.innerHTML = tourSteps.map((_, idx) =>
+        `<span class="ob-dot ${idx === tourIndex ? "active" : (idx < tourIndex ? "done" : "")}"></span>`
+      ).join("");
+    }
 
     const isFirst = tourIndex === 0;
     const isLast = tourIndex === tourSteps.length - 1;
@@ -420,9 +728,172 @@
       nextBtn.textContent = step.nextLabel || "下一步 →";
     }
 
-    requestAnimationFrame(() => {
-      positionCurrentStep(false);
-    });
+    if (!isWizard) {
+      requestAnimationFrame(() => {
+        positionCurrentStep(false);
+      });
+    }
+  }
+
+  function obGoStep(idx) {
+    const n = Number(idx);
+    if (!Number.isFinite(n)) return;
+    const maxIdx = Math.max(0, tourSteps.length - 1);
+    tourIndex = Math.max(0, Math.min(maxIdx, Math.floor(n)));
+    renderStep();
+  }
+
+  function obSelectQuickPreset(key) {
+    selectedPresetKey = QUICK_API_PRESETS[key] ? key : "deepseek";
+    const prevKey = ((document.getElementById("obQuickKeyInput") || {}).value || "");
+    quickApiStatus = { kind: "", text: "" };
+    renderStep();
+    const inp = document.getElementById("obQuickKeyInput");
+    if (inp && prevKey) inp.value = prevKey;
+  }
+
+  async function obQuickSaveApi() {
+    if (quickApiBusy) return;
+    const inp = document.getElementById("obQuickKeyInput");
+    const apiKey = inp ? String(inp.value || "").trim() : "";
+    if (!apiKey) {
+      quickApiStatus = { kind: "err", text: "请先粘贴你的 API Key 再点保存测试哦～" };
+      renderStep();
+      return;
+    }
+    const preset = QUICK_API_PRESETS[selectedPresetKey] || QUICK_API_PRESETS.deepseek;
+    quickApiBusy = true;
+    quickApiStatus = { kind: "", text: "正在保存配置并测试连通性…" };
+    renderStep();
+    try {
+      await api("/api/llm/profile/save", {
+        id: preset.id,
+        name: preset.name,
+        provider: preset.provider,
+        base_url: preset.base_url,
+        api_key: apiKey,
+        model: preset.model,
+        temperature: preset.temperature,
+        max_tokens: preset.max_tokens,
+        context_turns: preset.context_turns,
+        enable_meta_sync: true,
+        activate: true,
+      });
+      await api("/api/llm/mode", { mode: "api" });
+      const testRes = await api("/api/llm/test", { id: preset.id });
+      if (typeof refresh === "function") await refresh(true);
+      quickApiStatus = {
+        kind: "ok",
+        text: `✅ 连接成功！（${(testRes && testRes.model) || preset.model}）已自动激活，快去下一步挑世界吧！`,
+      };
+      if (typeof toast === "function") toast("⚡ AI 接口已连上并测试通过！");
+    } catch (e) {
+      quickApiStatus = {
+        kind: "err",
+        text: `❌ 连接未通过：${(e && e.message) || e}（请核对 Key 是否正确，或点「前往完整 API 页面」微调）`,
+      };
+    } finally {
+      quickApiBusy = false;
+      renderStep();
+    }
+  }
+
+  async function obSwitchToAgy() {
+    try {
+      if (typeof setEngineMode === "function") {
+        await setEngineMode("antigravity");
+      } else {
+        await api("/api/llm/mode", { mode: "antigravity" });
+        if (typeof refresh === "function") await refresh(true);
+      }
+      quickApiStatus = { kind: "ok", text: "🌌 已切换到反重力模式，可直接进入下一步！" };
+      renderStep();
+    } catch (e) {
+      quickApiStatus = { kind: "err", text: "切换失败：" + ((e && e.message) || e) };
+      renderStep();
+    }
+  }
+
+  function obJumpToTab(tab) {
+    finishOnboarding(true);
+    if (tab && typeof switchTab === "function") switchTab(tab);
+  }
+
+  function obStartScenario(scenarioId) {
+    finishOnboarding(true);
+    if (scenarioId && typeof startScenario === "function") {
+      startScenario(scenarioId);
+    } else if (typeof switchTab === "function") {
+      switchTab("scenarios");
+    }
+  }
+
+  function renderOnboardingStarterCard() {
+    const d = getLiveData() || {};
+    const apiOn = isApiModeNow();
+    const aiReady = isAiReadyNow();
+    const activeProf = getActiveApiProfile();
+    const scList = Array.isArray(d.scenarios) ? d.scenarios : [];
+    const novelCount = Array.isArray(d.novels) ? d.novels.length : 0;
+    const featured = scList.slice(0, 3);
+
+    const aiStatusText = !apiOn
+      ? "当前为反重力模式（免填 Key）"
+      : (aiReady
+        ? `已激活：${(activeProf && (activeProf.name || activeProf.model)) || "API 方案"}`
+        : "尚未填写 API Key（点左侧 10 秒快配）");
+
+    return `
+      <div class="ob-starter-card">
+        <div class="ob-starter-head">
+          <div>
+            <h2>🌱 30 秒快速开玩清单</h2>
+            <p>还没有正在进行的剧场喔～跟着 3 步走，马上进入你的第一局互动剧情！</p>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <button class="btn sm" type="button" onclick="if(typeof startOnboardingTour==='function') startOnboardingTour({force:true,mode:'wizard',step:0})">❓ 打开 3 步向导</button>
+            <button class="btn sm" type="button" onclick="if(typeof startOnboardingTour==='function') startOnboardingTour({force:true,mode:'spotlight',step:0})">🧭 5 步界面导览</button>
+          </div>
+        </div>
+        <div class="ob-starter-steps">
+          <div class="ob-starter-row ${aiReady ? "is-done" : ""}">
+            <div class="ob-starter-num">${aiReady ? "✓" : "1"}</div>
+            <div class="ob-starter-main">
+              <div class="ob-starter-title">连上 AI 大脑 <span class="ob-starter-badge ${aiReady ? "ok" : "warn"}">${aiReady ? "已就绪" : "待完成"}</span></div>
+              <div class="ob-starter-sub">${_esc(aiStatusText)}</div>
+            </div>
+            <div class="ob-starter-btns">
+              ${!aiReady ? `<button class="btn sm primary" type="button" onclick="startOnboardingTour({force:true,step:0})">⚡ 10 秒快配 Key</button>` : ""}
+              <button class="btn sm" type="button" onclick="switchTab('api')">🔌 API 接入</button>
+            </div>
+          </div>
+          <div class="ob-starter-row ${scList.length || novelCount ? "is-done" : ""}">
+            <div class="ob-starter-num">${scList.length || novelCount ? "✓" : "2"}</div>
+            <div class="ob-starter-main">
+              <div class="ob-starter-title">准备剧本或小说 <span class="ob-starter-badge ${scList.length || novelCount ? "ok" : ""}">剧本 ${scList.length} · 小说 ${novelCount}</span></div>
+              <div class="ob-starter-sub">去创意工坊一键装精品剧本，或在阅读器导入本地小说随时穿书。</div>
+            </div>
+            <div class="ob-starter-btns">
+              <button class="btn sm" type="button" onclick="switchTab('workshop')">🎨 创意工坊</button>
+              <button class="btn sm" type="button" onclick="switchTab('novels')">📚 小说工坊</button>
+              <a class="btn sm" href="/m">📖 极简阅读版</a>
+            </div>
+          </div>
+          <div class="ob-starter-row">
+            <div class="ob-starter-num">3</div>
+            <div class="ob-starter-main">
+              <div class="ob-starter-title">选一部开演</div>
+              <div class="ob-starter-sub">${featured.length ? "点右侧剧本可直接开局，也可以去角色卡库挑单人角色聊天。" : "先去剧本库或角色卡库新建/安装一个吧～"}</div>
+              ${featured.length ? `<div class="ob-starter-chips">${featured.map(sc => `<button class="btn sm" type="button" onclick="startScenario('${_escJs(sc.id)}')">▶ ${_esc((sc.name || sc.id).slice(0, 14))}</button>`).join("")}</div>` : ""}
+            </div>
+            <div class="ob-starter-btns">
+              <button class="btn sm primary" type="button" onclick="switchTab('scenarios')">📜 全部剧本</button>
+              <button class="btn sm" type="button" onclick="switchTab('characters')">🪪 角色卡库</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
   }
 
   function startOnboardingTour(opts = {}) {
@@ -432,8 +903,12 @@
         if (localStorage.getItem(STORAGE_KEY) === "done") return;
       } catch (_) {}
     }
-    tourSteps = buildSteps();
-    tourIndex = 0;
+    tourMode = opts.mode === "spotlight" ? "spotlight" : "wizard";
+    quickApiStatus = { kind: "", text: "" };
+    quickApiBusy = false;
+    tourSteps = tourMode === "spotlight" ? buildSpotlightSteps() : buildWizardSteps();
+    const startStep = Number(opts.step);
+    tourIndex = Number.isFinite(startStep) ? Math.max(0, Math.min(tourSteps.length - 1, Math.floor(startStep))) : 0;
     tourActive = true;
     tourOpenedAt = Date.now();
     const root = ensureOverlayDom();
@@ -460,7 +935,6 @@
     } catch (_) {
       return;
     }
-    // Slight delay so layout & sidebar finish initial paint cleanly
     setTimeout(() => {
       if (!tourActive && !document.querySelector(".modal-backdrop.open")) {
         startOnboardingTour({ force: false });
@@ -473,7 +947,15 @@
   }
 
   window.startOnboardingTour = startOnboardingTour;
+  window.startSpotlightTour = (opts = {}) => startOnboardingTour({ ...opts, mode: "spotlight" });
   window.finishOnboardingTour = finishOnboarding;
   window.maybeAutoStartOnboarding = maybeAutoStartOnboarding;
   window.isOnboardingActive = isOnboardingActive;
+  window.renderOnboardingStarterCard = renderOnboardingStarterCard;
+  window.obGoStep = obGoStep;
+  window.obSelectQuickPreset = obSelectQuickPreset;
+  window.obQuickSaveApi = obQuickSaveApi;
+  window.obSwitchToAgy = obSwitchToAgy;
+  window.obJumpToTab = obJumpToTab;
+  window.obStartScenario = obStartScenario;
 })();

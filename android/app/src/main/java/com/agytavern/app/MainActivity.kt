@@ -8,7 +8,9 @@ import android.app.Activity
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
@@ -23,7 +25,10 @@ import android.provider.MediaStore
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Base64
+import android.view.ActionMode
 import android.view.Gravity
+import android.view.Menu
+import android.view.MenuItem
 import android.view.View
 import android.view.WindowManager
 import android.view.animation.AccelerateDecelerateInterpolator
@@ -100,6 +105,76 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var nativeTtsInitStarted: Boolean = false
     @Volatile private var nativeTtsInitFailed: Boolean = false
     @Volatile private var readerOrientationMode: String = "auto"
+    @Volatile private var suppressNativeSelectionMenu: Boolean = false
+
+    private inner class SuppressingActionModeCallback2(
+        private val delegate: ActionMode.Callback
+    ) : ActionMode.Callback2() {
+        override fun onCreateActionMode(mode: ActionMode?, menu: Menu?): Boolean {
+            delegate.onCreateActionMode(mode, menu)
+            menu?.clear()
+            return true
+        }
+
+        override fun onPrepareActionMode(mode: ActionMode?, menu: Menu?): Boolean {
+            delegate.onPrepareActionMode(mode, menu)
+            menu?.clear()
+            return true
+        }
+
+        override fun onActionItemClicked(mode: ActionMode?, item: MenuItem?): Boolean {
+            return delegate.onActionItemClicked(mode, item)
+        }
+
+        override fun onDestroyActionMode(mode: ActionMode?) {
+            delegate.onDestroyActionMode(mode)
+        }
+
+        override fun onGetContentRect(mode: ActionMode?, view: View?, outRect: Rect?) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && delegate is ActionMode.Callback2) {
+                delegate.onGetContentRect(mode, view, outRect)
+            } else {
+                super.onGetContentRect(mode, view, outRect)
+            }
+        }
+    }
+
+    private fun wrapSuppressingActionModeCallback(delegate: ActionMode.Callback): ActionMode.Callback {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            return SuppressingActionModeCallback2(delegate)
+        }
+        return object : ActionMode.Callback {
+            override fun onCreateActionMode(mode: ActionMode?, menu: Menu?): Boolean {
+                delegate.onCreateActionMode(mode, menu)
+                menu?.clear()
+                return true
+            }
+
+            override fun onPrepareActionMode(mode: ActionMode?, menu: Menu?): Boolean {
+                delegate.onPrepareActionMode(mode, menu)
+                menu?.clear()
+                return true
+            }
+
+            override fun onActionItemClicked(mode: ActionMode?, item: MenuItem?): Boolean {
+                return delegate.onActionItemClicked(mode, item)
+            }
+
+            override fun onDestroyActionMode(mode: ActionMode?) {
+                delegate.onDestroyActionMode(mode)
+            }
+        }
+    }
+
+    override fun onActionModeStarted(mode: ActionMode?) {
+        super.onActionModeStarted(mode)
+        if (suppressNativeSelectionMenu) {
+            try {
+                mode?.menu?.clear()
+            } catch (_: Exception) {
+            }
+        }
+    }
 
     companion object {
         private const val MIN_SPLASH_DISPLAY_MS = 650L
@@ -208,6 +283,18 @@ class MainActivity : AppCompatActivity() {
             "portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
             "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        }
+        applySystemBarStyle(currentSystemBarBgColor, currentSystemBarIsLight)
+        if (::rootContainer.isInitialized) {
+            ViewCompat.requestApplyInsets(rootContainer)
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applySystemBarStyle(currentSystemBarBgColor, currentSystemBarIsLight)
+        if (::rootContainer.isInitialized) {
+            ViewCompat.requestApplyInsets(rootContainer)
         }
     }
 
@@ -333,12 +420,7 @@ class MainActivity : AppCompatActivity() {
         ensureNativeTtsInitialized()
         WindowCompat.setDecorFitsSystemWindows(window, false)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            window.attributes = window.attributes.apply {
-                layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-            }
-        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -350,7 +432,21 @@ class MainActivity : AppCompatActivity() {
         }
         rootContainer = root
 
-        webView = WebView(this).apply {
+        webView = object : WebView(this) {
+            override fun startActionMode(callback: ActionMode.Callback?): ActionMode? {
+                if (suppressNativeSelectionMenu && callback != null) {
+                    return super.startActionMode(wrapSuppressingActionModeCallback(callback))
+                }
+                return super.startActionMode(callback)
+            }
+
+            override fun startActionMode(callback: ActionMode.Callback?, type: Int): ActionMode? {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && suppressNativeSelectionMenu && callback != null) {
+                    return super.startActionMode(wrapSuppressingActionModeCallback(callback), type)
+                }
+                return super.startActionMode(callback, type)
+            }
+        }.apply {
             setBackgroundColor(0xFF0E1018.toInt())
             settings.apply {
                 javaScriptEnabled = true
@@ -390,6 +486,10 @@ class MainActivity : AppCompatActivity() {
                     super.onPageFinished(view, url)
                     flushCookiesSafely()
                     if (url.isNullOrBlank() || url == "about:blank") return
+                    val path = try { Uri.parse(url).path ?: "" } catch (_: Exception) { "" }
+                    if (!path.startsWith("/m")) {
+                        suppressNativeSelectionMenu = false
+                    }
                     scheduleSplashExitIfNeeded()
                 }
 
@@ -1015,6 +1115,12 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun setSuppressNativeSelectionMenu(enabled: Boolean): Boolean {
+            suppressNativeSelectionMenu = enabled
+            return true
+        }
+
+        @JavascriptInterface
         fun getSharedPref(key: String): String {
             if (!isAllowedSharedPrefKey(key)) return ""
             return try {
@@ -1456,6 +1562,7 @@ class MainActivity : AppCompatActivity() {
         try {
             window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS)
             window.setBackgroundDrawable(ColorDrawable(bgColor))
+            window.decorView.setBackgroundColor(bgColor)
             window.statusBarColor = Color.TRANSPARENT
             window.navigationBarColor = Color.TRANSPARENT
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {

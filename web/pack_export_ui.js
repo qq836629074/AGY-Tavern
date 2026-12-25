@@ -322,6 +322,11 @@ async function openBookExportModal() {
     agyEl.style.display = "none";
     agyEl.textContent = "";
   }
+  const resultEl = document.getElementById("bookExportResultBanner");
+  if (resultEl) {
+    resultEl.style.display = "none";
+    resultEl.innerHTML = "";
+  }
   openModal("bookExportModal");
 
   try {
@@ -357,16 +362,65 @@ function downloadSessionBook(format) {
   const apiMode = typeof isApiMode === "function" && isApiMode();
   const recoverChk = document.getElementById("bookRecoverAgyChk");
   const playerChk = document.getElementById("bookIncludePlayerChk");
+  const oocChk = document.getElementById("bookStripOocChk");
   const recoverAgy = apiMode ? "0" : (recoverChk ? (recoverChk.checked ? "1" : "0") : "1");
   const includePlayer = playerChk ? (playerChk.checked ? "1" : "0") : "1";
+  const stripOoc = oocChk ? (oocChk.checked ? "1" : "0") : "1";
   closeModal("bookExportModal");
-  const fmt = format === "md" ? "md" : "html";
-  toast(fmt === "html" ? "📖 正在生成离线精装 HTML 典藏书..." : "📝 正在生成 Markdown 电子书稿...");
+  const fmt = format === "md" ? "md" : (format === "epub" ? "epub" : "html");
+  const msg = fmt === "epub"
+    ? "📘 正在生成标准 EPUB 电子书..."
+    : (fmt === "html" ? "📖 正在生成离线精装 HTML 典藏书..." : "📝 正在生成 Markdown 电子书稿...");
+  const mime = fmt === "epub"
+    ? "application/epub+zip"
+    : (fmt === "html" ? "text/html" : "text/markdown");
+  toast(msg);
   _downloadUrlSmart(
-    `/api/session/export?format=${fmt}&session_id=${encodeURIComponent(sess.id)}&recover_agy=${recoverAgy}&include_player=${includePlayer}`,
+    `/api/session/export?format=${fmt}&session_id=${encodeURIComponent(sess.id)}&recover_agy=${recoverAgy}&include_player=${includePlayer}&strip_ooc=${stripOoc}`,
     `${sess.id}_book.${fmt}`,
-    fmt === "html" ? "text/html" : "text/markdown"
+    mime
   );
+}
+
+async function publishSessionToBookshelf() {
+  const sess = DATA && DATA.active_session;
+  if (!sess) return toast("当前没有激活存档");
+  const apiMode = typeof isApiMode === "function" && isApiMode();
+  const recoverChk = document.getElementById("bookRecoverAgyChk");
+  const playerChk = document.getElementById("bookIncludePlayerChk");
+  const oocChk = document.getElementById("bookStripOocChk");
+  const btn = document.getElementById("bookPublishShelfBtn");
+  const resultEl = document.getElementById("bookExportResultBanner");
+  const recoverAgy = !apiMode && (recoverChk ? recoverChk.checked : true);
+  const includePlayer = playerChk ? playerChk.checked : true;
+  const stripOoc = oocChk ? oocChk.checked : true;
+
+  if (btn) btn.disabled = true;
+  try {
+    const res = await api("/api/session/publish_to_shelf", {
+      session_id: sess.id,
+      recover_agy: recoverAgy,
+      include_player: includePlayer,
+      strip_ooc: stripOoc,
+    });
+    if (typeof refresh === "function") await refresh(true);
+    const readerUrl = String(res.reader_url || (`/m?novel=${encodeURIComponent(res.novel_id || "")}`));
+    const charsTxt = Number(res.total_chars || 0).toLocaleString("zh-CN");
+    if (resultEl) {
+      resultEl.innerHTML =
+        `<div>✅ <strong>已送进极简书架！</strong>《${esc(res.title || "剧场物语")}》（共 ${Number(res.chapter_count || 0)} 章 · 约 ${charsTxt} 字）</div>` +
+        `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">` +
+        `  <a class="btn sm primary" href="${esc(readerUrl)}" style="text-decoration:none;">📖 立刻在极简阅读器打开（可听书）</a>` +
+        `  <button class="btn sm" type="button" onclick="closeModal('bookExportModal');if(typeof switchTab==='function')switchTab('novels')">📚 去小说工坊查看</button>` +
+        `</div>`;
+      resultEl.style.display = "block";
+    }
+    toast(`📚 已收录至极简书架：《${res.title || "剧场物语"}》（${res.chapter_count || 0} 章）`);
+  } catch (e) {
+    toast("送入书架失败：" + ((e && e.message) || e));
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function renderActClearBanner(ac) {

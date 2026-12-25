@@ -616,6 +616,124 @@
     if (!htmlParts.length) {
       return `<div class="panel-box" style="text-align:center;color:var(--text-muted,#9aa4b5);padding:20px;">未找到与「${esc(q)}」匹配的词条。</div>`;
     }
+
+    // Smart + player-customizable grouping when >= 1 lorebook exists and AssetGroups is available
+    if (global.AssetGroups && htmlParts.length >= 1) {
+      if (global.DATA && global.DATA.asset_groups) {
+        global.AssetGroups.syncFromData(global.DATA.asset_groups);
+      }
+      const linkMaps = global.AssetGroups.buildScenarioLinkMaps(global.DATA);
+      const bucketMap = new Map();
+      const mgrItems = [];
+      for (const b of books) {
+        const allEntries = Array.isArray(b.entries) ? b.entries : [];
+        let filtered = allEntries.filter((e) => {
+          if (state.filterMode === "constant" && !e.constant) return false;
+          if (state.filterMode === "long" && String(e.content || "").length < 1500) return false;
+          if (state.filterMode === "enabled" && e.enabled === false) return false;
+          if (!terms.length) return true;
+          return entryMatchesQuery(e, terms);
+        });
+        if (state.sortByChars) {
+          filtered = filtered.slice().sort((a, bb) => String(bb.content || "").length - String(a.content || "").length);
+        }
+        if (terms.length && !filtered.length && !String(b.name || "").toLowerCase().includes(q.toLowerCase())) {
+          continue;
+        }
+        let autoG;
+        if (b.mounted_in_session) {
+          autoG = { key: "mounted", label: "本局已挂载世界书", icon: "⭐", order: 0, priority: true };
+        } else if (linkMaps.loreToWorld[b.id]) {
+          autoG = linkMaps.loreToWorld[b.id];
+        } else if (/^(dr_|wl_)/i.test(String(b.id || "")) || /直读|原著|蒸馏/.test(String(b.name || ""))) {
+          autoG = { key: "direct_read", label: "小说直读 / 蒸馏世界书", icon: "📖", order: 18 };
+        } else {
+          autoG = { key: "general", label: "通用与自定义世界书", icon: "📚", order: 40 };
+        }
+        mgrItems.push({
+          id: String(b.id || ""),
+          label: String(b.name || b.id || ""),
+          autoLabel: String(autoG.label || "自动分类"),
+          autoIcon: String(autoG.icon || "📚"),
+        });
+        const g = global.AssetGroups.resolveItemGroup("lorebooks", b.id, autoG);
+        if (!bucketMap.has(g.key)) {
+          bucketMap.set(g.key, { ...g, cards: [] });
+        }
+        if (g.custom) bucketMap.get(g.key).custom = true;
+        const isExpanded = terms.length > 0 ? true : state.expandedBooks.has(b.id);
+        const enabledCount = allEntries.filter((e) => e && e.enabled !== false).length;
+        const countLabel = `${enabledCount}/${allEntries.length} 已启用`;
+        const entriesHtml = isExpanded
+          ? `<div class="agy-lm-book-body">${filtered.length ? filtered.map((e) => renderEntryCardHtml(b.id, e)).join("") : `<div style="font-size:12.5px;color:var(--text-muted,#9aa4b5);padding:8px 0;">（当前无词条）</div>`}</div>`
+          : "";
+        bucketMap.get(g.key).cards.push(`
+          <div class="agy-lm-book ${isExpanded ? "expanded" : ""}" data-book-id="${escAttr(b.id)}">
+            <div class="agy-lm-book-header" data-lm-action="toggle-book" data-book-id="${escAttr(b.id)}">
+              <div class="agy-lm-book-title">
+                <span class="agy-lm-caret">▶</span>
+                <span>📚 ${esc(b.name || b.id)}</span>
+                <span class="agy-lm-badge ${enabledCount > 0 ? "ok" : ""}">${esc(countLabel)}</span>
+                ${b.mounted_in_session ? `<span class="agy-lm-badge accent">本局已挂载</span>` : ""}
+                ${terms.length ? `<span class="agy-lm-badge warn">命中 ${filtered.length} 条</span>` : ""}
+              </div>
+              <div class="agy-lm-book-actions">
+                <button type="button" class="btn sm primary" data-lm-action="add-entry" data-book-id="${escAttr(b.id)}" title="向此世界书新增一条词条">＋ 词条</button>
+                <button type="button" class="btn sm" data-lm-action="rename-book" data-book-id="${escAttr(b.id)}" data-label="${escAttr(b.name || b.id)}" title="重命名此世界书">✏️ 改名</button>
+                <button type="button" class="btn sm" data-lm-action="batch-enable" data-book-id="${escAttr(b.id)}" title="一键全部启用">✅ 全启用</button>
+                <button type="button" class="btn sm" data-lm-action="batch-disable" data-book-id="${escAttr(b.id)}" title="一键全部禁用">⛔ 全禁用</button>
+                <button type="button" class="btn sm danger" data-lm-action="delete-book" data-book-id="${escAttr(b.id)}" data-label="${escAttr(b.name || b.id)}" title="删除整本世界书">🗑️</button>
+              </div>
+            </div>
+            ${entriesHtml}
+          </div>
+        `);
+      }
+      const groups = Array.from(bucketMap.values()).sort((a, b) => {
+        if (Boolean(a.custom) !== Boolean(b.custom)) return a.custom ? -1 : 1;
+        if (a.custom && b.custom) return a.order - b.order;
+        if (Boolean(a.priority) !== Boolean(b.priority)) return a.priority ? -1 : 1;
+        if (a.order !== b.order) return a.order - b.order;
+        return String(a.label).localeCompare(String(b.label), "zh-CN");
+      });
+      const activeFilter = global.AssetGroups.getFilter("lorebooks");
+      const validFilter = activeFilter === "all" || groups.some((g) => g.key === activeFilter) ? activeFilter : "all";
+      const visibleGroups = groups.filter((g) => validFilter === "all" || g.key === validFilter);
+      const customCnt = (global.AssetGroups.getViewConfig("lorebooks").groups || []).length;
+      const totalCnt = groups.reduce((acc, g) => acc + g.cards.length, 0);
+      const pillsHtml = groups.length > 1
+        ? `<button type="button" class="ag-pill ${validFilter === "all" ? "active" : ""}" onclick="AssetGroups.setFilter('lorebooks','all');if(window.LoreManagerUI&&window.LoreManagerUI.rerenderBooks)window.LoreManagerUI.rerenderBooks();">全部 <span class="ag-pill-cnt">${totalCnt}</span></button>` +
+          groups.map((g) => `<button type="button" class="ag-pill ${validFilter === g.key ? "active" : ""}" onclick="AssetGroups.setFilter('lorebooks','${escAttr(g.key)}');if(window.LoreManagerUI&&window.LoreManagerUI.rerenderBooks)window.LoreManagerUI.rerenderBooks();">${esc(g.icon || "📚")} ${esc(g.label)} <span class="ag-pill-cnt">${g.cards.length}</span></button>`).join("")
+        : "";
+      global.__agyLoreMgrItems = mgrItems;
+      const toolbarHtml = `
+        <div class="ag-toolbar">
+          <div class="ag-search-row" style="justify-content:space-between;">
+            <div class="ag-pills" style="flex:1;">${pillsHtml}</div>
+            <button type="button" class="ag-manage-btn" onclick="AssetGroups.openManager('lorebooks', { viewTitle: '世界书', items: window.__agyLoreMgrItems || [], onRerender: function(){ if(window.LoreManagerUI&&window.LoreManagerUI.rerenderBooks)window.LoreManagerUI.rerenderBooks(); } })">🗂️ 自定义分类${customCnt ? ` <span class="ag-manage-cnt">${customCnt}</span>` : ""}</button>
+          </div>
+        </div>
+      `;
+      if (groups.length > 1 || (groups[0] && groups[0].custom)) {
+        return toolbarHtml + `<div class="ag-groups">${visibleGroups.map((g, idx) => {
+          const defCol = !terms.length && htmlParts.length >= 6 && !g.custom && !g.priority && idx > 0;
+          const collapsed = terms.length ? false : global.AssetGroups.isGroupCollapsed("lorebooks", g.key, defCol);
+          return `
+            <section class="ag-group ${collapsed ? "is-collapsed" : "is-open"}" data-ag-group="${escAttr(g.key)}">
+              <button type="button" class="ag-group-head" onclick="AssetGroups.toggleGroup('lorebooks','${escAttr(g.key)}',${defCol ? "true" : "false"});if(window.LoreManagerUI&&window.LoreManagerUI.rerenderBooks)window.LoreManagerUI.rerenderBooks();" aria-expanded="${collapsed ? "false" : "true"}">
+                <span class="ag-caret">${collapsed ? "▶" : "▼"}</span>
+                <span class="ag-group-icon">${esc(g.icon || "📚")}</span>
+                <span class="ag-group-label">${esc(g.label)}</span>
+                ${g.custom ? `<span class="ag-custom-badge">自定义</span>` : ""}
+                <span class="ag-count">${g.cards.length}</span>
+              </button>
+              ${collapsed ? "" : `<div class="ag-group-body">${g.cards.join("")}</div>`}
+            </section>
+          `;
+        }).join("")}</div>`;
+      }
+      return toolbarHtml + htmlParts.join("");
+    }
     return htmlParts.join("");
   }
 
@@ -2253,5 +2371,12 @@
     refreshWorldline: fetchWorldlineState,
     openWorldlineEntryModal,
     closeWorldlineEntryModal,
+    rerenderBooks: function () {
+      const listEl = state.container && state.container.querySelector(".agy-lm-books");
+      if (listEl) {
+        listEl.innerHTML = renderBooksList((state.overview || buildFallbackOverviewFromData()).lorebooks || []);
+        syncOverflowExpandButtons();
+      }
+    },
   };
 })(window);

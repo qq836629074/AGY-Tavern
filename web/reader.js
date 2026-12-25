@@ -33,7 +33,7 @@
   ];
 
   const S = {
-    view: "shelf", shelfTab: "novels", live: null, progressMap: {}, metaMap: {},
+    view: "shelf", shelfTab: "novels", shelfCat: "all", theaterCollapsed: {}, live: null, progressMap: {}, metaMap: {},
     coverTargetNovelId: "", novel: null, novelReqSeq: 0, tocCache: {}, menuVisible: false, moreOpen: false,
     streaming: false, abortCtrl: null, toastTimer: null, saveTimer: null, lastScrollY: 0, isComposing: false,
     prefs: {
@@ -183,11 +183,37 @@
     },
   };
 
+  function _getEffectiveDimAlpha() {
+    const baseDim = (100 - clampNum(S.prefs.brightness, 35, 100, 100)) / 100;
+    return S.prefs.eyeCare ? Math.min(0.75, baseDim + 0.16) : baseDim;
+  }
+
+  function _blendDimmedHex(hex, dimAlpha, eyeCare) {
+    const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || "").trim());
+    if (!m) return { hex: "#0c0e17", isLight: false };
+    const n = parseInt(m[1], 16);
+    const r0 = (n >> 16) & 255;
+    const g0 = (n >> 8) & 255;
+    const b0 = n & 255;
+    const a = clampNum(dimAlpha, 0, 0.85, 0);
+    const ovR = eyeCare ? 24 : 0;
+    const ovG = eyeCare ? 16 : 0;
+    const ovB = eyeCare ? 6 : 0;
+    const r = Math.min(255, Math.max(0, Math.round(r0 * (1 - a) + ovR * a)));
+    const g = Math.min(255, Math.max(0, Math.round(g0 * (1 - a) + ovG * a)));
+    const b = Math.min(255, Math.max(0, Math.round(b0 * (1 - a) + ovB * a)));
+    const toHex = (c) => c.toString(16).padStart(2, "0");
+    const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    return { hex: "#" + toHex(r) + toHex(g) + toHex(b), isLight: luma >= 150 };
+  }
+
   function syncNativeSystemBars() {
     const themeId = getCurrentTheme();
     const found = THEMES.find((x) => x.id === themeId) || THEMES[0];
-    const bgHex = found ? found.swatch : "#0c0e17";
-    const isLightBg = found ? !found.night : false;
+    const rawHex = found ? found.swatch : "#0c0e17";
+    const dimmed = _blendDimmedHex(rawHex, _getEffectiveDimAlpha(), Boolean(S.prefs.eyeCare));
+    const bgHex = dimmed.hex;
+    const isLightBg = dimmed.isLight;
     const tcMeta = document.getElementById("themeColorMeta");
     if (tcMeta) tcMeta.setAttribute("content", bgHex);
     const bridge = window.AgyAndroid;
@@ -277,7 +303,205 @@
     return data;
   }
 
-  async function refreshLiveState() { S.live = await apiGet("/api/live"); return S.live; }
+  async function refreshLiveState() { S.live = await apiGet("/api/live"); if (S.live && S.live.asset_groups) S.assetGroups = S.live.asset_groups; return S.live; }
+  function _getAssetViewCfg(viewId) {
+    const vid = String(viewId || "novels").toLowerCase();
+    const src = (S.assetGroups && S.assetGroups.views) || (S.live && S.live.asset_groups && S.live.asset_groups.views) || {};
+    const v = src[vid];
+    if (!v || typeof v !== "object") return { groups: [], assignments: {} };
+    return {
+      groups: Array.isArray(v.groups) ? v.groups : [],
+      assignments: (v.assignments && typeof v.assignments === "object") ? v.assignments : {},
+    };
+  }
+  async function _mutateAssetGroups(action, payload) {
+    const res = await apiPost("/api/asset_groups", Object.assign({ action }, payload || {}));
+    if (res && res.asset_groups) {
+      S.assetGroups = res.asset_groups;
+      if (S.live) S.live.asset_groups = res.asset_groups;
+    }
+    return res;
+  }
+  function _applyShelfCatFilter() {
+    const cat = S.shelfCat || "all";
+    const gridEl = $("shelfGrid");
+    if (!gridEl) return;
+    const isCustomCat = String(cat).startsWith("cg_");
+    const novelCfg = _getAssetViewCfg("novels");
+    let visibleOnline = 0;
+    gridEl.querySelectorAll(".legado-online-book-wrap, .book-card-wrap, .book-card").forEach((el) => {
+      if (el.classList.contains("book-card") && (el.closest(".book-card-wrap") || el.closest(".legado-online-book-wrap"))) return;
+      let itemCat = el.dataset.shelfCat || "";
+      if (!itemCat) {
+        if (el.classList.contains("legado-online-book-wrap") || el.dataset.origin === "online" || el.classList.contains("online-book-wrap") || el.querySelector("[data-online-book-id]")) {
+          itemCat = "online";
+        } else {
+          itemCat = "local";
+        }
+      }
+      const bookKey = el.dataset.bookKey || "";
+      const assignedGid = (bookKey && novelCfg.assignments[bookKey]) || "";
+      const show = isCustomCat
+        ? (assignedGid === cat)
+        : (cat === "all" || itemCat === cat);
+      el.style.display = show ? "" : "none";
+      if (show && itemCat === "online") visibleOnline += 1;
+    });
+    gridEl.querySelectorAll(".legado-online-bar").forEach((bar) => {
+      bar.style.display = (cat === "all" || (cat === "online" && visibleOnline > 0) || (isCustomCat && visibleOnline > 0)) ? "" : "none";
+    });
+  }
+  function openGroupsSheet(viewId) {
+    const vid = String(viewId || "novels").toLowerCase();
+    const isNovels = vid === "novels";
+    const title = isNovels ? "🗂️ 自定义书架分组" : "🗂️ 自定义剧场分组";
+    const quickIcons = ["⭐", "📁", "🔥", "🌙", "⚔️", "☯️", "🌆", "🎭", "📚", "💖"];
+    let pickedIcon = "⭐";
+    openSheet(title, (body) => {
+      const cfg = _getAssetViewCfg(vid);
+      const groups = cfg.groups;
+      const assignments = cfg.assignments;
+      const iconInp = h("input", { cls: "field-input rg-icon-inp", type: "text", value: pickedIcon, maxLength: 8 });
+      const nameInp = h("input", {
+        cls: "field-input",
+        type: "text",
+        maxLength: 24,
+        placeholder: isNovels ? "新建书架分组（如 追更 / 最爱）" : "新建剧场分组（如 常玩 / 二创）",
+        on: {
+          keydown: (ev) => {
+            if (ev.key === "Enter") {
+              ev.preventDefault();
+              addBtn.click();
+            }
+          },
+        },
+      });
+      const addBtn = h("button", {
+        cls: "btn-primary",
+        type: "button",
+        on: {
+          click: async () => {
+            const label = nameInp.value.trim();
+            if (!label) { showToast("请输入分组名称"); nameInp.focus(); return; }
+            try {
+              await _mutateAssetGroups("create_group", { view_id: vid, label, icon: iconInp.value.trim() || "📁" });
+              showToast("已新建分组「" + label + "」");
+              renderShelf();
+              if (window.ReaderLegado && typeof window.ReaderLegado.injectOnlineBooks === "function") window.ReaderLegado.injectOnlineBooks(false);
+              openGroupsSheet(vid);
+            } catch (e) { showToast("新建失败：" + e.message, 3200); }
+          },
+        },
+      }, "＋ 新建");
+
+      const iconRow = h("div", { cls: "rg-icon-chips" }, quickIcons.map((ic) => h("button", {
+        cls: "rg-icon-chip" + (ic === pickedIcon ? " active" : ""),
+        type: "button",
+        on: {
+          click: () => {
+            pickedIcon = ic;
+            iconInp.value = ic;
+            iconRow.querySelectorAll(".rg-icon-chip").forEach((b) => b.classList.toggle("active", b.textContent === ic));
+          },
+        },
+      }, ic)));
+
+      const groupList = h("div", { cls: "rg-group-list" });
+      if (!groups.length) {
+        groupList.append(h("div", { cls: "entity-sub" }, "还没有自定义分组～在上方输入名称新建一个就能自由归类啦。"));
+      } else {
+        groups.forEach((g) => {
+          const cnt = Object.values(assignments).filter((v) => v === g.id).length;
+          groupList.append(h("div", { cls: "rg-group-row" },
+            h("span", { cls: "rg-glabel" }, (g.icon || "📁") + " " + g.label + " (" + cnt + ")"),
+            h("button", {
+              cls: "pill-opt", type: "button",
+              on: {
+                click: async () => {
+                  const next = window.prompt("重命名分组：", g.label);
+                  if (!next || !next.trim() || next.trim() === g.label) return;
+                  try {
+                    await _mutateAssetGroups("rename_group", { view_id: vid, group_id: g.id, label: next.trim(), icon: g.icon || "📁" });
+                    renderShelf();
+                    if (window.ReaderLegado && typeof window.ReaderLegado.injectOnlineBooks === "function") window.ReaderLegado.injectOnlineBooks(false);
+                    openGroupsSheet(vid);
+                  } catch (e) { showToast("改名失败：" + e.message, 3200); }
+                },
+              },
+            }, "改名"),
+            h("button", {
+              cls: "pill-opt", type: "button",
+              on: {
+                click: async () => {
+                  if (!window.confirm("确定删除分组「" + g.label + "」？\n不会删除任何书籍/存档，条目会回到默认分类。")) return;
+                  try {
+                    await _mutateAssetGroups("delete_group", { view_id: vid, group_id: g.id });
+                    if (S.shelfCat === g.id) S.shelfCat = "all";
+                    renderShelf();
+                    if (window.ReaderLegado && typeof window.ReaderLegado.injectOnlineBooks === "function") window.ReaderLegado.injectOnlineBooks(false);
+                    openGroupsSheet(vid);
+                  } catch (e) { showToast("删除失败：" + e.message, 3200); }
+                },
+              },
+            }, "删除")
+          ));
+        });
+      }
+
+      const items = [];
+      const live = S.live || {};
+      if (isNovels) {
+        (Array.isArray(live.novels) ? live.novels : []).forEach((nv) => {
+          const nid = nv.id || nv.novel_id;
+          items.push({ key: nid, label: "📚 " + getNovelDisplayTitle(nid, nv.title || nid) });
+        });
+        const onlineList = (typeof window.__AGY_LEGADO_GET_SHELF_BOOKS === "function") ? window.__AGY_LEGADO_GET_SHELF_BOOKS() : [];
+        onlineList.forEach((bk) => {
+          if (bk && bk.origin !== "local") items.push({ key: "online:" + bk.book_id, label: "🌐 " + (bk.name || bk.book_id) });
+        });
+      } else {
+        (Array.isArray(live.sessions) ? live.sessions : []).forEach((sess) => {
+          items.push({ key: sess.id, label: String(sess.display_title || sess.char_label || sess.id).replace(/^📜\s*/, "") });
+        });
+      }
+
+      const itemList = h("div", { cls: "rg-item-list" });
+      items.forEach((it) => {
+        const curGid = groups.some((g) => g.id === assignments[it.key]) ? assignments[it.key] : "";
+        const sel = h("select", {
+          cls: "rg-item-sel",
+          disabled: !groups.length,
+          on: {
+            change: async () => {
+              try {
+                await _mutateAssetGroups("assign_items", { view_id: vid, item_ids: [it.key], group_id: sel.value || "" });
+                renderShelf();
+                if (window.ReaderLegado && typeof window.ReaderLegado.injectOnlineBooks === "function") window.ReaderLegado.injectOnlineBooks(false);
+                _applyShelfCatFilter();
+                showToast(sel.value ? "已移动分组" : "已恢复默认分类");
+              } catch (e) { showToast("移动失败：" + e.message, 3200); }
+            },
+          },
+        },
+        h("option", { value: "", selected: !curGid }, "默认自动分类"),
+        groups.map((g) => h("option", { value: g.id, selected: curGid === g.id }, (g.icon || "📁") + " " + g.label)));
+        itemList.append(h("div", { cls: "rg-item-row" }, h("span", { cls: "rg-item-name" }, it.label), sel));
+      });
+
+      body.append(
+        h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "新建自定义分组（PC 与手机实时同步）"), h("div", { cls: "rg-create-row" }, iconInp, nameInp, addBtn), iconRow),
+        h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "已有分组 (" + groups.length + ")"), groupList),
+        h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "分配归属 (" + items.length + " 项)"), items.length ? itemList : h("div", { cls: "entity-sub" }, "暂无可分配条目"))
+      );
+    });
+  }
+  window.__AGY_READER_GROUPS = {
+    getGroups: (vid) => _getAssetViewCfg(vid).groups,
+    getAssignment: (vid, itemKey) => _getAssetViewCfg(vid).assignments[itemKey] || "",
+    mutate: _mutateAssetGroups,
+    openGroupsSheet,
+    applyShelfFilter: _applyShelfCatFilter,
+  };
   async function refreshProgressMap() { try { S.progressMap = (await apiGet("/api/novel/progress")).progress || {}; } catch (_) { S.progressMap = {}; } return S.progressMap; }
   async function refreshMetaMap() { try { S.metaMap = (await apiGet("/api/novel/reader_meta")).meta || {}; } catch (_) { S.metaMap = {}; } return S.metaMap; }
   function getNovelDisplayTitle(novelId, fallbackTitle) { const m = S.metaMap[novelId]; return (m && m.custom_title) || fallbackTitle || novelId || ""; }
@@ -331,8 +555,31 @@
     clearEl(empty);
     const live = S.live || {};
 
+    const oldCatBar = $("shelfCatBar");
+    if (oldCatBar) oldCatBar.remove();
+
     if (S.shelfTab === "theaters") {
       const sessions = Array.isArray(live.sessions) ? live.sessions : [];
+      const sessCfg = _getAssetViewCfg("sessions");
+      const customSessGroups = sessCfg.groups;
+      const thBar = h("div", { id: "shelfCatBar", cls: "shelf-cat-bar" },
+        h("button", {
+          cls: "shelf-cat-pill" + (S.shelfCat === "all" || !String(S.shelfCat || "").startsWith("cg_") ? " active" : ""),
+          type: "button",
+          on: { click: () => { S.shelfCat = "all"; renderShelf(); } },
+        }, "全部"),
+        customSessGroups.map((g) => h("button", {
+          cls: "shelf-cat-pill" + (S.shelfCat === g.id ? " active" : ""),
+          type: "button",
+          on: { click: () => { S.shelfCat = g.id; renderShelf(); } },
+        }, (g.icon || "📁") + " " + g.label)),
+        h("button", {
+          cls: "shelf-cat-pill shelf-cat-manage-btn",
+          type: "button",
+          on: { click: () => openGroupsSheet("sessions") },
+        }, "🗂️ 分组")
+      );
+      if (sessions.length) grid.parentNode.insertBefore(thBar, grid);
       if (!sessions.length) {
         grid.classList.add("hidden"); empty.classList.remove("hidden");
         empty.append(
@@ -352,7 +599,7 @@
       }
       grid.classList.remove("hidden");
       empty.classList.add("hidden");
-      sessions.forEach((sess) => {
+      const _makeSessCard = (sess) => {
         const cleanTitle = String(sess.display_title || sess.char_label || sess.id).replace(/^📜\s*/, "");
         const cover = h("div", { cls: "book-cover" });
         if (sess.avatar) {
@@ -364,19 +611,82 @@
           cover.append(makeTypoCover(cleanTitle, "互动剧场", "第 " + (sess.floor || 0) + " 楼", sess.id));
         }
         cover.append(h("span", { cls: "book-badge" }, "F" + (sess.floor || 0)));
-        grid.append(h("button", { cls: "book-card", type: "button", data: { action: "open-session", sessionId: sess.id } },
+        return h("button", { cls: "book-card", type: "button", data: { action: "open-session", sessionId: sess.id } },
           cover,
           h("div", { cls: "book-meta" },
             h("div", { cls: "book-title" }, cleanTitle),
             h("div", { cls: "book-sub" }, sess.act_title || ("当前第 " + (sess.floor || 0) + " 楼")),
             h("div", { cls: "book-time" }, formatRelTime(sess.updated_at) || "点击继续游玩")
           )
-        ));
-      });
+        );
+      };
+      const activeCustomSess = String(S.shelfCat || "").startsWith("cg_") && customSessGroups.some((g) => g.id === S.shelfCat) ? S.shelfCat : "";
+      const filteredSessions = activeCustomSess
+        ? sessions.filter((x) => sessCfg.assignments[x.id] === activeCustomSess)
+        : sessions;
+      if (sessions.length >= 4 || customSessGroups.length > 0) {
+        const gMap = new Map();
+        filteredSessions.forEach((sess) => {
+          const assignedGid = sessCfg.assignments[sess.id] || "";
+          const cg = customSessGroups.find((g) => g.id === assignedGid);
+          let key, label, order;
+          if (cg) {
+            key = cg.id; label = (cg.icon || "📁") + " " + cg.label; order = 0;
+          } else if (sess.scenario_id) {
+            key = "scenario"; label = "📜 剧本存档"; order = 10;
+          } else {
+            key = "free"; label = "🎭 自由角色存档"; order = 20;
+          }
+          if (!gMap.has(key)) gMap.set(key, { key, label, order, items: [] });
+          gMap.get(key).items.push(sess);
+        });
+        const groups = Array.from(gMap.values()).sort((a, b) => a.order - b.order);
+        if (!groups.length) {
+          grid.append(h("div", { cls: "entity-sub", style: { gridColumn: "1 / -1", textAlign: "center", padding: "18px 0" } }, "该分组下暂无存档"));
+        }
+        groups.forEach((g) => {
+          const isCol = Boolean(S.theaterCollapsed[g.key]);
+          grid.append(h("button", {
+            cls: "shelf-group-head",
+            type: "button",
+            on: { click: () => { S.theaterCollapsed[g.key] = !isCol; renderShelf(); } },
+          }, (isCol ? "▶ " : "▼ ") + g.label + " (" + g.items.length + ")"));
+          if (!isCol) g.items.forEach((sess) => grid.append(_makeSessCard(sess)));
+        });
+      } else {
+        filteredSessions.forEach((sess) => grid.append(_makeSessCard(sess)));
+      }
       return;
     }
 
     const novels = Array.isArray(live.novels) ? live.novels : [];
+    const novelCfg = _getAssetViewCfg("novels");
+    const catDefs = [
+      { id: "all", label: "全部" },
+      { id: "story", label: "✍️ 跑团作品" },
+      { id: "local", label: "📚 本地小说" },
+      { id: "online", label: "🌐 在线书源" },
+    ].concat(novelCfg.groups.map((g) => ({ id: g.id, label: (g.icon || "📁") + " " + g.label })));
+    const catBar = h("div", { id: "shelfCatBar", cls: "shelf-cat-bar" },
+      catDefs.map((cd) => h("button", {
+        cls: "shelf-cat-pill" + (S.shelfCat === cd.id ? " active" : ""),
+        type: "button",
+        on: {
+          click: () => {
+            S.shelfCat = cd.id;
+            catBar.querySelectorAll(".shelf-cat-pill:not(.shelf-cat-manage-btn)").forEach((b, i) => b.classList.toggle("active", catDefs[i] && catDefs[i].id === S.shelfCat));
+            _applyShelfCatFilter();
+          },
+        },
+      }, cd.label)),
+      h("button", {
+        cls: "shelf-cat-pill shelf-cat-manage-btn",
+        type: "button",
+        on: { click: () => openGroupsSheet("novels") },
+      }, "🗂️ 分组")
+    );
+    grid.parentNode.insertBefore(catBar, grid);
+
     if (!novels.length) {
       grid.classList.add("hidden"); empty.classList.remove("hidden");
       empty.append(
@@ -393,6 +703,7 @@
     empty.classList.add("hidden");
     novels.forEach((nv) => {
       const nid = nv.id || nv.novel_id;
+      const isStory = nv.source_format === "tavern_story";
       const prog = S.progressMap[nid];
       const meta = S.metaMap[nid] || {};
       const dispTitle = getNovelDisplayTitle(nid, nv.title || nid);
@@ -402,10 +713,10 @@
       if (meta.cover_url) {
         cover.append(h("img", {
           src: meta.cover_url, alt: dispTitle, loading: "lazy",
-          on: { error: () => { clearEl(cover); cover.append(makeTypoCover(dispTitle, "本地书库", "共 " + totalCh + " 章", nid), lastCh > 0 ? h("span", { cls: "book-badge" }, "第 " + lastCh + " 章") : null); } },
+          on: { error: () => { clearEl(cover); cover.append(makeTypoCover(dispTitle, isStory ? "跑团作品" : "本地书库", "共 " + totalCh + " 章", nid), lastCh > 0 ? h("span", { cls: "book-badge" }, "第 " + lastCh + " 章") : null); } },
         }));
       } else {
-        cover.append(makeTypoCover(dispTitle, "本地书库", "共 " + totalCh + " 章", nid));
+        cover.append(makeTypoCover(dispTitle, isStory ? "跑团作品" : "本地书库", "共 " + totalCh + " 章", nid));
       }
       if (lastCh > 0) cover.append(h("span", { cls: "book-badge" }, "第 " + lastCh + " 章"));
       const cardBtn = h("button", { cls: "book-card", type: "button", data: { action: "open-novel", novelId: nid } },
@@ -417,8 +728,10 @@
         )
       );
       const moreBtn = h("button", { cls: "book-more-btn", type: "button", title: "管理书籍（封面/重命名/删除）", "aria-label": "管理书籍", data: { action: "manage-novel", novelId: nid } }, "⋯");
-      grid.append(h("div", { cls: "book-card-wrap" }, cardBtn, moreBtn));
+      grid.append(h("div", { cls: "book-card-wrap", data: { shelfCat: isStory ? "story" : "local", bookKey: nid } }, cardBtn, moreBtn));
     });
+    _applyShelfCatFilter();
+    setTimeout(_applyShelfCatFilter, 250);
   }
 
   async function handleImportNovelFile(file) {
@@ -639,8 +952,26 @@
           catch (e) { showToast("删除失败：" + e.message, 3500); }
         } },
       }, "🗑️ 删除小说（与小说工坊同步）");
+      const novelCfg = _getAssetViewCfg("novels");
+      const curGid = novelCfg.groups.some((g) => g.id === novelCfg.assignments[novelId]) ? novelCfg.assignments[novelId] : "";
+      const grpSel = h("select", {
+        cls: "field-input",
+        on: {
+          change: async () => {
+            try {
+              await _mutateAssetGroups("assign_items", { view_id: "novels", item_ids: [novelId], group_id: grpSel.value || "" });
+              if (S.view === "shelf") { renderShelf(); if (window.ReaderLegado && typeof window.ReaderLegado.injectOnlineBooks === "function") window.ReaderLegado.injectOnlineBooks(false); }
+              showToast(grpSel.value ? "已移入自定义分组" : "已恢复默认分类");
+            } catch (e) { showToast("移动失败：" + e.message, 3200); }
+          },
+        },
+      },
+      h("option", { value: "", selected: !curGid }, "跟随默认分类"),
+      novelCfg.groups.map((g) => h("option", { value: g.id, selected: curGid === g.id }, (g.icon || "📁") + " " + g.label)));
+      const newGrpBtn = h("button", { cls: "pill-opt", type: "button", on: { click: () => openGroupsSheet("novels") } }, "🗂️ 管理分组");
       body.append(
         h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "极简书库封面（不影响完整版小说工坊）"), h("div", { cls: "cover-preview-row" }, thumb, h("div", { cls: "pill-group" }, searchBtn, upBtn, clrBtn))),
+        h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "自定义书架分组（与 PC 同步）"), h("div", { cls: "rg-inline-row" }, grpSel, newGrpBtn)),
         h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "极简书库重命名（留空恢复原著名：" + origTitle + "）"), nameInp, saveNameBtn),
         h("div", { cls: "set-row" }, h("div", { cls: "entity-sub" }, "说明：封面与重命名仅作用于极简阅读前端；新增与删除与小说工坊实时同步。"), delBtn)
       );
@@ -987,12 +1318,34 @@
     return (hit && hit.name) || "";
   }
 
+  function getCurrentLocalBookContext() {
+    if (S.view !== "novel" || !S.novel || !S.novel.novel_id) return null;
+    const nid = String(S.novel.novel_id);
+    const chIdx = Math.max(0, Number(S.novel.index || 1) - 1);
+    return {
+      book_id: "local:" + nid,
+      local_novel_id: nid,
+      book_name: getNovelDisplayTitle(nid, S.novel.title),
+      origin: "local",
+      chapter_index: chIdx,
+      chapter_title: String(S.novel.chapter_title || ("第 " + (S.novel.index || 1) + " 章")),
+      total_chapters: Math.max(1, Number(S.novel.total_chapters || 1)),
+    };
+  }
+
+  window.ReaderLocalBridge = {
+    isActive: () => S.view === "novel" && Boolean(S.novel && S.novel.novel_id),
+    getContext: getCurrentLocalBookContext,
+  };
+
   function openIsekaiSheet() {
     if (!S.novel) return;
     if (window.ReaderToolsUI && typeof window.ReaderToolsUI.openTransmigrateSetupSheet === "function") {
+      const localCtx = getCurrentLocalBookContext();
       window.ReaderToolsUI.openTransmigrateSetupSheet({
-        chapterIndex: Math.max(0, Number(S.novel.index || 1) - 1),
-        chapterTitle: S.novel.chapter_title || ("第 " + S.novel.index + " 章"),
+        bookContext: localCtx,
+        chapterIndex: localCtx ? localCtx.chapter_index : Math.max(0, Number(S.novel.index || 1) - 1),
+        chapterTitle: localCtx ? localCtx.chapter_title : (S.novel.chapter_title || ("第 " + S.novel.index + " 章")),
       });
       return;
     }
@@ -1683,6 +2036,16 @@
     };
     try { await Promise.all([refreshLiveState(), refreshProgressMap(), refreshMetaMap()]); renderShelf(); }
     catch (err) { showToast("初始化失败：" + err.message, 4000); renderShelf(); }
+    try {
+      const qs = new URLSearchParams(window.location.search || "");
+      const initNovel = String(qs.get("novel") || "").trim();
+      if (initNovel) {
+        const prog = S.progressMap && S.progressMap[initNovel];
+        const startIdx = prog && Number(prog.chapter_index) > 0 ? Number(prog.chapter_index) : 1;
+        await openNovel(initNovel, startIdx, "saved");
+        return;
+      }
+    } catch (_) {}
     try { if (!localStorage.getItem(GUIDE_KEY)) openGuideSheet(); } catch (_) {}
   }
 

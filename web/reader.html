@@ -22,11 +22,8 @@
         if (t && t !== "midnight") document.documentElement.dataset.theme = t;
         var bgMap = { midnight: ["#0c0e17", false], dusk: ["#1c1f2b", false], parchment: ["#f3ede0", true], daylight: ["#f2f5fb", true], matcha: ["#e8f0e7", true] };
         var barInfo = bgMap[t || "midnight"] || bgMap.midnight;
-        var tcMeta = document.getElementById("themeColorMeta");
-        if (tcMeta) tcMeta.setAttribute("content", barInfo[0]);
-        if (window.AgyAndroid && typeof window.AgyAndroid.setSystemBarStyle === "function") {
-          window.AgyAndroid.setSystemBarStyle(barInfo[0], barInfo[1]);
-        }
+        var dim = 0;
+        var eyeCareOn = false;
         var raw = readPref("agy_reader_prefs_v1");
         if (raw) {
           var p = JSON.parse(raw);
@@ -42,17 +39,37 @@
           if (p && (p.fontFamily === "serif" || p.fontFamily === "kaiti")) root.dataset.readerFont = p.fontFamily;
           if (p && p.moyu) root.dataset.moyu = "1";
           var br = p && Number.isFinite(Number(p.brightness)) ? Math.min(100, Math.max(35, Number(p.brightness))) : 100;
-          var dim = (100 - br) / 100;
+          dim = (100 - br) / 100;
           if (p && p.eyeCare) {
+            eyeCareOn = true;
             root.dataset.eyeCare = "1";
             dim = Math.min(0.75, dim + 0.16);
           }
           root.style.setProperty("--reader-dim-opacity", dim.toFixed(3));
         }
+        var effHex = barInfo[0];
+        var effLight = barInfo[1];
+        var hm = /^#([0-9a-f]{6})$/i.exec(effHex);
+        if (hm) {
+          var hv = parseInt(hm[1], 16);
+          var r0 = (hv >> 16) & 255, g0 = (hv >> 8) & 255, b0 = hv & 255;
+          var ovR = eyeCareOn ? 24 : 0, ovG = eyeCareOn ? 16 : 0, ovB = eyeCareOn ? 6 : 0;
+          var rr = Math.min(255, Math.max(0, Math.round(r0 * (1 - dim) + ovR * dim)));
+          var gg = Math.min(255, Math.max(0, Math.round(g0 * (1 - dim) + ovG * dim)));
+          var bb = Math.min(255, Math.max(0, Math.round(b0 * (1 - dim) + ovB * dim)));
+          var hx = function (c) { var s = c.toString(16); return s.length < 2 ? "0" + s : s; };
+          effHex = "#" + hx(rr) + hx(gg) + hx(bb);
+          effLight = (0.299 * rr + 0.587 * gg + 0.114 * bb) >= 150;
+        }
+        var tcMeta = document.getElementById("themeColorMeta");
+        if (tcMeta) tcMeta.setAttribute("content", effHex);
+        if (window.AgyAndroid && typeof window.AgyAndroid.setSystemBarStyle === "function") {
+          window.AgyAndroid.setSystemBarStyle(effHex, effLight);
+        }
       } catch (_) {}
     })();
   </script>
-  <link rel="stylesheet" href="/reader.css?v=11" />
+  <link rel="stylesheet" href="/reader.css?v=16" />
   <link rel="stylesheet" href="/reader_legado.css?v=7" />
 </head>
 <body>
@@ -168,12 +185,12 @@
   <!-- Toast -->
   <div id="readerToast" class="reader-toast hidden" role="status" aria-live="polite"></div>
 
-  <script src="/reader_pager.js?v=3"></script>
+  <script src="/reader_pager.js?v=4"></script>
   <script src="/reader_tts.js?v=6"></script>
   <script src="/reader_api.js?v=5"></script>
   <script src="/task_resume.js?v=1"></script>
-  <script src="/reader_tools_ui.js?v=10"></script>
-  <script src="/reader.js?v=18"></script>
-  <script src="/reader_legado.js?v=21"></script>
+  <script src="/reader_tools_ui.js?v=12"></script>
+  <script src="/reader.js?v=25"></script>
+  <script src="/reader_legado.js?v=22"></script>
 </body>
 </html>

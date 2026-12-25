@@ -500,10 +500,14 @@
           "aria-label": "管理网文书籍",
           data: { legadoAction: "manage-online-book", bookId: bk.book_id },
         }, "⋯");
-        grid.append(h("div", { cls: "book-card-wrap legado-online-book-wrap" }, cardBtn, moreBtn));
+        grid.append(h("div", { cls: "book-card-wrap legado-online-book-wrap", data: { bookKey: "online:" + bk.book_id, shelfCat: "online" } }, cardBtn, moreBtn));
       });
+      if (window.__AGY_READER_GROUPS && typeof window.__AGY_READER_GROUPS.applyShelfFilter === "function") {
+        window.__AGY_READER_GROUPS.applyShelfFilter();
+      }
     } finally {
       L.injectingShelf = false;
+      window.__AGY_LEGADO_GET_SHELF_BOOKS = () => (Array.isArray(L.shelfBooks) ? L.shelfBooks.slice() : []);
       if (L.shelfObserver) {
         L.shelfObserver.takeRecords();
         observeShelfContainers();
@@ -689,6 +693,26 @@
         },
       }, "保存设置");
 
+      const rg = window.__AGY_READER_GROUPS;
+      const customGroups = rg ? rg.getGroups("novels") : [];
+      const curCustomGid = rg ? rg.getAssignment("novels", "online:" + bk.book_id) : "";
+      const customGrpSel = rg ? h("select", {
+        cls: "field-input",
+        on: {
+          change: async () => {
+            try {
+              await rg.mutate("assign_items", { view_id: "novels", item_ids: ["online:" + bk.book_id], group_id: customGrpSel.value || "" });
+              rg.applyShelfFilter();
+              showToast(customGrpSel.value ? "已移入自定义书架分组" : "已恢复默认分类");
+            } catch (err) {
+              showToast("移动失败：" + err.message, 3200);
+            }
+          },
+        },
+      },
+      h("option", { value: "", selected: !curCustomGid }, "默认（在线书源）"),
+      customGroups.map((g) => h("option", { value: g.id, selected: curCustomGid === g.id }, (g.icon || "📁") + " " + g.label))) : null;
+
       body.append(
         fileInp,
         h("div", { cls: "entity-item" },
@@ -699,6 +723,9 @@
           h("div", { cls: "set-label" }, "自定义书籍封面（支持本地上传或搜图）"),
           h("div", { cls: "cover-preview-row" }, thumb, h("div", { cls: "pill-group" }, searchCoverBtn, uploadCoverBtn, clearCoverBtn))
         ),
+        customGrpSel ? h("div", { cls: "legado-card-box" },
+          h("label", { cls: "field-label" }, "统一书架自定义分组（与本地书/PC同步）", customGrpSel)
+        ) : null,
         h("div", { cls: "legado-card-box" },
           h("label", { cls: "field-label" }, "书架分组", grpInput),
           h("label", { cls: "legado-switch-row" }, h("span", null, "📌 置顶本书"), pinChk),

@@ -257,6 +257,9 @@ function renderAll(opts = {}) {
     if (typeof startBgGenerationSyncPoll === "function") startBgGenerationSyncPoll();
   }
 
+  if (window.AssetGroups && DATA && DATA.asset_groups) {
+    window.AssetGroups.syncFromData(DATA.asset_groups);
+  }
   const modeOn = activeSess ? Boolean(activeSess.tavern_mode) : Boolean(DATA.config.tavern_mode);
   const sw = document.getElementById("modeSwitch");
   sw.classList.toggle("on", modeOn);
@@ -271,13 +274,14 @@ function renderAll(opts = {}) {
       : "未开启 · 日常猫猫模式";
   }
 
-  // Left session list
+  // Left session list (grouped cleanly when >= 4 saves)
   const sl = document.getElementById("sessionList");
   const activeId = DATA.config.active_session;
-  if (!DATA.sessions.length) {
+  const sessions = DATA.sessions || [];
+  if (!sessions.length) {
     sl.innerHTML = `<div style="font-size:12px;color:var(--text-muted);padding:6px;">暂无存档，去「角色卡库」开一局吧～</div>`;
   } else {
-    sl.innerHTML = DATA.sessions.map(s => `
+    const _renderSessionRows = (arr) => arr.map(s => `
       <div class="session-item ${s.id === activeId ? "active" : ""}" onclick="resumeSession('${escJs(s.id)}')">
         <div style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
           <div style="font-weight:600;overflow:hidden;text-overflow:ellipsis;">${esc(s.display_title || s.character_id)}</div>
@@ -286,6 +290,39 @@ function renderAll(opts = {}) {
         <button class="btn sm danger" title="删除会话" onclick="event.stopPropagation();deleteSession('${escJs(s.id)}')">✕</button>
       </div>
     `).join("");
+    const hasCustomSess = window.AssetGroups && window.AssetGroups.hasCustomConfig("sessions");
+    if ((sessions.length >= 4 || hasCustomSess) && window.AssetGroups) {
+      const scById = Object.fromEntries((DATA.scenarios || []).map(sc => [sc.id, sc]));
+      sl.innerHTML = window.AssetGroups.renderGroupedView({
+        viewId: "sessions",
+        viewTitle: "剧场存档",
+        items: sessions,
+        compact: true,
+        showToolbar: sessions.length >= 4 || hasCustomSess,
+        searchPlaceholder: "搜存档…",
+        getItemId: s => s.id,
+        getItemLabel: s => s.display_title || s.character_id || s.id,
+        getSearchText: s => `${s.display_title || ""} ${s.character_id || ""} ${s.scenario_id || ""} ${s.active_branch || ""}`,
+        getGroup: s => {
+          const sc = s.scenario_id ? scById[s.scenario_id] : null;
+          if (sc && sc.direct_read_mode) {
+            return { key: "direct_read", label: "小说直读存档", icon: "⚡", order: 15, priority: s.id === activeId };
+          }
+          if (sc) {
+            const wg = window.AssetGroups.normalizeWorldGroup(sc.world || sc.name || "剧本存档");
+            return { ...wg, priority: s.id === activeId };
+          }
+          return { key: "free_chat", label: "自由角色对话", icon: "🎭", order: 40, priority: s.id === activeId };
+        },
+        renderItems: _renderSessionRows,
+        onRerender: () => renderAll(),
+      });
+    } else {
+      const mgrQuick = window.AssetGroups
+        ? `<div style="display:flex;justify-content:flex-end;margin-bottom:4px;"><button type="button" class="ag-manage-btn" style="height:24px;font-size:10.5px;padding:0 7px;" onclick="AssetGroups.openManager('sessions', { viewTitle: '剧场存档', items: (DATA.sessions||[]).map(s=>({ id: s.id, label: s.display_title||s.character_id||s.id, autoLabel: s.scenario_id?'剧本存档':'自由角色对话' })), onRerender: ()=>renderAll() })">🗂️ 分类</button></div>`
+        : "";
+      sl.innerHTML = mgrQuick + _renderSessionRows(sessions);
+    }
   }
 
   // Toggle right inspector only on stage with active session
@@ -382,7 +419,7 @@ function renderTopbar() {
           })()}
           <button class="btn sm" title="管理全局与本世界长期导演准则" onclick="switchTab('directives')">📌 规则(${sess.active_directive_count ?? 0})</button>
           <button class="btn sm" title="切换剧场正文阅读字号（紧凑 / 标准 / 大号 / 超大）" onclick="if(typeof cycleReadingFontSize==='function') cycleReadingFontSize()">🅰️ 字号</button>
-          <button class="btn sm" title="将当前分支导出为离线精装 HTML 电子书或 Markdown 书稿" onclick="openBookExportModal()">📖 导出书</button>
+          <button class="btn sm" title="将当前分支送进极简书架（听书/阅读）或导出 EPUB / HTML / Markdown 电子书" onclick="openBookExportModal()">📖 导出书</button>
         </div>
       </div>
     `;
@@ -1114,6 +1151,10 @@ function renderStage(opts = {}) {
   const prevTop = body ? body.scrollTop : 0;
   const sess = DATA.active_session;
   if (!sess) {
+    if (typeof renderOnboardingStarterCard === "function") {
+      body.innerHTML = renderOnboardingStarterCard();
+      return;
+    }
     body.innerHTML = `
       <div class="empty-state">
         <h2>还没有正在进行的剧场喔～</h2>
@@ -2567,15 +2608,40 @@ function renderNovels() {
         <div id="nvDistillBox" style="display:none;padding:9px 11px;border-radius:9px;background:rgba(90,210,157,0.10);border:1px solid rgba(90,210,157,0.4);font-size:12px;"></div>
       </div>
 
-      <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">
-        ${novels.map(n => `
+      ${(() => {
+        const renderNovelChips = (arr) => `<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center;">${arr.map(n => `
           <div class="codex-subtab ${n.id === cur.id ? "active" : ""}" style="display:inline-flex;align-items:center;gap:8px;" onclick="SELECTED_NOVEL_ID='${escJs(n.id)}';NOVEL_CHAPTER_PAGE=1;renderNovels()">
-            <span>📖 ${esc(n.title)}</span>
+            <span>${n.source_format === "tavern_story" ? "✍️" : "📖"} ${esc(n.title)}</span>
             <span class="tag">${n.chapter_count}章 · ${(n.total_chars / 10000).toFixed(1)}万字</span>
             <button class="btn sm danger" style="padding:1px 5px;" title="删除小说切片" onclick="event.stopPropagation();deleteNovel('${escJs(n.id)}')">✕</button>
           </div>
-        `).join("")}
-      </div>
+        `).join("")}</div>`;
+        if (window.AssetGroups && novels.length >= 1) {
+          return window.AssetGroups.renderGroupedView({
+            viewId: "novels",
+            viewTitle: "小说书库",
+            items: novels,
+            getItemId: n => n.id,
+            getItemLabel: n => n.title || n.id,
+            searchPlaceholder: "搜书名、格式…",
+            getSearchText: n => `${n.title || ""} ${n.id || ""} ${n.source_format || ""}`,
+            getGroup: n => {
+              const isCur = n.id === cur.id;
+              if (n.source_format === "tavern_story") {
+                return { key: "tavern_story", label: "我的跑团作品", icon: "✍️", order: 5, priority: isCur };
+              }
+              const hasDistill = (n.distilled_ranges || []).length > 0 || Boolean(n.targets && (n.targets.scenario_id || n.targets.lorebook_id));
+              if (hasDistill) {
+                return { key: "distilled", label: "已蒸馏 / 直读原著", icon: "✅", order: 10, priority: isCur };
+              }
+              return { key: "raw_local", label: "待处理本地小说", icon: "📚", order: 20, priority: isCur };
+            },
+            renderItems: renderNovelChips,
+            onRerender: () => renderNovels(),
+          });
+        }
+        return renderNovelChips(novels);
+      })()}
 
       <div class="codex-grid novel-workshop-grid">
         <div class="codex-card">
@@ -2737,8 +2803,8 @@ function renderScenarios() {
         <button class="btn sm primary" style="flex-shrink:0;" onclick="switchTab('novels')">🚀 从小说秒开极速直读</button>
       </div>
     </div>
-    <div class="card-grid">
-      ${scenarios.map(sc => {
+    ${(() => {
+      const renderScenarioCards = (arr) => `<div class="card-grid">${arr.map(sc => {
         const acts = sc.acts || [];
         const cat = sc.category || "自定义";
         const actOpts = acts.map(a => `<option value="${esc(a.id)}">${esc(a.title)}</option>`).join("");
@@ -2790,8 +2856,28 @@ function renderScenarios() {
             </div>
           </div>
         `;
-      }).join("")}
-    </div>
+      }).join("")}</div>`;
+      if (window.AssetGroups) {
+        return window.AssetGroups.renderGroupedView({
+          viewId: "scenarios",
+          viewTitle: "剧本库",
+          items: scenarios,
+          getItemId: sc => sc.id,
+          getItemLabel: sc => sc.name || sc.id,
+          searchPlaceholder: "搜剧本名、世界观、简介…",
+          getSearchText: sc => `${sc.name || ""} ${sc.world || ""} ${sc.category || ""} ${sc.summary || sc.description || ""} ${charMap[sc.recommended_char] || ""}`,
+          getGroup: sc => {
+            if (sc.direct_read_mode || sc.source_novel_id || sc.source_novel) {
+              return { key: "direct_read", label: "极速直读 / 穿书剧本", icon: "⚡", order: 2 };
+            }
+            return window.AssetGroups.normalizeWorldGroup(sc.world || sc.category || "通用剧本");
+          },
+          renderItems: renderScenarioCards,
+          onRerender: () => renderScenarios(),
+        });
+      }
+      return renderScenarioCards(scenarios);
+    })()}
   `;
 }
 
@@ -2893,8 +2979,8 @@ function renderCharacters() {
         <button class="btn sm primary" onclick="if(typeof openCharEditorModal==='function') openCharEditorModal(null)">➕ 新建角色卡</button>
       </div>
     </div>
-    <div class="card-grid">
-      ${chars.map(c => {
+    ${(() => {
+      const renderCharCards = (arr) => `<div class="card-grid">${arr.map(c => {
         const isWorldCard = (c.tags || []).includes("世界卡");
         const av = c.avatar
           ? `<img class="avatar" style="width:52px;height:52px;border-radius:12px;cursor:pointer;" title="点击上传或 AI 生成头像" onclick="openAvatarStudio('character','${escJs(c.id)}','${escJs(c.name)}','${escJs(c.avatar)}')" src="${esc(c.avatar)}" />`
@@ -2937,8 +3023,34 @@ function renderCharacters() {
             </div>
           </div>
         `;
-      }).join("")}
-    </div>
+      }).join("")}</div>`;
+      if (window.AssetGroups) {
+        const linkMaps = window.AssetGroups.buildScenarioLinkMaps(DATA);
+        return window.AssetGroups.renderGroupedView({
+          viewId: "characters",
+          viewTitle: "角色卡库",
+          items: chars,
+          getItemId: c => c.id,
+          getItemLabel: c => c.name || c.id,
+          searchPlaceholder: "搜角色名、人设、标签…",
+          getSearchText: c => `${c.name || ""} ${c.personality || ""} ${c.description || ""} ${(c.tags || []).join(" ")}`,
+          getGroup: c => {
+            if ((c.tags || []).includes("世界卡")) {
+              return { key: "world_cards", label: "世界卡（多角色群像）", icon: "🌍", order: 0, priority: true };
+            }
+            if (linkMaps.charToWorld[c.id]) return linkMaps.charToWorld[c.id];
+            const firstTag = (c.tags || []).find(t => t && t !== "角色" && t !== "原创");
+            if (c.world || firstTag) {
+              return window.AssetGroups.normalizeWorldGroup(c.world || firstTag);
+            }
+            return { key: "standalone", label: "独立角色卡", icon: "🎭", order: 50 };
+          },
+          renderItems: renderCharCards,
+          onRerender: () => renderCharacters(),
+        });
+      }
+      return renderCharCards(chars);
+    })()}
   `;
 }
 
@@ -3053,13 +3165,23 @@ function renderSettings() {
       ${typeof renderTimeSenseSettingsCard === "function" ? renderTimeSenseSettingsCard() : ""}
       ${typeof renderUpdaterSettingsCard === "function" ? renderUpdaterSettingsCard() : ""}
       ${typeof renderBackupSettingsCard === "function" ? renderBackupSettingsCard() : ""}
+      <div class="panel-box" style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
+        <div>
+          <strong style="font-size:13.5px;">🌱 新手引导与界面导览</strong>
+          <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">随时重看 30 秒极速开局向导，或走一遍原版 5 步界面高亮导览。</div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button class="btn sm" type="button" onclick="if(typeof startOnboardingTour==='function') startOnboardingTour({force:true,mode:'wizard',step:0})">❓ 30 秒极速开局</button>
+          <button class="btn sm" type="button" onclick="if(typeof startOnboardingTour==='function') startOnboardingTour({force:true,mode:'spotlight',step:0})">🧭 5 步界面导览</button>
+        </div>
+      </div>
       <div>
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
           <h3 style="font-size:14px;">👤 玩家人设卡库（可拥有多张人设卡，各自绑定不同世界书与预设）</h3>
           <button class="btn sm primary" onclick="openPersonaModal(null)">＋ 新建人设卡</button>
         </div>
-        <div class="card-grid">
-          ${personas.map(p => {
+        ${(() => {
+          const renderPersonaCards = (arr) => `<div class="card-grid">${arr.map(p => {
             const isActive = p.id === activePid;
             const boundBooks = (p.default_lorebooks || []).map(bid => `<span class="tag accent">📖 ${esc(bookNameMap[bid] || bid)}</span>`).join("");
             const boundPreset = p.default_preset ? `<span class="tag gold">✍️ ${esc(presetNameMap[p.default_preset] || p.default_preset)}</span>` : "";
@@ -3090,8 +3212,26 @@ function renderSettings() {
                 </div>
               </div>
             `;
-          }).join("")}
-        </div>
+          }).join("")}</div>`;
+          if (window.AssetGroups) {
+            return window.AssetGroups.renderGroupedView({
+              viewId: "personas",
+              viewTitle: "玩家人设卡",
+              items: personas,
+              getItemId: p => p.id,
+              getItemLabel: p => p.name || p.id,
+              searchPlaceholder: "搜人设名、世界观…",
+              getSearchText: p => `${p.name || ""} ${p.world || ""} ${p.description || ""} ${p.id || ""}`,
+              getGroup: p => ({
+                ...window.AssetGroups.normalizeWorldGroup(p.world || "通用世界观"),
+                priority: p.id === activePid,
+              }),
+              renderItems: renderPersonaCards,
+              onRerender: () => renderSettings(),
+            });
+          }
+          return renderPersonaCards(personas);
+        })()}
       </div>
 
       <div class="panel-box">
@@ -3117,19 +3257,39 @@ function renderSettings() {
             <button class="btn sm primary" onclick="openPresetModal(null)">＋ 新建自定义文风</button>
           </div>
         </div>
-        ${(DATA.presets || []).map(p => `
-          <div style="padding:10px 0;border-bottom:1px dashed var(--border);display:flex;justify-content:space-between;align-items:flex-start;gap:12px;">
-            <div style="min-width:0;flex:1;">
-              <div><strong>${esc(p.name)}</strong> <span class="tag">${esc(p.id)}</span> ${p.custom ? `<span class="tag green">自定义</span>` : ""}</div>
-              ${p.system_instructions ? `<div style="font-size:11.5px;color:var(--text-body);margin-top:4px;white-space:pre-wrap;">${esc(p.system_instructions)}</div>` : ""}
-              ${p.style_guidelines ? `<div style="font-size:12px;color:var(--text-muted);margin-top:3px;white-space:pre-wrap;">${esc(p.style_guidelines)}</div>` : ""}
+        ${(() => {
+          const presets = DATA.presets || [];
+          const renderPresetRows = (arr) => arr.map(p => `
+            <div style="padding:10px 0;border-bottom:1px dashed var(--border);display:flex;justify-content:space-between;align-items:flex-start;gap:12px;">
+              <div style="min-width:0;flex:1;">
+                <div><strong>${esc(p.name)}</strong> <span class="tag">${esc(p.id)}</span> ${p.custom ? `<span class="tag green">自定义</span>` : ""}</div>
+                ${p.system_instructions ? `<div style="font-size:11.5px;color:var(--text-body);margin-top:4px;white-space:pre-wrap;">${esc(p.system_instructions)}</div>` : ""}
+                ${p.style_guidelines ? `<div style="font-size:12px;color:var(--text-muted);margin-top:3px;white-space:pre-wrap;">${esc(p.style_guidelines)}</div>` : ""}
+              </div>
+              <div style="display:flex;gap:6px;flex-shrink:0;">
+                <button class="btn sm" onclick="openPresetModal('${escJs(p.id)}')">✏️ 编辑</button>
+                ${presets.length > 1 ? `<button class="btn sm danger" onclick="deletePresetItem('${escJs(p.id)}','${escJs(p.name)}')">✕</button>` : ""}
+              </div>
             </div>
-            <div style="display:flex;gap:6px;flex-shrink:0;">
-              <button class="btn sm" onclick="openPresetModal('${escJs(p.id)}')">✏️ 编辑</button>
-              ${(DATA.presets || []).length > 1 ? `<button class="btn sm danger" onclick="deletePresetItem('${escJs(p.id)}','${escJs(p.name)}')">✕</button>` : ""}
-            </div>
-          </div>
-        `).join("")}
+          `).join("");
+          if (window.AssetGroups && presets.length >= 1) {
+            return window.AssetGroups.renderGroupedView({
+              viewId: "presets",
+              viewTitle: "文风预设",
+              items: presets,
+              getItemId: p => p.id,
+              getItemLabel: p => p.name || p.id,
+              searchPlaceholder: "搜文风预设名…",
+              getSearchText: p => `${p.name || ""} ${p.id || ""} ${p.style_guidelines || ""}`,
+              getGroup: p => p.custom
+                ? { key: "custom", label: "自定义与工坊预设", icon: "⭐", order: 0, priority: true }
+                : { key: "builtin", label: "内置文风预设", icon: "📦", order: 10 },
+              renderItems: renderPresetRows,
+              onRerender: () => renderSettings(),
+            });
+          }
+          return renderPresetRows(presets);
+        })()}
       </div>
     </div>
   `;
@@ -3769,7 +3929,25 @@ function renderDirectives() {
           <button class="btn sm" onclick="openDirectiveModal(null, 'global')">＋ 新增全局规则</button>
         </div>
         ${globalList.length
-          ? `<div style="display:flex;flex-direction:column;gap:10px;">${globalList.map(cardHtml).join("")}</div>`
+          ? (window.AssetGroups && globalList.length >= 1
+            ? window.AssetGroups.renderGroupedView({
+                viewId: "directives_global",
+                viewTitle: "全局规则",
+                items: globalList,
+                getItemId: d => d.id,
+                getItemLabel: d => d.title || d.id,
+                searchPlaceholder: "搜全局规则标题、分类、正文…",
+                getSearchText: d => `${d.title || ""} ${d.category || ""} ${d.content || ""}`,
+                getGroup: d => ({
+                  key: "cat_" + String(d.category || "通用"),
+                  label: String(d.category || "通用"),
+                  icon: "🏷️",
+                  order: 10,
+                }),
+                renderItems: arr => `<div style="display:flex;flex-direction:column;gap:10px;">${arr.map(cardHtml).join("")}</div>`,
+                onRerender: () => renderDirectives(),
+              })
+            : `<div style="display:flex;flex-direction:column;gap:10px;">${globalList.map(cardHtml).join("")}</div>`)
           : `<div class="card" style="font-size:12px;color:var(--text-muted);">暂无全局规则，点击右上角新增一条通用文风或视角准则吧～</div>`}
       </div>
 
@@ -3779,7 +3957,29 @@ function renderDirectives() {
           <button class="btn sm primary" onclick="openDirectiveModal(null, 'world')">＋ 新增本世界规则</button>
         </div>
         ${worldList.length
-          ? `<div style="display:flex;flex-direction:column;gap:10px;">${worldList.map(cardHtml).join("")}</div>`
+          ? (window.AssetGroups && worldList.length >= 1
+            ? window.AssetGroups.renderGroupedView({
+                viewId: "directives_world",
+                viewTitle: "本世界专属规则",
+                items: worldList,
+                getItemId: d => d.id,
+                getItemLabel: d => d.title || d.id,
+                searchPlaceholder: "搜专属规则、目标剧本…",
+                getSearchText: d => `${d.title || ""} ${targetLabelMap[d.target] || d.target || ""} ${d.category || ""} ${d.content || ""}`,
+                getGroup: d => {
+                  const isActiveTarget = Boolean(d.target && activeTargets.has(d.target));
+                  return {
+                    key: "tgt_" + String(d.target || "general"),
+                    label: targetLabelMap[d.target] || d.target || "通用专属",
+                    icon: isActiveTarget ? "●" : "📖",
+                    order: isActiveTarget ? 0 : 20,
+                    priority: isActiveTarget,
+                  };
+                },
+                renderItems: arr => `<div style="display:flex;flex-direction:column;gap:10px;">${arr.map(cardHtml).join("")}</div>`,
+                onRerender: () => renderDirectives(),
+              })
+            : `<div style="display:flex;flex-direction:column;gap:10px;">${worldList.map(cardHtml).join("")}</div>`)
           : `<div class="card" style="font-size:12px;color:var(--text-muted);">暂无专属规则，可为当前剧本添加角色防 OOC 或专属系统弹窗规范。</div>`}
       </div>
     </div>

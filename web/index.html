@@ -22,7 +22,7 @@
       }
     } catch (_) {}
   </script>
-  <link rel="stylesheet" href="/styles.css?v=70" />
+  <link rel="stylesheet" href="/styles.css?v=77" />
 </head>
 <body>
   <div id="customBgLayer" class="custom-bg-layer" aria-hidden="true">
@@ -506,8 +506,8 @@
 
   <!-- Hardcover Story Export Modal -->
   <div id="bookExportModal" class="modal-backdrop">
-    <div class="modal" style="max-width:480px;">
-      <h2 style="font-size:16px">📖 导出当前分支故事书稿</h2>
+    <div class="modal" style="max-width:540px;">
+      <h2 style="font-size:16px">📖 生成专属小说 / 导出电子书</h2>
       <div id="bookExportInfo" style="font-size:12.5px;color:var(--text-muted);margin-bottom:8px;"></div>
       <div id="bookExportAgyStatus" style="display:none;font-size:12px;line-height:1.55;padding:9px 11px;border-radius:9px;margin-bottom:10px;background:rgba(155,135,255,0.10);border:1px solid rgba(155,135,255,0.28);color:var(--text);"></div>
       <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:12px;font-size:12.5px;">
@@ -516,22 +516,37 @@
           <span>🌌 自动从 Antigravity 对话日志还原完整长文（兼容反重力极速速记剧本）</span>
         </label>
         <label style="display:flex;align-items:center;gap:7px;cursor:pointer;">
+          <input id="bookStripOocChk" type="checkbox" checked />
+          <span>🧹 自动清理 OOC 调试语与选项尾块（读起来更像正式小说）</span>
+        </label>
+        <label style="display:flex;align-items:center;gap:7px;cursor:pointer;">
           <input id="bookIncludePlayerChk" type="checkbox" checked />
           <span>👤 保留玩家行动 / 选项卡片（取消勾选可导出纯小说正文版）</span>
         </label>
       </div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-        <button class="btn primary" style="padding:14px 10px;display:flex;flex-direction:column;align-items:center;gap:6px;" onclick="downloadSessionBook('html')">
-          <span style="font-size:20px;">📕</span>
-          <strong>精装 HTML 典藏书</strong>
-          <span style="font-size:11px;opacity:0.85;">离线单文件 · 目录 + 双主题</span>
+        <button id="bookPublishShelfBtn" class="btn primary" style="padding:14px 10px;display:flex;flex-direction:column;align-items:center;gap:5px;text-align:center;" onclick="publishSessionToBookshelf()">
+          <span style="font-size:20px;">📚</span>
+          <strong>一键送进极简书架</strong>
+          <span style="font-size:11px;opacity:0.88;">直接进 /m 书架 · 支持听书与横屏双栏</span>
         </button>
-        <button class="btn" style="padding:14px 10px;display:flex;flex-direction:column;align-items:center;gap:6px;" onclick="downloadSessionBook('md')">
-          <span style="font-size:20px;">📝</span>
+        <button class="btn" style="padding:14px 10px;display:flex;flex-direction:column;align-items:center;gap:5px;text-align:center;" onclick="downloadSessionBook('epub')">
+          <span style="font-size:20px;">📘</span>
+          <strong>导出标准 EPUB 电子书</strong>
+          <span style="font-size:11px;color:var(--text-muted);">微信读书 / Kindle / 静读天下通用</span>
+        </button>
+        <button class="btn" style="padding:12px 10px;display:flex;flex-direction:column;align-items:center;gap:5px;text-align:center;" onclick="downloadSessionBook('html')">
+          <span style="font-size:18px;">📕</span>
+          <strong>精装 HTML 典藏书</strong>
+          <span style="font-size:11px;color:var(--text-muted);">离线单文件 · 目录 + 双主题</span>
+        </button>
+        <button class="btn" style="padding:12px 10px;display:flex;flex-direction:column;align-items:center;gap:5px;text-align:center;" onclick="downloadSessionBook('md')">
+          <span style="font-size:18px;">📝</span>
           <strong>纯净 Markdown 书稿</strong>
           <span style="font-size:11px;color:var(--text-muted);">适合归档 / 二次编辑</span>
         </button>
       </div>
+      <div id="bookExportResultBanner" style="display:none;margin-top:12px;padding:11px 12px;border-radius:10px;font-size:12.5px;line-height:1.55;background:rgba(90,210,157,0.11);border:1px solid rgba(90,210,157,0.34);color:var(--text);"></div>
       <div style="display:flex;justify-content:flex-end;margin-top:12px;">
         <button class="btn" onclick="closeModal('bookExportModal')">关闭</button>
       </div>
@@ -863,13 +878,14 @@
   <script src="/theme_ui.js?v=6"></script>
   <script src="/updater_ui.js?v=10"></script>
   <script src="/manage_actions.js?v=1"></script>
-  <script src="/pack_export_ui.js?v=8"></script>
+  <script src="/pack_export_ui.js?v=9"></script>
   <script src="/media_picker_ui.js?v=11"></script>
   <script src="/magius_picker_ui.js?v=6"></script>
-  <script src="/workshop_ui.js?v=9"></script>
+  <script src="/workshop_ui.js?v=10"></script>
   <script src="/avatar_ui.js?v=5"></script>
   <script src="/graph_ui.js?v=10"></script>
-  <script src="/lore_manager_ui.js?v=7"></script>
+  <script src="/asset_groups_ui.js?v=4"></script>
+  <script src="/lore_manager_ui.js?v=9"></script>
   <script src="/scenario_editor_ui.js?v=5"></script>
   <script src="/char_editor_ui.js?v=5"></script>
   <script src="/launch_setup_ui.js?v=1"></script>
@@ -885,9 +901,9 @@
   <script src="/copilot_ui.js?v=16"></script>
   <script src="/mascot_pet_ui.js?v=5"></script>
   <script src="/inspector_custom.js?v=3"></script>
-  <script src="/onboarding.js?v=4"></script>
+  <script src="/onboarding.js?v=6"></script>
   <script src="/codex_template_ui.js?v=1"></script>
-  <script src="/app.js?v=81"></script>
+  <script src="/app.js?v=86"></script>
   <script src="/mobile_nav.js?v=5"></script>
 </body>
 </html>

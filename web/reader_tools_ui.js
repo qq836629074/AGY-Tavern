@@ -129,11 +129,28 @@
 
   /* ── 2. Resolve Active Book Context (Online OR Local Novel) ──────────────── */
 
-  async function resolveCurrentBookContext() {
+  async function resolveCurrentBookContext(preferredCtx) {
+    if (preferredCtx && preferredCtx.book_id) {
+      const bid = String(preferredCtx.book_id);
+      return {
+        book_id: bid,
+        local_novel_id: String(preferredCtx.local_novel_id || (bid.startsWith("local:") ? bid.slice(6) : "")),
+        book_name: String(preferredCtx.book_name || preferredCtx.name || "当前书籍"),
+        origin: String(preferredCtx.origin || (bid.startsWith("local:") ? "local" : "online")),
+        chapter_index: Math.max(0, Number(preferredCtx.chapter_index || 0)),
+        chapter_title: String(preferredCtx.chapter_title || ""),
+        total_chapters: Math.max(1, Number(preferredCtx.total_chapters || 1)),
+      };
+    }
     const br = window.ReaderOnlineBridge;
     if (br && br.isActive && br.isActive() && typeof br.getContext === "function") {
       const ctx = br.getContext();
       if (ctx) return ctx;
+    }
+    const lb = window.ReaderLocalBridge;
+    if (lb && lb.isActive && lb.isActive() && typeof lb.getContext === "function") {
+      const lctx = lb.getContext();
+      if (lctx && lctx.book_id) return lctx;
     }
     const rv = $("readerView");
     if (!rv || rv.classList.contains("hidden")) return null;
@@ -1112,7 +1129,16 @@
 
   async function openTransmigrateSetupSheet(overrideOpts) {
     const ov = overrideOpts || {};
-    const ctx = await resolveCurrentBookContext();
+    const prefCtx = ov.bookContext || (ov.book_id || ov.bookId ? {
+      book_id: ov.book_id || ov.bookId,
+      local_novel_id: ov.local_novel_id || ov.localNovelId || "",
+      book_name: ov.book_name || ov.bookName || "当前书籍",
+      origin: ov.origin || "local",
+      chapter_index: ov.chapterIndex || 0,
+      chapter_title: ov.chapterTitle || "",
+      total_chapters: ov.totalChapters || 1,
+    } : null);
+    const ctx = await resolveCurrentBookContext(prefCtx);
     if (!ctx || !ctx.book_id) {
       showToast("请先打开一本小说再从本章穿团", 2600);
       return;
@@ -2039,12 +2065,95 @@
   /* ── 7. Floating Text Selection Toolbar (Zero-Spoiler Lookup / Bookmark / Lore) ─ */
 
   let selTimer = null;
+  let selOpenedScrollY = 0;
+  let lastNativeSuppressState = null;
+
+  function isTextEditingElement(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = String(el.tagName || "").toUpperCase();
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(el.isContentEditable);
+  }
+
+  function isNovelSelectionContext() {
+    const rv = $("readerView");
+    const dock = $("theaterDock");
+    const backdrop = $("sheetBackdrop");
+    if (!rv || rv.classList.contains("hidden")) return false;
+    if (dock && !dock.classList.contains("hidden")) return false;
+    if (backdrop && !backdrop.classList.contains("hidden")) return false;
+    if (isTextEditingElement(document.activeElement)) return false;
+    return true;
+  }
+
+  function syncNativeSelectionMenuSuppression(forceOff = false) {
+    const next = forceOff ? false : isNovelSelectionContext();
+    if (next === lastNativeSuppressState) return;
+    lastNativeSuppressState = next;
+    try {
+      const b = window.AgyAndroid;
+      if (b && typeof b.setSuppressNativeSelectionMenu === "function") {
+        b.setSuppressNativeSelectionMenu(Boolean(next));
+      }
+    } catch (_) {}
+  }
+
+  async function copyTextSafe(text) {
+    const value = String(text || "");
+    if (!value) return false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(value);
+        return true;
+      }
+    } catch (_) {}
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = value;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      ta.style.top = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      ta.setSelectionRange(0, value.length);
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return Boolean(ok);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function clearSelectionSafe() {
+    try {
+      const sel = window.getSelection && window.getSelection();
+      if (sel) sel.removeAllRanges();
+    } catch (_) {}
+  }
+
   function hideSelectionBar() {
     const bar = $("readerSelBar");
     if (bar) bar.classList.add("hidden");
   }
 
+  function isSelectionInsideArticle(sel, art) {
+    if (!sel || !art) return false;
+    try {
+      if (sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0);
+        if (range && typeof range.intersectsNode === "function" && range.intersectsNode(art)) {
+          return true;
+        }
+      }
+    } catch (_) {}
+    return Boolean(
+      (sel.anchorNode && art.contains(sel.anchorNode)) ||
+      (sel.focusNode && art.contains(sel.focusNode))
+    );
+  }
+
   function updateSelectionBar() {
+    syncNativeSelectionMenuSuppression();
     const bar = $("readerSelBar");
     const rv = $("readerView");
     const art = $("readerArticle");
@@ -2053,22 +2162,33 @@
     if (dock && !dock.classList.contains("hidden")) { hideSelectionBar(); return; }
     const sel = window.getSelection ? window.getSelection() : null;
     const text = sel ? String(sel.toString() || "").trim() : "";
-    if (!text || text.length > 160) { hideSelectionBar(); return; }
-    if (sel.anchorNode && !art.contains(sel.anchorNode)) { hideSelectionBar(); return; }
+    if (!text || text.length > 1200) { hideSelectionBar(); return; }
+    if (!isSelectionInsideArticle(sel, art)) { hideSelectionBar(); return; }
 
+    selOpenedScrollY = window.scrollY || 0;
+    const shortText = text.slice(0, 160);
     clearEl(bar);
     [
       {
+        label: "📋 复制",
+        fn: async () => {
+          const ok = await copyTextSafe(text);
+          hideSelectionBar();
+          clearSelectionSafe();
+          showToast(ok ? "📋 已复制选中文本" : "复制失败，请重试");
+        },
+      },
+      {
         label: "🔍 速查",
-        fn: () => { hideSelectionBar(); openAiHubSheet("lookup", text); },
+        fn: () => { hideSelectionBar(); openAiHubSheet("lookup", shortText); },
       },
       {
         label: "💬 问AI",
-        fn: () => { hideSelectionBar(); openAiHubSheet("lookup", text); },
+        fn: () => { hideSelectionBar(); openAiHubSheet("lookup", shortText); },
       },
       {
         label: "🔖 书签",
-        fn: () => { hideSelectionBar(); openBookmarksSheet(null, text); },
+        fn: () => { hideSelectionBar(); openBookmarksSheet(null, shortText); },
       },
       {
         label: "🧹 净化此句",
@@ -2078,8 +2198,8 @@
           const scope = (ctx && (ctx.book_name || ctx.origin_name)) || "";
           try {
             await apiPost("/api/reader/replace_rules/upsert", {
-              name: "划词净化：" + text.slice(0, 14),
-              pattern: text,
+              name: "划词净化：" + shortText.slice(0, 14),
+              pattern: shortText,
               replacement: "",
               is_regex: false,
               scope,
@@ -2089,8 +2209,8 @@
             // Immediately strip matched substring from visible DOM paragraphs for instant feedback
             const paras = art.querySelectorAll(".novel-para");
             paras.forEach((p) => {
-              if (p.textContent && p.textContent.includes(text)) {
-                const next = p.textContent.split(text).join("").trim();
+              if (p.textContent && p.textContent.includes(shortText)) {
+                const next = p.textContent.split(shortText).join("").trim();
                 if (!next) p.remove();
                 else p.textContent = next;
               }
@@ -2111,9 +2231,9 @@
             await apiPost("/api/reader/ai/lore/save", {
               book_id: ctx.book_id,
               book_name: ctx.book_name,
-              entry_name: text.slice(0, 24),
+              entry_name: shortText.slice(0, 24),
               summary: text,
-              keys: [text.slice(0, 24)],
+              keys: [shortText.slice(0, 24)],
               chapter_index: ctx.chapter_index,
             });
             showToast("📖 已存入世界书词条！");
@@ -2126,7 +2246,11 @@
       bar.append(h("button", {
         cls: "reader-sel-btn",
         type: "button",
-        on: { mousedown: (e) => e.preventDefault(), click: btn.fn },
+        on: {
+          mousedown: (e) => { e.preventDefault(); e.stopPropagation(); },
+          touchstart: (e) => { e.stopPropagation(); },
+          click: (e) => { e.stopPropagation(); btn.fn(); },
+        },
       }, btn.label));
     });
     bar.classList.remove("hidden");
@@ -2409,12 +2533,37 @@
 
     const scheduleSel = () => {
       if (selTimer) clearTimeout(selTimer);
-      selTimer = setTimeout(updateSelectionBar, 180);
+      selTimer = setTimeout(updateSelectionBar, 120);
     };
     document.addEventListener("selectionchange", scheduleSel);
     document.addEventListener("mouseup", scheduleSel);
     document.addEventListener("touchend", scheduleSel, { passive: true });
-    window.addEventListener("scroll", hideSelectionBar, { passive: true });
+    document.addEventListener("pointerup", scheduleSel, { passive: true });
+    document.addEventListener("focusin", () => syncNativeSelectionMenuSuppression());
+    document.addEventListener("focusout", () => setTimeout(() => syncNativeSelectionMenuSuppression(), 0));
+    const artEl = $("readerArticle");
+    if (artEl) {
+      artEl.addEventListener("touchstart", () => syncNativeSelectionMenuSuppression(), { passive: true });
+      artEl.addEventListener("contextmenu", () => {
+        if (!isNovelSelectionContext()) return;
+        setTimeout(updateSelectionBar, 120);
+        setTimeout(updateSelectionBar, 360);
+      });
+    }
+    if (typeof MutationObserver === "function") {
+      const supObs = new MutationObserver(() => syncNativeSelectionMenuSuppression());
+      ["readerView", "theaterDock", "sheetBackdrop"].forEach((id) => {
+        const el = $(id);
+        if (el) supObs.observe(el, { attributes: true, attributeFilter: ["class"] });
+      });
+    }
+    window.addEventListener("pagehide", () => syncNativeSelectionMenuSuppression(true));
+    window.addEventListener("scroll", () => {
+      if (Math.abs((window.scrollY || 0) - selOpenedScrollY) > 36) {
+        hideSelectionBar();
+      }
+    }, { passive: true });
+    syncNativeSelectionMenuSuppression();
   }
 
   window.ReaderToolsUI = {

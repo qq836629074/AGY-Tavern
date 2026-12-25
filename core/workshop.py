@@ -11,21 +11,35 @@ Supports:
 
 from __future__ import annotations
 
+import concurrent.futures
 import copy
 import hashlib
 import io
 import json
+import os
 import re
+import threading
 import time
 import urllib.parse
 import urllib.request
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
+from .codex_schema import (
+    BUILTIN_CODEX_TEMPLATES,
+    load_codex_templates_config,
+    save_codex_templates_config,
+)
 from .image_sources import DEFAULT_HEADERS, _open_public_url, _validate_public_http_url
-from .pack import PACK_FORMAT, _detect_pack_avatar_ext, _safe_zip_member_name, import_world_pack
+from .pack import (
+    PACK_FORMAT,
+    _detect_pack_avatar_ext,
+    _safe_zip_member_name,
+    import_world_pack,
+    inspect_world_pack,
+)
 from .session import safe_id_path
 from .updater import build_download_candidates, is_newer_version
 
@@ -81,9 +95,71 @@ _CACHE_TTL_SEC = 120.0
 _COVER_CACHE_TTL_SEC = 86400.0
 _COVER_CACHE_MAX_FILES = 200
 _RAW_GITHUB_RE = re.compile(
-    r"^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)/(.+)$",
+    r"^https://raw\.githubusercontent\.com/([^/]+)/([^/]+)/([^/]+)/([^?#]+)",
     re.IGNORECASE,
 )
+
+
+def _catalog_cache_path(store: TavernStore) -> Path:
+    return store.data_dir / "workshop_catalog_cache.json"
+
+
+def _load_persistent_catalog_cache(store: TavernStore) -> dict[str, Any]:
+    p = _catalog_cache_path(store)
+    if not p.is_file():
+        return {}
+    try:
+        obj = json.loads(p.read_text(encoding="utf-8-sig"))
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_persistent_catalog_cache(store: TavernStore, cache_obj: dict[str, Any]) -> None:
+    p = _catalog_cache_path(store)
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_name(f".{p.name}.tmp")
+        tmp.write_text(json.dumps(cache_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
+def _build_workshop_download_candidates(url: str) -> list[str]:
+    """Build ordered CDN/mirror candidates for GitHub raw URLs (index.json, .agypack.zip, covers)."""
+    cands: list[str] = []
+    clean = str(url or "").strip()
+    m = _RAW_GITHUB_RE.match(clean)
+    if m:
+        owner, repo, ref, rel_path = m.groups()
+        cands.append(f"https://cdn.jsdelivr.net/gh/{owner}/{repo}@{ref}/{rel_path}")
+        cands.append(f"https://fastly.jsdelivr.net/gh/{owner}/{repo}@{ref}/{rel_path}")
+    for c in build_download_candidates(clean):
+        if c not in cands:
+            cands.append(c)
+    return cands
+
+
+def _validate_catalog_index_bytes(raw: bytes) -> None:
+    """Validate that fetched index.json bytes are a real JSON object containing an items list."""
+    stripped = raw.lstrip()
+    if not stripped:
+        raise ValueError("工坊索引为空内容")
+    if stripped.startswith(b"<"):
+        raise ValueError("镜像返回了 HTML 拦截页而非 JSON 索引")
+    try:
+        data = json.loads(raw.decode("utf-8-sig"))
+    except Exception as exc:
+        raise ValueError(f"工坊索引 JSON 解析失败: {exc}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("items"), list):
+        raise ValueError("工坊索引 JSON 格式无效（缺少 items 数组）")
+
+
+def _validate_zip_magic_bytes(raw: bytes) -> None:
+    """Validate ZIP local file header magic bytes to reject HTML fake-200 error pages."""
+    if not raw or len(raw) < 4 or not raw.startswith(b"PK\x03\x04"):
+        raise ValueError("镜像返回的不是有效 ZIP 工坊包（可能为假 200 HTML 拦截页）")
 
 
 def _cover_cache_dir(store: TavernStore) -> Path:
@@ -107,16 +183,7 @@ def _detect_cover_image_mime(raw: bytes) -> tuple[str, str] | None:
 
 def _build_cover_download_candidates(url: str) -> list[str]:
     """Build ordered mirror/CDN candidates for workshop cover images."""
-    cands: list[str] = []
-    m = _RAW_GITHUB_RE.match(url.strip())
-    if m:
-        owner, repo, ref, rel_path = m.groups()
-        cands.append(f"https://cdn.jsdelivr.net/gh/{owner}/{repo}@{ref}/{rel_path}")
-        cands.append(f"https://fastly.jsdelivr.net/gh/{owner}/{repo}@{ref}/{rel_path}")
-    for c in build_download_candidates(url):
-        if c not in cands:
-            cands.append(c)
-    return cands
+    return _build_workshop_download_candidates(url)
 
 
 def _try_local_workshop_cover(store: TavernStore, url: str) -> tuple[bytes, str] | None:
@@ -322,28 +389,69 @@ def _save_installed_records(store: TavernStore, records: dict[str, dict[str, Any
     p.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _fetch_bytes_with_mirrors(url: str, *, timeout: float = 12.0, max_bytes: int = MAX_WORKSHOP_ZIP_BYTES) -> tuple[bytes, str]:
-    """Download public URL with GitHub mirror fallback & SSRF protection."""
+def _fetch_bytes_with_mirrors(
+    url: str,
+    *,
+    timeout: float = 6.0,
+    max_bytes: int = MAX_WORKSHOP_ZIP_BYTES,
+    validator: Callable[[bytes], None] | None = None,
+) -> tuple[bytes, str]:
+    """Concurrently race CDN/mirror candidates and return the first payload passing content validation."""
     safe_url = _validate_public_http_url(url)
-    candidates = build_download_candidates(safe_url)
-    last_err: Exception | None = None
-    for cand in candidates:
-        try:
-            req = urllib.request.Request(cand, headers=dict(DEFAULT_HEADERS))
-            with _open_public_url(req, timeout=timeout) as resp:
-                raw = resp.read(max_bytes + 1)
-            if len(raw) > max_bytes:
-                raise ValueError("远程文件体积超过安全上限 (25MB)")
-            if not raw:
-                raise ValueError("远程返回空内容")
-            return raw, cand
-        except Exception as exc:
-            last_err = exc
-            continue
-    raise RuntimeError(f"下载失败（所有加速节点均不可达）: {last_err}")
+    candidates = _build_workshop_download_candidates(safe_url)
+    if not candidates:
+        raise RuntimeError("没有可用的下载地址")
+
+    done_event = threading.Event()
+
+    def _try_one(cand: str) -> tuple[bytes, str]:
+        if done_event.is_set():
+            raise RuntimeError("已有更快节点完成")
+        req = urllib.request.Request(cand, headers=dict(DEFAULT_HEADERS))
+        with _open_public_url(req, timeout=timeout) as resp:
+            raw = resp.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            raise ValueError(f"远程文件体积超过安全上限 ({max_bytes // (1024 * 1024)}MB)")
+        if not raw:
+            raise ValueError("远程返回空内容")
+        if validator is not None:
+            validator(raw)
+        return raw, cand
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(len(candidates), 6))
+    futures = [pool.submit(_try_one, cand) for cand in candidates]
+    errors: list[str] = []
+    try:
+        overall_timeout = max(float(timeout) + 4.0, 10.0)
+        for fut in concurrent.futures.as_completed(futures, timeout=overall_timeout):
+            try:
+                raw, used_url = fut.result()
+                done_event.set()
+                for other in futures:
+                    if other is not fut and not other.done():
+                        other.cancel()
+                return raw, used_url
+            except Exception as exc:
+                errors.append(str(exc)[:80])
+    except concurrent.futures.TimeoutError:
+        errors.append("多节点竞速整体超时")
+    finally:
+        done_event.set()
+        for fut in futures:
+            if not fut.done():
+                fut.cancel()
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    last_err = errors[-1] if errors else "未知网络错误"
+    raise RuntimeError(f"下载失败（所有加速节点均不可达或校验未通过）: {last_err}")
 
 
-def _fetch_registry_index(src: dict[str, Any], *, force_refresh: bool = False, timeout: float = 10.0) -> tuple[dict[str, Any], str]:
+def _fetch_registry_index(
+    src: dict[str, Any],
+    *,
+    force_refresh: bool = False,
+    timeout: float = 6.0,
+) -> tuple[dict[str, Any], str]:
     url = str(src.get("url") or "").strip()
     if not url:
         raise ValueError("工坊源地址为空")
@@ -352,8 +460,13 @@ def _fetch_registry_index(src: dict[str, Any], *, force_refresh: bool = False, t
         ts, cached = _CATALOG_CACHE[url]
         if now - ts < _CACHE_TTL_SEC:
             return cached, url
-    raw, used_url = _fetch_bytes_with_mirrors(url, timeout=timeout, max_bytes=4 * 1024 * 1024)
-    data = json.loads(raw.decode("utf-8"))
+    raw, used_url = _fetch_bytes_with_mirrors(
+        url,
+        timeout=timeout,
+        max_bytes=4 * 1024 * 1024,
+        validator=_validate_catalog_index_bytes,
+    )
+    data = json.loads(raw.decode("utf-8-sig"))
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
         raise ValueError("工坊索引 JSON 格式无效（缺少 items 数组）")
     _CATALOG_CACHE[url] = (now, data)
@@ -378,14 +491,68 @@ def fetch_workshop_catalog(
     force_refresh: bool = False,
     category: str = "all",
     query: str = "",
-    timeout: float = 10.0,
+    timeout: float = 6.0,
 ) -> dict[str, Any]:
-    """Fetch & merge all enabled workshop sources, annotate install/update status."""
+    """Fetch & merge all enabled workshop sources with persistent offline cache fallback."""
     sources = load_workshop_sources(store)
     installed_map = load_installed_records(store)
+    persistent_cache = _load_persistent_catalog_cache(store)
+    cache_dirty = False
+    any_from_cache = False
+    cache_notes: list[str] = []
     all_items: list[dict[str, Any]] = []
     source_status: list[dict[str, Any]] = []
     seen_keys: set[str] = set()
+    seen_pids: set[str] = set()
+
+    def _annotate_raw_items(src_obj: dict[str, Any], raw_items: list[Any], *, registry_suffix: str = "") -> int:
+        cnt = 0
+        for raw in raw_items:
+            if not isinstance(raw, dict):
+                continue
+            pid = str(raw.get("id") or "").strip()
+            dl_url = str(raw.get("download_url") or "").strip()
+            if not pid or not dl_url:
+                continue
+            key = f"{src_obj['id']}::{pid}"
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            seen_pids.add(pid)
+            inst = installed_map.get(pid) or installed_map.get(key)
+            inst_ver = str((inst or {}).get("version") or "")
+            cur_ver = str(raw.get("version") or "1.0.0").strip()
+            upd_avail = bool(inst and inst_ver and is_newer_version(cur_ver, inst_ver))
+            all_items.append({
+                "id": pid,
+                "key": key,
+                "registry_id": src_obj["id"],
+                "registry_name": str(src_obj.get("name") or src_obj["id"]) + registry_suffix,
+                "name": str(raw.get("name") or pid).strip(),
+                "category": str(raw.get("category") or "scenario").strip().lower(),
+                "author": str(raw.get("author") or "社区作者").strip(),
+                "author_url": str(raw.get("author_url") or "").strip(),
+                "version": cur_ver,
+                "min_app_version": str(raw.get("min_app_version") or "0.6.0").strip(),
+                "description": str(raw.get("description") or "").strip(),
+                "tags": [str(t).strip() for t in (raw.get("tags") or []) if str(t).strip()][:10],
+                "rating": str(raw.get("rating") or "safe").strip().lower(),
+                "featured": bool(raw.get("featured", False)),
+                "updated_at": str(raw.get("updated_at") or "").strip(),
+                "download_url": dl_url,
+                "filename": str(raw.get("filename") or f"{pid}.agypack.zip").strip(),
+                "size_bytes": int(raw.get("size_bytes") or 0),
+                "sha256": str(raw.get("sha256") or "").strip().lower(),
+                "cover_url": str(raw.get("cover_url") or "").strip(),
+                "counts": raw.get("counts") if isinstance(raw.get("counts"), dict) else {},
+                "changelog": str(raw.get("changelog") or "").strip(),
+                "installed": bool(inst),
+                "installed_version": inst_ver,
+                "update_available": upd_avail,
+                "installed_assets": list((inst or {}).get("installed_assets") or []),
+            })
+            cnt += 1
+        return cnt
 
     for src in sources:
         if not src.get("enabled", True):
@@ -401,61 +568,50 @@ def fetch_workshop_catalog(
         try:
             idx_obj, used_url = _fetch_registry_index(src, force_refresh=force_refresh, timeout=timeout)
             raw_items = idx_obj.get("items") or []
-            cnt = 0
-            for raw in raw_items:
-                if not isinstance(raw, dict):
-                    continue
-                pid = str(raw.get("id") or "").strip()
-                dl_url = str(raw.get("download_url") or "").strip()
-                if not pid or not dl_url:
-                    continue
-                key = f"{src['id']}::{pid}"
-                if key in seen_keys:
-                    continue
-                seen_keys.add(key)
-                inst = installed_map.get(pid) or installed_map.get(key)
-                inst_ver = str((inst or {}).get("version") or "")
-                cur_ver = str(raw.get("version") or "1.0.0").strip()
-                upd_avail = bool(inst and inst_ver and is_newer_version(cur_ver, inst_ver))
-                all_items.append({
-                    "id": pid,
-                    "key": key,
-                    "registry_id": src["id"],
-                    "registry_name": src["name"],
-                    "name": str(raw.get("name") or pid).strip(),
-                    "category": str(raw.get("category") or "scenario").strip().lower(),
-                    "author": str(raw.get("author") or "社区作者").strip(),
-                    "author_url": str(raw.get("author_url") or "").strip(),
-                    "version": cur_ver,
-                    "min_app_version": str(raw.get("min_app_version") or "0.6.0").strip(),
-                    "description": str(raw.get("description") or "").strip(),
-                    "tags": [str(t).strip() for t in (raw.get("tags") or []) if str(t).strip()][:10],
-                    "rating": str(raw.get("rating") or "safe").strip().lower(),
-                    "featured": bool(raw.get("featured", False)),
-                    "updated_at": str(raw.get("updated_at") or "").strip(),
-                    "download_url": dl_url,
-                    "filename": str(raw.get("filename") or f"{pid}.agypack.zip").strip(),
-                    "size_bytes": int(raw.get("size_bytes") or 0),
-                    "sha256": str(raw.get("sha256") or "").strip().lower(),
-                    "cover_url": str(raw.get("cover_url") or "").strip(),
-                    "counts": raw.get("counts") if isinstance(raw.get("counts"), dict) else {},
-                    "changelog": str(raw.get("changelog") or "").strip(),
-                    "installed": bool(inst),
-                    "installed_version": inst_ver,
-                    "update_available": upd_avail,
-                })
-                cnt += 1
+            cnt = _annotate_raw_items(src, raw_items)
+            cached_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            persistent_cache[src["id"]] = {
+                "url": src.get("url") or "",
+                "used_url": used_url,
+                "cached_at": cached_at,
+                "data": idx_obj,
+            }
+            cache_dirty = True
             source_status.append({
                 "id": src["id"],
                 "name": src["name"],
                 "ok": True,
                 "disabled": False,
+                "from_cache": False,
                 "count": cnt,
                 "used_url": used_url,
                 "error": "",
             })
         except Exception as exc:
-            # Offline/local-dev graceful fallback only when official repo isn't pushed yet
+            # 1) Persistent offline cache fallback
+            cached_entry = persistent_cache.get(src["id"])
+            cached_data = cached_entry.get("data") if isinstance(cached_entry, dict) else None
+            cached_items = cached_data.get("items") if isinstance(cached_data, dict) else None
+            if isinstance(cached_items, list):
+                cached_at = str(cached_entry.get("cached_at") or "").strip()
+                ts_label = cached_at[:16].replace("T", " ") if cached_at else "上次成功拉取"
+                cnt = _annotate_raw_items(src, cached_items, registry_suffix="（离线缓存）")
+                any_from_cache = True
+                tip = f"远端暂不可达，已展示离线缓存（更新于 {ts_label}）"
+                cache_notes.append(f"{src['name']}：{tip}")
+                source_status.append({
+                    "id": src["id"],
+                    "name": src["name"],
+                    "ok": True,
+                    "disabled": False,
+                    "from_cache": True,
+                    "cached_at": cached_at,
+                    "count": cnt,
+                    "error": tip,
+                })
+                continue
+
+            # 2) Offline/local-dev graceful fallback only when official repo isn't pushed yet
             local_items = _fallback_local_seed_items(store) if src["id"] == "official_agy_workshop" else []
             if local_items:
                 cnt = 0
@@ -464,6 +620,8 @@ def fetch_workshop_catalog(
                     if not pid:
                         continue
                     key = f"{src['id']}::{pid}"
+                    seen_keys.add(key)
+                    seen_pids.add(pid)
                     inst = installed_map.get(pid) or installed_map.get(key)
                     inst_ver = str((inst or {}).get("version") or "")
                     cur_ver = str(raw.get("version") or "1.0.0").strip()
@@ -475,15 +633,20 @@ def fetch_workshop_catalog(
                         "installed": bool(inst),
                         "installed_version": inst_ver,
                         "update_available": bool(inst and inst_ver and is_newer_version(cur_ver, inst_ver)),
+                        "installed_assets": list((inst or {}).get("installed_assets") or []),
                     })
                     cnt += 1
+                any_from_cache = True
+                tip = f"远端暂不可达，已加载本地预览 ({str(exc)[:60]})"
+                cache_notes.append(tip)
                 source_status.append({
                     "id": src["id"],
                     "name": src["name"],
                     "ok": True,
                     "disabled": False,
+                    "from_cache": True,
                     "count": cnt,
-                    "error": f"远端暂不可达，已加载本地预览 ({str(exc)[:60]})",
+                    "error": tip,
                 })
             else:
                 source_status.append({
@@ -491,9 +654,67 @@ def fetch_workshop_catalog(
                     "name": src["name"],
                     "ok": False,
                     "disabled": False,
+                    "from_cache": False,
                     "count": 0,
                     "error": str(exc)[:120],
                 })
+
+    if cache_dirty:
+        _save_persistent_catalog_cache(store, persistent_cache)
+
+    # Synthesize entries for locally imported / orphaned installed packs so users can view & uninstall them
+    for pid, inst in installed_map.items():
+        if not isinstance(inst, dict) or pid in seen_pids:
+            continue
+        reg_id = str(inst.get("registry_id") or "local_import").strip()
+        key = f"{reg_id}::{pid}"
+        seen_keys.add(key)
+        seen_pids.add(pid)
+        assets = list(inst.get("installed_assets") or [])
+        counts_synth: dict[str, int] = {}
+        for a in assets:
+            if ":" in str(a):
+                kind = str(a).split(":", 1)[0]
+                counts_synth[kind] = counts_synth.get(kind, 0) + 1
+        cat_guess = "scenario"
+        if not counts_synth.get("scenarios"):
+            if counts_synth.get("characters"):
+                cat_guess = "character"
+            elif counts_synth.get("lorebooks"):
+                cat_guess = "lorebook"
+            elif counts_synth.get("presets"):
+                cat_guess = "preset"
+            elif counts_synth.get("codex_templates"):
+                cat_guess = "theme"
+        all_items.append({
+            "id": pid,
+            "key": key,
+            "registry_id": reg_id,
+            "registry_name": "本地导入工坊包" if reg_id == "local_import" else "已安装（离线/未订阅源）",
+            "name": str(inst.get("name") or pid).strip(),
+            "category": cat_guess,
+            "author": str(inst.get("author") or "本地导入").strip(),
+            "author_url": "",
+            "version": str(inst.get("version") or "1.0.0").strip(),
+            "min_app_version": "",
+            "description": "此资源包通过本地 .agypack.zip 导入或所属订阅源已移除，可在详情页查看或安全卸载（不影响对话存档）。",
+            "tags": ["本地已装"],
+            "rating": "safe",
+            "featured": False,
+            "updated_at": str(inst.get("installed_at") or "")[:10],
+            "download_url": "",
+            "filename": f"{pid}.agypack.zip",
+            "size_bytes": int(inst.get("size_bytes") or 0),
+            "sha256": str(inst.get("sha256") or "").strip().lower(),
+            "cover_url": "",
+            "counts": counts_synth,
+            "changelog": "",
+            "installed": True,
+            "installed_version": str(inst.get("version") or "1.0.0").strip(),
+            "update_available": False,
+            "local_only": True,
+            "installed_assets": assets,
+        })
 
     cat_filter = str(category or "all").strip().lower()
     q_low = str(query or "").strip().lower()
@@ -520,6 +741,9 @@ def fetch_workshop_catalog(
         "source_status": source_status,
         "total_count": len(all_items),
         "items": filtered,
+        "from_cache": any_from_cache,
+        "cache_notice": "；".join(cache_notes) if any_from_cache else "",
+        "installed_records": installed_map,
         "submit_url": OFFICIAL_WORKSHOP_SUBMIT_URL,
     }
 
@@ -555,7 +779,7 @@ def install_workshop_item(
     registry_id: str = "official_agy_workshop",
     expected_sha256: str = "",
     conflict_policy: str = "overwrite",
-    timeout: float = 20.0,
+    timeout: float = 6.0,
 ) -> dict[str, Any]:
     """Download, security-audit, and install a workshop `.agypack.zip` cleanly."""
     pid = str(pack_id or "").strip()
@@ -567,9 +791,13 @@ def install_workshop_item(
     if not dl_url:
         raise ValueError("缺少 download_url")
 
-    # Download via mirror fallback; fallback to sibling local pack if offline preview
+    # Download via concurrent mirror racing with ZIP magic validation; fallback to sibling local pack if offline preview
     try:
-        zip_bytes, used_url = _fetch_bytes_with_mirrors(dl_url, timeout=timeout)
+        zip_bytes, used_url = _fetch_bytes_with_mirrors(
+            dl_url,
+            timeout=timeout,
+            validator=_validate_zip_magic_bytes,
+        )
     except Exception:
         packs_root = (store.root.parent / "AGY-Tavern-Workshop" / "packs").resolve()
         local_pack = (packs_root / pid / f"{pid}.agypack.zip").resolve()
@@ -599,6 +827,227 @@ def install_workshop_item(
         "pack_id": pid,
         "version": version,
         "used_url": used_url,
+        "report": report,
+    }
+
+
+def uninstall_workshop_item(store: TavernStore, pack_id: str) -> dict[str, Any]:
+    """Safely remove assets written by an installed workshop pack without touching user sessions."""
+    pid = str(pack_id or "").strip()
+    if not pid:
+        raise ValueError("缺少 pack_id")
+    records = load_installed_records(store)
+    rec = records.get(pid)
+    if not isinstance(rec, dict):
+        raise FileNotFoundError(f"未找到已安装的工坊包：{pid}")
+
+    # Collect assets still referenced by other installed packs so shared items aren't deleted
+    shared_assets: set[str] = set()
+    for other_pid, other_rec in records.items():
+        if other_pid == pid or not isinstance(other_rec, dict):
+            continue
+        for asset in other_rec.get("installed_assets") or []:
+            shared_assets.add(str(asset).strip())
+
+    raw_assets = list(rec.get("installed_assets") or [])
+    seen_assets: set[str] = set()
+    removed: list[str] = []
+    kept_shared: list[str] = []
+    missing: list[str] = []
+
+    allowed_kinds = {
+        "scenarios",
+        "characters",
+        "lorebooks",
+        "personas",
+        "presets",
+        "directives",
+        "codex_templates",
+    }
+    sessions_root = store.sessions_dir.resolve()
+
+    with store._store_lock():
+        cur_dirs = store.list_directives()
+        dirs_changed = False
+        tpl_cfg = load_codex_templates_config(store.root)
+        tpls_changed = False
+
+        for item in raw_assets:
+            entry = str(item or "").strip()
+            if not entry or ":" not in entry or entry in seen_assets:
+                continue
+            seen_assets.add(entry)
+            if entry in shared_assets:
+                kept_shared.append(entry)
+                continue
+            kind, aid = entry.split(":", 1)
+            kind = kind.strip().lower()
+            aid = aid.strip()
+            if kind not in allowed_kinds or not aid:
+                continue
+
+            if kind == "directives":
+                next_dirs = [d for d in cur_dirs if str(d.get("id") or "") != aid]
+                if len(next_dirs) != len(cur_dirs):
+                    cur_dirs = next_dirs
+                    dirs_changed = True
+                    removed.append(entry)
+                else:
+                    missing.append(entry)
+                continue
+
+            if kind == "codex_templates":
+                templates_map = tpl_cfg.get("templates") or {}
+                if aid in BUILTIN_CODEX_TEMPLATES:
+                    templates_map[aid] = copy.deepcopy(BUILTIN_CODEX_TEMPLATES[aid])
+                    tpls_changed = True
+                    removed.append(entry)
+                elif aid in templates_map:
+                    del templates_map[aid]
+                    if tpl_cfg.get("active_template_id") == aid:
+                        tpl_cfg["active_template_id"] = "general_trpg"
+                    tpls_changed = True
+                    removed.append(entry)
+                else:
+                    missing.append(entry)
+                continue
+
+            if kind == "personas" and aid == "default_user":
+                kept_shared.append(entry)
+                continue
+
+            dir_map = {
+                "scenarios": store.scenarios_dir,
+                "characters": store.chars_dir,
+                "lorebooks": store.lore_dir,
+                "personas": store.personas_dir,
+                "presets": store.presets_dir,
+            }
+            target_dir = dir_map[kind]
+            target_path = safe_id_path(target_dir, aid, ".json")
+            if target_path.resolve().is_relative_to(sessions_root):
+                continue
+            if target_path.is_file():
+                target_path.unlink(missing_ok=True)
+                removed.append(entry)
+            else:
+                missing.append(entry)
+            if kind == "characters":
+                for ext in (".png", ".webp", ".jpg", ".jpeg", ".gif"):
+                    try:
+                        av = safe_id_path(store.avatars_dir, aid, ext)
+                        if av.is_file():
+                            av.unlink(missing_ok=True)
+                    except Exception:
+                        pass
+
+        if dirs_changed:
+            store._save_directives(cur_dirs)
+        if tpls_changed:
+            save_codex_templates_config(store.root, tpl_cfg)
+
+        pack_name = str(rec.get("name") or pid)
+        del records[pid]
+        _save_installed_records(store, records)
+
+    return {
+        "ok": True,
+        "pack_id": pid,
+        "name": pack_name,
+        "removed": removed,
+        "kept_shared": kept_shared,
+        "missing": missing,
+    }
+
+
+def _unwrap_local_pack_bytes(zip_bytes: bytes) -> bytes:
+    """Validate local zip magic and auto-unwrap outer submission zips containing packs/*/*.agypack.zip."""
+    _validate_zip_magic_bytes(zip_bytes)
+    if len(zip_bytes) > MAX_WORKSHOP_ZIP_BYTES:
+        raise ValueError("工坊资源包体积异常（超出 25MB 限制）")
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+            names = [n.replace("\\", "/") for n in zf.namelist() if not n.endswith("/")]
+            if "manifest.json" in names:
+                return zip_bytes
+            inner_candidates = [
+                n for n in names
+                if n.startswith("packs/") and n.lower().endswith(".agypack.zip")
+                and ".." not in Path(n).parts
+            ]
+            if len(inner_candidates) == 1:
+                inner_bytes = zf.read(inner_candidates[0])
+                _validate_zip_magic_bytes(inner_bytes)
+                return inner_bytes
+    except zipfile.BadZipFile as exc:
+        raise ValueError("文件不是有效的 ZIP 压缩包") from exc
+    return zip_bytes
+
+
+def _derive_local_pack_id(manifest: dict[str, Any], filename: str, sha_hex: str) -> str:
+    for raw_cand in (
+        manifest.get("id"),
+        manifest.get("scenario_id"),
+        Path(str(filename or "")).stem.replace(".agypack", ""),
+    ):
+        cand = re.sub(r"[^a-z0-9_\-]", "_", str(raw_cand or "").strip().lower()).strip("_-")[:60]
+        if cand and SAFE_PACK_ID_RE.match(cand):
+            return cand
+    return f"local_{sha_hex[:10]}"
+
+
+def inspect_local_workshop_pack(store: TavernStore, zip_bytes: bytes) -> dict[str, Any]:
+    """Security-audit and preview a local .agypack.zip (or outer submission zip) before import."""
+    inner = _unwrap_local_pack_bytes(zip_bytes)
+    _audit_downloaded_pack_bytes(inner)
+    preview = inspect_world_pack(store, inner)
+    sha = hashlib.sha256(inner).hexdigest()
+    return {
+        "ok": True,
+        "security_passed": True,
+        "sha256": sha,
+        "size_bytes": len(inner),
+        "preview": preview,
+    }
+
+
+def import_local_workshop_pack(
+    store: TavernStore,
+    zip_bytes: bytes,
+    *,
+    conflict_policy: str = "overwrite",
+    filename: str = "",
+) -> dict[str, Any]:
+    """Security-audit, import a local .agypack.zip, and record it for future safe uninstall."""
+    inner = _unwrap_local_pack_bytes(zip_bytes)
+    _audit_downloaded_pack_bytes(inner)
+    sha = hashlib.sha256(inner).hexdigest()
+    manifest: dict[str, Any] = {}
+    with zipfile.ZipFile(io.BytesIO(inner), "r") as zf:
+        if "manifest.json" in zf.namelist():
+            manifest = json.loads(zf.read("manifest.json").decode("utf-8-sig"))
+
+    report = import_world_pack(store, inner, conflict_policy=conflict_policy)
+    pid = _derive_local_pack_id(manifest, filename, sha)
+    records = load_installed_records(store)
+    records[pid] = {
+        "id": pid,
+        "registry_id": "local_import",
+        "name": str(manifest.get("name") or report.get("name") or pid),
+        "author": str(manifest.get("author") or "本地导入"),
+        "version": str(manifest.get("pack_version") or manifest.get("version") or "1.0.0"),
+        "sha256": sha,
+        "size_bytes": len(inner),
+        "installed_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "installed_assets": list(report.get("installed") or []) + list(report.get("overwritten") or []),
+    }
+    _save_installed_records(store, records)
+
+    return {
+        "ok": True,
+        "pack_id": pid,
+        "sha256": sha,
+        "size_bytes": len(inner),
         "report": report,
     }
 
@@ -634,6 +1083,8 @@ def export_workshop_submission(
     preset_ids: list[str] | None = None,
     directive_ids: list[str] | None = None,
     include_directives: bool = False,
+    include_codex_template: bool = False,
+    codex_template_ids: list[str] | None = None,
     cover_bytes: bytes | None = None,
     auto_cover_from_avatar: bool = True,
 ) -> tuple[str, bytes, dict[str, Any]]:
@@ -658,6 +1109,7 @@ def export_workshop_submission(
     pe_ids = set(str(x).strip() for x in (persona_ids or []) if str(x).strip())
     pr_ids = set(str(x).strip() for x in (preset_ids or []) if str(x).strip())
     dir_ids = {str(x).strip() for x in (directive_ids or []) if str(x).strip()}
+    tpl_ids = {str(x).strip() for x in (codex_template_ids or []) if str(x).strip()}
 
     # Validate optional uploaded cover image up front
     resolved_cover_bytes: bytes | None = None
@@ -695,8 +1147,8 @@ def export_workshop_submission(
         if rec_pe and rec_pe != "default_user":
             pe_ids.add(rec_pe)
 
-    if not (sc_ids or ch_ids or lb_ids or pe_ids or pr_ids or dir_ids or include_directives):
-        raise ValueError("请至少勾选一项要打包的内容（剧本 / 角色卡 / 世界书 / 人设 / 预设 / 规则）")
+    if not (sc_ids or ch_ids or lb_ids or pe_ids or pr_ids or dir_ids or include_directives or tpl_ids or include_codex_template):
+        raise ValueError("请至少勾选一项要打包的内容（剧本 / 角色卡 / 世界书 / 人设 / 预设 / 规则 / 图鉴模板）")
 
     now_day = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     pack_manifest = {
@@ -796,7 +1248,47 @@ def export_workshop_submission(
                 zf.writestr("directives/directives.json", json.dumps(selected_dirs, ensure_ascii=False, indent=2))
                 counts["directives"] = len(selected_dirs)
 
+        if tpl_ids or include_codex_template:
+            tpl_cfg = load_codex_templates_config(store.root)
+            all_tpls = tpl_cfg.get("templates") or {}
+            chosen_tpl_ids = set(tpl_ids)
+            if include_codex_template and not chosen_tpl_ids:
+                active_tid = str(tpl_cfg.get("active_template_id") or "").strip()
+                if active_tid:
+                    chosen_tpl_ids.add(active_tid)
+            for tid in sorted(chosen_tpl_ids):
+                tpl_obj = all_tpls.get(tid)
+                if isinstance(tpl_obj, dict):
+                    zf.writestr(f"codex_templates/{tid}.json", json.dumps(tpl_obj, ensure_ascii=False, indent=2))
+                    counts["codex_templates"] = counts.get("codex_templates", 0) + 1
+
     inner_bytes = inner_buf.getvalue()
+    inner_sha256 = hashlib.sha256(inner_bytes).hexdigest()
+    inner_size_bytes = len(inner_bytes)
+    pack_filename = f"{clean_pid}.agypack.zip"
+    cover_filename = f"cover{resolved_cover_ext}" if (resolved_cover_bytes and resolved_cover_ext) else ""
+    base_raw = f"https://raw.githubusercontent.com/{OFFICIAL_WORKSHOP_REPO}/main/packs/{clean_pid}"
+    index_entry = {
+        "id": clean_pid,
+        "name": clean_name,
+        "category": cat,
+        "author": clean_author,
+        "author_url": str(author_url or "").strip(),
+        "version": clean_ver,
+        "min_app_version": "0.6.0",
+        "featured": False,
+        "rating": "safe",
+        "tags": clean_tags,
+        "description": clean_desc,
+        "changelog": f"v{clean_ver} 投稿发布",
+        "updated_at": now_day,
+        "filename": pack_filename,
+        "download_url": f"{base_raw}/{pack_filename}",
+        "size_bytes": inner_size_bytes,
+        "sha256": inner_sha256,
+        "cover_url": f"{base_raw}/{cover_filename}" if cover_filename else "",
+        "counts": counts,
+    }
     meta_obj = {
         "name": clean_name,
         "category": cat,
@@ -836,8 +1328,12 @@ def export_workshop_submission(
     filename = f"{clean_pid}_workshop_submit.zip"
     return filename, outer_buf.getvalue(), {
         "pack_id": clean_pid,
+        "pack_filename": pack_filename,
         "meta": meta_obj,
         "counts": counts,
+        "inner_sha256": inner_sha256,
+        "inner_size_bytes": inner_size_bytes,
+        "index_entry": index_entry,
         "has_cover": bool(resolved_cover_bytes and resolved_cover_ext),
         "submit_url": OFFICIAL_WORKSHOP_SUBMIT_URL,
     }
