@@ -71,6 +71,10 @@
     return P.active && P.mode !== "scroll";
   }
 
+  function wantPagerHeader() {
+    return readPref("getPagerHeaderBar", true) !== false;
+  }
+
   function applyModeClasses() {
     const view = $("readerView");
     const scroll = $("readerScroll");
@@ -80,20 +84,21 @@
     const nav = $("novelFooterNav");
     if (!view || !scroll) return;
     const paged = isPagedMode();
+    const showHead = paged && wantPagerHeader();
     view.classList.toggle("paged-active", paged);
     scroll.classList.toggle("paged-mode", paged);
     scroll.classList.toggle("anim-slide", paged && P.mode === "slide");
     scroll.classList.toggle("anim-cover", paged && P.mode === "cover");
     scroll.classList.toggle("anim-none", paged && P.mode === "none");
     if (head) {
-      head.classList.toggle("hidden", !paged);
-      head.setAttribute("aria-hidden", String(!paged));
+      head.classList.toggle("hidden", !showHead);
+      head.setAttribute("aria-hidden", String(!showHead));
     }
     if (foot) {
       foot.classList.toggle("hidden", !paged);
       foot.setAttribute("aria-hidden", String(!paged));
     }
-    syncClockTimer(paged);
+    syncClockTimer(showHead);
     if (strip && P.active) strip.classList.toggle("hidden", paged);
     if (nav && P.active) nav.classList.toggle("hidden", paged);
     if (!paged) {
@@ -120,13 +125,16 @@
     const totalCh = Math.max(1, Number((info && info.totalChapters) || 1));
     const pageFrac = P.totalPages <= 1 ? 1 : (P.page + 1) / P.totalPages;
     const bookPct = clamp(Math.round((((chIndex - 1) + pageFrac) / totalCh) * 100), 1, 100);
+    const showHead = wantPagerHeader();
     const headTitleEl = $("pagerHeadTitle");
     const headMetaEl = $("pagerHeadMeta");
-    if (headTitleEl) headTitleEl.textContent = chTitle || bookTitle;
-    if (headMetaEl) headMetaEl.textContent = formatClockNow();
+    if (showHead) {
+      if (headTitleEl) headTitleEl.textContent = chTitle || bookTitle;
+      if (headMetaEl) headMetaEl.textContent = formatClockNow();
+    }
     const titleEl = $("pagerFootTitle");
     const metaEl = $("pagerFootMeta");
-    if (titleEl) titleEl.textContent = bookTitle || ("全书进度 " + bookPct + "%");
+    if (titleEl) titleEl.textContent = showHead ? (bookTitle || ("全书进度 " + bookPct + "%")) : (chTitle || bookTitle);
     if (metaEl) metaEl.textContent = "第 " + (P.page + 1) + "/" + P.totalPages + " 页 · " + bookPct + "%";
   }
 
@@ -177,6 +185,7 @@
     const viewEl = $("readerView");
     const headEl = $("readerPagerHead");
     const footEl = $("readerPagerFoot");
+    art.style.height = "";
     const headH = (headEl && !headEl.classList.contains("hidden")) ? Math.ceil(headEl.getBoundingClientRect().height || 0) : 0;
     const footH = (footEl && !footEl.classList.contains("hidden")) ? Math.ceil(footEl.getBoundingClientRect().height || 0) : 0;
     const padY = scrollCs ? ((parseFloat(scrollCs.paddingTop) || 0) + (parseFloat(scrollCs.paddingBottom) || 0)) : 16;

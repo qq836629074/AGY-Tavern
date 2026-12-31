@@ -201,7 +201,7 @@ button, input, textarea { font-family: inherit; color: inherit; }
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: calc(10px + env(safe-area-inset-top, 0px)) 16px 10px;
+  padding: calc(10px + var(--reader-safe-top, env(safe-area-inset-top, 0px))) 16px 10px;
   background: var(--bg-topbar);
   backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--border);
@@ -262,7 +262,7 @@ button, input, textarea { font-family: inherit; color: inherit; }
   .shelf-header {
     flex-wrap: wrap;
     row-gap: 6px;
-    padding: calc(8px + env(safe-area-inset-top, 0px)) 10px 8px;
+    padding: calc(8px + var(--reader-safe-top, env(safe-area-inset-top, 0px))) 10px 8px;
   }
   .shelf-tab {
     font-size: 13px;
@@ -284,7 +284,7 @@ button, input, textarea { font-family: inherit; color: inherit; }
   width: 100%;
   max-width: 1080px;
   margin: 0 auto;
-  padding: 16px 16px calc(28px + env(safe-area-inset-bottom, 0px));
+  padding: 16px 16px calc(28px + var(--reader-safe-bottom, env(safe-area-inset-bottom, 0px)));
   flex: 1;
 }
 .shelf-grid {
@@ -588,7 +588,7 @@ button, input, textarea { font-family: inherit; color: inherit; }
 .bar-icon-btn.active { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
 .more-popover {
   position: fixed;
-  top: calc(54px + env(safe-area-inset-top, 0px));
+  top: calc(54px + var(--reader-safe-top, env(safe-area-inset-top, 0px)));
   right: 12px;
   z-index: 48;
   min-width: 176px;
@@ -1587,6 +1587,18 @@ button, input, textarea { font-family: inherit; color: inherit; }
   font-variant-numeric: tabular-nums;
 }
 
+/* Classic minimalist paged layout (restores pre-v0.8.3 borderless & headerless style) */
+:root.pager-classic-minimal .pager-head {
+  display: none !important;
+}
+:root.pager-classic-minimal .pager-foot {
+  border-top: none;
+}
+:root.pager-classic-minimal .reader-scroll.paged-mode {
+  padding-top: calc(10px + var(--reader-safe-top, env(safe-area-inset-top, 0px)));
+  padding-bottom: 4px;
+}
+
 /* Landscape / wide: Legado-style edge-to-edge full screen with tight top/bottom breathing room;
  * placed AFTER base .pager-head / .pager-foot so source order never overrides compact padding.
  * cutout avoidance is opt-in via :root.landscape-avoid-cutout. */
@@ -1618,6 +1630,10 @@ button, input, textarea { font-family: inherit; color: inherit; }
   }
   .reader-scroll.paged-mode {
     padding: 6px 0 2px;
+  }
+  :root.pager-classic-minimal .reader-scroll.paged-mode {
+    padding-top: 8px;
+    padding-bottom: 2px;
   }
   .reader-scroll.paged-mode .paged-viewport {
     padding-left: var(--pager-pad-x, 16px);

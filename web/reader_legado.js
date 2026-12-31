@@ -2958,8 +2958,9 @@
       const pendingTitle = (tocEntry && tocEntry.title) || ("第 " + (targetIdx + 1) + " 章");
       if ($("readerTitle")) $("readerTitle").textContent = pendingTitle;
       if ($("stripBookTitle")) $("stripBookTitle").textContent = bk.name + " · " + pendingTitle;
-      if ($("pagerHeadTitle")) $("pagerHeadTitle").textContent = pendingTitle;
-      if ($("pagerFootTitle")) $("pagerFootTitle").textContent = bk.name || pendingTitle;
+      const showPagerHead = !(window.__agyReaderPrefs && typeof window.__agyReaderPrefs.getPagerHeaderBar === "function" && !window.__agyReaderPrefs.getPagerHeaderBar());
+      if (showPagerHead && $("pagerHeadTitle")) $("pagerHeadTitle").textContent = pendingTitle;
+      if ($("pagerFootTitle")) $("pagerFootTitle").textContent = showPagerHead ? (bk.name || pendingTitle) : pendingTitle;
       const art = $("readerArticle");
       if (art) {
         clearEl(art);

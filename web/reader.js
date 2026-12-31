@@ -40,7 +40,7 @@
       fontSize: 18, customFontSize: false, lineHeight: 1.75, fontFamily: "sans", moyu: false,
       pageMode: "scroll", brightness: 100, eyeCare: false, hideStatusBar: false,
       lastDayTheme: "parchment", lastNightTheme: "midnight", tocOrder: "asc",
-      orientation: "auto", wideLayout: "single", landscapeAvoidCutout: false,
+      orientation: "auto", wideLayout: "single", landscapeAvoidCutout: false, pagerHeaderBar: true,
     },
   };
   const defaultFontSize = () => (window.matchMedia && window.matchMedia("(min-width: 900px) and (hover: hover)").matches ? 17 : 18);
@@ -140,6 +140,7 @@
         S.prefs.orientation = ORIENTATIONS.some((o) => o.id === p.orientation) ? p.orientation : "auto";
         S.prefs.wideLayout = p.wideLayout === "dual" ? "dual" : "single";
         S.prefs.landscapeAvoidCutout = Boolean(p.landscapeAvoidCutout);
+        S.prefs.pagerHeaderBar = p.pagerHeaderBar !== false;
       }
     } catch (_) {}
     applyPrefs();
@@ -160,6 +161,7 @@
     if (S.prefs.eyeCare) root.dataset.eyeCare = "1";
     else delete root.dataset.eyeCare;
     root.classList.toggle("landscape-avoid-cutout", Boolean(S.prefs.landscapeAvoidCutout));
+    root.classList.toggle("pager-classic-minimal", S.prefs.pagerHeaderBar === false);
     writePersistentItem(PREFS_KEY, JSON.stringify(S.prefs));
     syncNativeSystemBars();
     const rv = $("readerView");
@@ -184,6 +186,9 @@
     },
     getWideLayout() {
       return S.prefs.wideLayout === "dual" ? "dual" : "single";
+    },
+    getPagerHeaderBar() {
+      return S.prefs.pagerHeaderBar !== false;
     },
   };
 
@@ -1845,6 +1850,26 @@
         avoidCutoutBtn.textContent = S.prefs.landscapeAvoidCutout ? "已开启" : "已关闭";
       });
 
+      const phGroup = h("div", { cls: "seg-group" });
+      [{ id: "symmetric", val: true, label: "对称页眉与框" }, { id: "classic", val: false, label: "经典无顶栏" }].forEach((opt) => {
+        const isOn = (S.prefs.pagerHeaderBar !== false) === opt.val;
+        const b = h("button", { cls: "seg-btn" + (isOn ? " active" : ""), type: "button" }, opt.label);
+        b.addEventListener("click", () => {
+          S.prefs.pagerHeaderBar = opt.val;
+          applyPrefs();
+          phGroup.querySelectorAll(".seg-btn").forEach((x) => x.classList.remove("active"));
+          b.classList.add("active");
+          const pagedNow = Boolean(window.ReaderPager && window.ReaderPager.isPaged());
+          showToast(
+            opt.val
+              ? (pagedNow ? "已开启上下对称页眉与分割线" : "已选对称页眉与分割线（左右翻页模式生效）")
+              : (pagedNow ? "已还原经典极简无顶栏排版" : "已选经典无顶栏排版（左右翻页模式生效）"),
+            2000
+          );
+        });
+        phGroup.append(b);
+      });
+
       const rows = [
         h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "字号与字体（14px ~ 36px）"), h("div", { cls: "stepper-pill" }, minusBtn, fsVal, plusBtn), ffGroup),
         h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "行距（1.5 ~ 2.2）"), h("div", { cls: "range-row" }, lhRange, lhVal)),
@@ -1854,8 +1879,13 @@
         ),
         h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "配色主题（与完整版共享）"), tRow),
       ];
+      const rvNow = $("readerView");
+      const inNovelMode = S.view === "novel" || Boolean(rvNow && !rvNow.classList.contains("hidden") && rvNow.dataset.legadoOnline === "1");
       if (S.view === "novel") {
         rows.push(h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "翻页模式"), pmGroup));
+      }
+      if (inNovelMode) {
+        rows.push(h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "📑 分页页眉与分割线（可还原旧版）"), phGroup));
       }
       rows.push(h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "📱 屏幕方向（退出阅读器自动恢复）"), orGroup));
       rows.push(h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "↔️ 横屏 / 宽屏排版"), wlGroup));

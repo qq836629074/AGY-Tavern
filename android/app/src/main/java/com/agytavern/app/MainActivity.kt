@@ -665,20 +665,25 @@ class MainActivity : AppCompatActivity() {
         ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
             val density = resources.displayMetrics.density.coerceAtLeast(1f)
             val cutout = insets.displayCutout
-            val cutoutLeftDp = ((cutout?.safeInsetLeft ?: 0) / density + 0.5f).toInt()
-            val cutoutRightDp = ((cutout?.safeInsetRight ?: 0) / density + 0.5f).toInt()
+            val cutoutInsets = insets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            val cutoutLeftPx = maxOf(cutout?.safeInsetLeft ?: 0, cutoutInsets.left)
+            val cutoutRightPx = maxOf(cutout?.safeInsetRight ?: 0, cutoutInsets.right)
+            val cutoutTopPx = maxOf(cutout?.safeInsetTop ?: 0, cutoutInsets.top)
+            val cutoutLeftDp = (cutoutLeftPx / density + 0.5f).toInt()
+            val cutoutRightDp = (cutoutRightPx / density + 0.5f).toInt()
             val landscape = isCurrentlyLandscape()
             if (isVnFullscreen) {
                 view.setPadding(0, 0, 0, 0)
                 lastSafeTopDp = 0
             } else {
                 val status = insets.getInsets(WindowInsetsCompat.Type.statusBars())
+                val statusAlways = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.statusBars())
                 val nav = insets.getInsets(WindowInsetsCompat.Type.navigationBars())
                 val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
-                val topPad = if (landscape || isImmersiveStatusBar) {
-                    0
-                } else {
-                    maxOf(status.top, cutout?.safeInsetTop ?: 0)
+                val topPad = when {
+                    landscape -> 0
+                    isImmersiveStatusBar -> cutoutTopPx
+                    else -> maxOf(status.top, statusAlways.top, cutoutTopPx)
                 }
                 val bottomPad = maxOf(nav.bottom, ime.bottom)
                 view.setPadding(0, topPad, 0, bottomPad)
@@ -1022,6 +1027,9 @@ class MainActivity : AppCompatActivity() {
         if (hasFocus) {
             applySystemBarStyle(currentSystemBarBgColor, currentSystemBarIsLight)
             syncSystemBarVisibility()
+            if (::rootContainer.isInitialized) {
+                ViewCompat.requestApplyInsets(rootContainer)
+            }
         }
     }
 
