@@ -40,6 +40,9 @@
     lastCueKey: "",
     lastCueTs: 0,
     lastSpokeActorKey: "",
+    floorCgFloor: null,
+    floorCgShowBg: true,
+    floorCgIndex: 0,
   };
 
   function _esc(s) {
@@ -1128,7 +1131,30 @@
     VN.lastSpeakers = list.slice(0, 2);
   }
 
-  function _applySceneBackground(location, timeStr) {
+  function _getCurrentFloorInfo(sess) {
+    var allMsgs = (sess && Array.isArray(sess.messages)) ? sess.messages : [];
+    var lastAsst = null;
+    for (var i = allMsgs.length - 1; i >= 0; i--) {
+      if (allMsgs[i] && allMsgs[i].role === "assistant") {
+        lastAsst = allMsgs[i];
+        break;
+      }
+    }
+    var curFloor = lastAsst ? Number(lastAsst.floor) : Number((sess && sess.current_floor) || 0);
+    var list = Array.isArray(sess && sess.floor_cgs) ? sess.floor_cgs : [];
+    var matched = list.filter(function (c) { return c && c.url && String(c.floor) === String(curFloor); });
+    if (!matched.length && sess && sess.current_floor != null && Number(sess.current_floor) !== curFloor) {
+      var fallbackFloor = Number(sess.current_floor);
+      var fbMatched = list.filter(function (c) { return c && c.url && String(c.floor) === String(fallbackFloor); });
+      if (fbMatched.length) {
+        curFloor = fallbackFloor;
+        matched = fbMatched;
+      }
+    }
+    return { floor: curFloor, cgs: matched };
+  }
+
+  function _applySceneBackground(location, timeStr, overrideCgUrl) {
     var loc = String(location || "").trim();
     var period = U._detectTimePeriod(timeStr);
     var cached = VN.sceneCache[loc] || { url: null, category: U._classifySceneCategory(loc), source: "procedural" };
@@ -1140,8 +1166,10 @@
     var slot1 = document.getElementById("vnBgSlot1");
     if (!slot0 || !slot1) return;
 
+    var targetUrl = String(overrideCgUrl || "") || cached.url || "";
+    var isCgBg = Boolean(overrideCgUrl);
     var locChanged = !!(loc && loc !== VN.lastLocation);
-    var urlChanged = !!(cached.url && cached.url !== VN.lastAppliedBgUrl);
+    var urlChanged = targetUrl !== VN.lastAppliedBgUrl;
     if (locChanged || urlChanged) {
       VN.bgActiveSlot = VN.bgActiveSlot === 0 ? 1 : 0;
       VN.lastLocation = loc;
@@ -1157,14 +1185,16 @@
 
     var activeEl = VN.bgActiveSlot === 0 ? slot0 : slot1;
     var inactiveEl = VN.bgActiveSlot === 0 ? slot1 : slot0;
-    if (cached.url) {
-      VN.lastAppliedBgUrl = cached.url;
+    if (targetUrl) {
+      VN.lastAppliedBgUrl = targetUrl;
       activeEl.innerHTML = "";
-      activeEl.style.backgroundImage = 'url("' + cached.url.replace(/"/g, '\\"') + '")';
+      activeEl.style.backgroundImage = 'url("' + targetUrl.replace(/"/g, '\\"') + '")';
       activeEl.classList.remove("vn-bg-proc");
-    } else if (!activeEl.style.backgroundImage || activeEl.style.backgroundImage === "none" || locChanged) {
+      activeEl.classList.toggle("vn-bg-cg", isCgBg);
+    } else if (!activeEl.style.backgroundImage || activeEl.style.backgroundImage === "none" || locChanged || urlChanged) {
       VN.lastAppliedBgUrl = "";
       activeEl.style.backgroundImage = "none";
+      activeEl.classList.remove("vn-bg-cg");
       activeEl.classList.add("vn-bg-proc");
       activeEl.innerHTML = U._buildProceduralSvg(cached.category, period);
     }
@@ -1610,8 +1640,45 @@
       voiceBtn.classList.toggle("active", VN.voiceMode !== "off");
     }
 
-    _applySceneBackground(loc, timeStr);
-    _triggerSceneResolve(loc, timeStr);
+    var floorCgInfo = _getCurrentFloorInfo(sess);
+    if (VN.floorCgFloor !== floorCgInfo.floor) {
+      VN.floorCgFloor = floorCgInfo.floor;
+      VN.floorCgIndex = 0;
+      VN.floorCgShowBg = true;
+    }
+    var curCgs = floorCgInfo.cgs;
+    var activeCg = curCgs.length ? curCgs[Math.max(0, Math.min(curCgs.length - 1, VN.floorCgIndex))] : null;
+    var showingFloorCg = Boolean(activeCg && VN.floorCgShowBg);
+    root.classList.toggle("vn-cg-active", showingFloorCg);
+
+    var cgBar = document.getElementById("vnFloorCgBar");
+    if (cgBar) {
+      if (activeCg && !VN.uiHidden) {
+        var cgIdSafe = String(activeCg.id || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+        var cgFnSafe = String(activeCg.filename || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+        var multiBtns = curCgs.length > 1
+          ? '<button class="vn-cg-pill-btn" type="button" title="上一张 CG" onclick="vnCycleFloorCg(-1)">◀</button>' +
+            '<span class="vn-cg-pill-cnt">' + (Math.min(curCgs.length - 1, VN.floorCgIndex) + 1) + "/" + curCgs.length + "</span>" +
+            '<button class="vn-cg-pill-btn" type="button" title="下一张 CG" onclick="vnCycleFloorCg(1)">▶</button>'
+          : "";
+        cgBar.innerHTML =
+          '<span class="vn-cg-pill-tag">🖼️ F' + floorCgInfo.floor + " 剧情 CG</span>" +
+          multiBtns +
+          '<button class="vn-cg-pill-btn" type="button" title="灯箱全屏查看原图" onclick="if(typeof openFloorCgLightbox===\'function\') openFloorCgLightbox(\'' + cgIdSafe + '\')">🔍 放大</button>' +
+          '<button class="vn-cg-pill-btn" type="button" title="在事件 CG 与场景立绘间切换" onclick="vnToggleFloorCgMode()">' + (showingFloorCg ? "👤 切立绘" : "🖼️ 看 CG") + "</button>" +
+          '<button class="vn-cg-pill-btn" type="button" title="使用外部生图引擎重绘本楼 CG" onclick="if(typeof triggerFloorCgFromStage===\'function\') triggerFloorCgFromStage(' + floorCgInfo.floor + ', { redrawFromId: \'' + cgIdSafe + '\' })">🎨</button>' +
+          '<button class="vn-cg-pill-btn danger" type="button" title="删除此剧情 CG" onclick="if(typeof deleteFloorCg===\'function\') deleteFloorCg(\'' + cgIdSafe + '\', \'' + cgFnSafe + '\')">🗑️</button>';
+        cgBar.style.display = "inline-flex";
+      } else {
+        cgBar.style.display = "none";
+        cgBar.innerHTML = "";
+      }
+    }
+
+    _applySceneBackground(loc, timeStr, showingFloorCg ? activeCg.url : "");
+    if (!showingFloorCg) {
+      _triggerSceneResolve(loc, timeStr);
+    }
     _scheduleAutoAdvance();
   }
 
@@ -1670,6 +1737,7 @@
         '          <button class="vn-menu-item" type="button" onclick="vnCloseStageMenu();vnOpenSpriteCandidatePicker()">🔎 多源选立绘 / 换图</button>' +
         '          <button class="vn-menu-item" type="button" onclick="vnCloseStageMenu();vnOpenSpriteCropper()">✂️ 裁剪当前立绘（对准人脸）</button>' +
         '          <button class="vn-menu-item" type="button" onclick="vnCloseStageMenu();vnOpenSceneCandidatePicker()">🖼️ 多源选场景背景</button>' +
+        '          <button class="vn-menu-item" type="button" onclick="vnCloseStageMenu();vnTriggerCurrentFloorCg()">🎨 绘制本楼 16:9 剧情 CG</button>' +
         '          <button class="vn-menu-item" type="button" onclick="vnCloseStageMenu();vnTriggerSceneUpload()">📁 上传本地场景图</button>' +
         '          <button class="vn-menu-item" type="button" onclick="vnCloseStageMenu();vnTriggerPackImport()">📦 导入角色立绘包 (.zip/多图)</button>' +
         '          <button class="vn-menu-item" type="button" onclick="vnCloseStageMenu();vnAutoPopulateAll()">✨ 一键全团自动配图</button>' +
@@ -1684,6 +1752,7 @@
         '      <button id="vnExitModeBtn" class="vn-hud-btn" type="button" style="display:none" onclick="setStageDisplayMode(\'scroll\')" title="退出 Galgame 返回卷轴模式">📜 卷轴</button>' +
         "    </div>" +
         "  </div>" +
+        '  <div id="vnFloorCgBar" class="vn-floor-cg-bar" style="display:none;" onmousedown="event.stopPropagation()" onclick="event.stopPropagation()"></div>' +
         '  <div id="vnBusyBanner" class="vn-busy-banner" style="display:none;"></div>' +
         '  <div id="vnSpriteStage" class="vn-sprite-stage"></div>' +
         '  <div id="vnChoicesOverlay" class="vn-choices-overlay" style="display:none;" onmousedown="event.stopPropagation()" onclick="event.stopPropagation()"></div>' +
@@ -1733,7 +1802,7 @@
       return;
     }
     if (VN.choicesOpen || VN.backlogOpen) return;
-    if (ev && ev.target && ev.target.closest && ev.target.closest("button,input,textarea,a,.vn-hud-bar,.vn-stage-menu,.vn-choices-overlay,.vn-choices-stack,.vn-backlog-modal,.vn-sprite-img,.vn-sprite-placeholder,.vn-touch-bubble")) {
+    if (ev && ev.target && ev.target.closest && ev.target.closest("button,input,textarea,a,.vn-hud-bar,.vn-floor-cg-bar,.vn-stage-menu,.vn-choices-overlay,.vn-choices-stack,.vn-backlog-modal,.vn-sprite-img,.vn-sprite-placeholder,.vn-touch-bubble")) {
       return;
     }
     // Commercial Galgame feel: first click completes typing immediately; second click advances page
@@ -1916,6 +1985,13 @@
       return;
     }
     var msgs = DATA.active_session.messages || [];
+    var cgByFloor = {};
+    (Array.isArray(DATA.active_session.floor_cgs) ? DATA.active_session.floor_cgs : []).forEach(function (cg) {
+      if (!cg || !cg.url) return;
+      var fk = String(cg.floor);
+      if (!cgByFloor[fk]) cgByFloor[fk] = [];
+      cgByFloor[fk].push(cg);
+    });
     // Archived (压缩旧剧情) floors are folded by default; expand on demand.
     var archivedCount = 0;
     msgs.forEach(function (m) { if (m && m.archived_dossier_id) archivedCount += 1; });
@@ -1924,10 +2000,18 @@
       var who = m.role === "user" ? (DATA.active_session.persona_name || "主角") : (DATA.active_session.character_name || "剧场");
       var body = String(m.content || "").replace(/<tavern_meta>[\s\S]*?(<\/tavern_meta>|$)/gi, "").trim();
       var archTag = m.archived_dossier_id ? ' <span class="vn-backlog-arch-tag">已压缩</span>' : "";
+      var fcgs = cgByFloor[String(m.floor)] || [];
+      var cgStrip = fcgs.length
+        ? '<div class="vn-backlog-cg-row">' + fcgs.map(function (cg) {
+            var cid = String(cg.id || "").replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+            return '<button type="button" class="vn-backlog-cg-thumb" title="点击灯箱放大查看剧情 CG" onclick="event.stopPropagation();if(typeof openFloorCgLightbox===\'function\') openFloorCgLightbox(\'' + cid + '\')"><img src="' + U._esc(cg.url) + '" alt="F' + (m.floor || 0) + ' CG" loading="lazy" /><span>🖼️ CG</span></button>';
+          }).join("") + "</div>"
+        : "";
       return (
         '<div class="vn-backlog-item' + (m.archived_dossier_id ? " archived" : "") + '">' +
         '<div class="vn-backlog-who">F' + (m.floor || 0) + " · " + U._esc(who) + archTag + "</div>" +
         '<div class="vn-backlog-txt">' + U._esc(body).replace(/\n/g, "<br/>") + "</div>" +
+        cgStrip +
         "</div>"
       );
     };
@@ -1950,6 +2034,35 @@
     if (VN.backlogOpen) vnToggleBacklog(true);
   }
   window.vnToggleBacklogArchived = vnToggleBacklogArchived;
+
+  function vnToggleFloorCgMode() {
+    VN.floorCgShowBg = !VN.floorCgShowBg;
+    VN.lastAppliedBgUrl = "";
+    U._renderVnView({ skipTyping: true });
+    U._notify(VN.floorCgShowBg ? "🖼️ 已切换为当前楼层 16:9 剧情 CG 展示" : "👤 已切回场景背景与角色立绘");
+  }
+  window.vnToggleFloorCgMode = vnToggleFloorCgMode;
+
+  function vnCycleFloorCg(delta) {
+    if (typeof DATA === "undefined" || !DATA.active_session) return;
+    var list = Array.isArray(DATA.active_session.floor_cgs) ? DATA.active_session.floor_cgs : [];
+    var matched = list.filter(function (c) { return c && c.url && String(c.floor) === String(VN.floorCgFloor); });
+    if (matched.length < 2) return;
+    VN.floorCgIndex = (VN.floorCgIndex + (delta || 1) + matched.length) % matched.length;
+    VN.floorCgShowBg = true;
+    VN.lastAppliedBgUrl = "";
+    U._renderVnView({ skipTyping: true });
+  }
+  window.vnCycleFloorCg = vnCycleFloorCg;
+
+  function vnTriggerCurrentFloorCg() {
+    if (typeof DATA === "undefined" || !DATA.active_session) return;
+    var fl = VN.floorCgFloor != null ? Number(VN.floorCgFloor) : Number(DATA.active_session.current_floor || 0);
+    if (typeof triggerFloorCgFromStage === "function") {
+      triggerFloorCgFromStage(fl);
+    }
+  }
+  window.vnTriggerCurrentFloorCg = vnTriggerCurrentFloorCg;
 
   async function vnQuickSave() {
     try {

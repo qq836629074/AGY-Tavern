@@ -5,10 +5,12 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.res.AssetManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
@@ -21,18 +23,66 @@ class TavernService : Service() {
     companion object {
         const val CHANNEL_ID = "agy_tavern_service"
         const val NOTIF_ID = 1001
+        private const val WAKE_LOCK_TIMEOUT_MS = 6L * 60L * 1000L
         @Volatile
         var activePort: Int = 0
         @Volatile
         var lastError: String? = null
+        @Volatile
+        var instance: TavernService? = null
     }
 
     private val executor = Executors.newSingleThreadExecutor()
+    private val genLock = Any()
+    private var genWakeLock: PowerManager.WakeLock? = null
+    @Volatile
+    private var isGeneratingNow: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         createNotificationChannel()
         startForeground(NOTIF_ID, buildNotification("正在启动 AGY-Tavern 本地酒馆引擎..."))
+    }
+
+    @JvmName("setGenerationActive")
+    fun setGenerationActive(active: Boolean, activeCount: Int) {
+        synchronized(genLock) {
+            isGeneratingNow = active
+            try {
+                if (active) {
+                    if (genWakeLock == null) {
+                        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                        genWakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AGYTavern:GenerationKeepAlive")?.apply {
+                            setReferenceCounted(false)
+                        }
+                    }
+                    genWakeLock?.acquire(WAKE_LOCK_TIMEOUT_MS)
+                } else {
+                    if (genWakeLock?.isHeld == true) {
+                        genWakeLock?.release()
+                    }
+                }
+            } catch (_: Throwable) {
+            }
+            try {
+                val nm = getSystemService(NotificationManager::class.java)
+                val port = activePort
+                val label = if (active) {
+                    if (activeCount > 1) {
+                        "⚡ 正在后台生成 $activeCount 路剧情（防锁屏断连保活中）…"
+                    } else {
+                        "⚡ 正在后台生成剧情（防锁屏断连保活中）…"
+                    }
+                } else if (port > 0) {
+                    "AGY-Tavern 运行中 · 127.0.0.1:$port"
+                } else {
+                    "AGY-Tavern 本地引擎运行中"
+                }
+                nm?.notify(NOTIF_ID, buildNotification(label))
+            } catch (_: Throwable) {
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -87,6 +137,10 @@ class TavernService : Service() {
                 }
                 val port = mod.callAttr("start_server", writableDir.absolutePath, 8765).toInt()
                 activePort = port
+                try {
+                    mod.callAttr("register_android_generation_service", this)
+                } catch (_: Throwable) {
+                }
                 val nm = getSystemService(NotificationManager::class.java)
                 nm.notify(NOTIF_ID, buildNotification("AGY-Tavern 运行中 · 127.0.0.1:$port"))
             } catch (e: Throwable) {
@@ -162,6 +216,17 @@ class TavernService : Service() {
     }
 
     override fun onDestroy() {
+        instance = null
+        synchronized(genLock) {
+            try {
+                if (genWakeLock?.isHeld == true) {
+                    genWakeLock?.release()
+                }
+            } catch (_: Throwable) {
+            }
+            genWakeLock = null
+            isGeneratingNow = false
+        }
         executor.execute {
             try {
                 if (Python.isStarted()) {

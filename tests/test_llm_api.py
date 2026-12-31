@@ -434,7 +434,7 @@ class LLMApiModeTests(unittest.TestCase):
 
         # 2) End-to-end rolling overflow auto-summary + context-aware fallback meta when RP model omits <tavern_meta>
         self.store.start_session("su_xingci", session_id="api_overflow_sess")
-        for i in range(10):
+        for i in range(14):
             self.store.commit_turn(
                 user_input=f"第{i + 1}步行动：检查旧书馆与一次性道具。",
                 assistant_reply=f"第{i + 1}步剧情回复：已使用一次性星图并记录奖励 200 元。",
@@ -501,7 +501,7 @@ class LLMApiModeTests(unittest.TestCase):
         try:
             base = f"http://127.0.0.1:{t_port}"
             headers = {"Content-Type": "application/json", "Origin": base}
-            # Configure context_turns=4 (window_nodes=8, stride=8 -> overflows at 19 nodes) to trigger rolling summary!
+            # Configure context_turns=4 (window_nodes=8, stride=16 -> overflows at >24 nodes) to trigger rolling summary!
             self.mgr.save_profile(
                 {
                     "id": "mock_overflow",

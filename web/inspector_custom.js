@@ -253,10 +253,24 @@ function renderSessionBillingBox(sess) {
     ? ` · 约 ￥${est.cost < 0.01 ? est.cost.toFixed(4) : est.cost.toFixed(2)}${est.isEstimatedHint ? "(参考)" : ""}`
     : "";
   const rtPart = rt > 0 ? ` · 思 ${fmtK(rt)}` : "";
+  // Surface latest turn hot Prefix Cache hit rate directly in the stage stats box
+  let lastTurnCacheHtml = "";
+  const msgs = (sess && Array.isArray(sess.messages)) ? sess.messages : [];
+  for (let i = msgs.length - 1; i >= 0; i--) {
+    const mu = msgs[i] && msgs[i].usage;
+    if (mu && Number(mu.prompt_tokens || 0) > 0) {
+      const lpt = Number(mu.prompt_tokens || 0);
+      const lct = Number(mu.cached_tokens || 0);
+      const lpct = mu.hit_rate != null ? Number(mu.hit_rate) : Math.min(100, Math.round((lct * 100) / lpt));
+      const badgeCls = lpct >= 50 ? "green" : (lpct > 0 ? "accent" : "");
+      lastTurnCacheHtml = `<span class="tag ${badgeCls}" style="font-size:10.5px;padding:1px 6px;cursor:pointer;" onclick="if(typeof openPromptInspectorModal==='function') openPromptInspectorModal()" title="点击透视本轮上下文前缀缓存：输入 ${lpt}t，命中 ${lct}t">${lpct > 0 ? `🔥 本轮热缓存 ${lpct}%` : "🧊 本轮冷启动"}</span>`;
+      break;
+    }
+  }
   return `
     <div class="insp-billing-box" title="本局已记录 ${turns} 轮 API 消耗：总输入 ${pt} / 命中缓存 ${ct} (${pct}%) / 总输出 ${ot}${rt > 0 ? ` / 思考 ${rt}` : ""}">
-      <span>📊 本局账单（${turns}轮）</span>
-      <span>入 ${fmtK(pt)} · 缓存 ${pct}% · 出 ${fmtK(ot)}${rtPart}<strong>${esc(costTxt)}</strong></span>
+      <span style="display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;">📊 本局账单（${turns}轮）${lastTurnCacheHtml}</span>
+      <span>入 ${fmtK(pt)} · 累计缓存 ${pct}% · 出 ${fmtK(ot)}${rtPart}<strong>${esc(costTxt)}</strong></span>
       ${roleBreakdownHtml}
     </div>
   `;

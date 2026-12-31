@@ -257,6 +257,7 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             fact_id=str(body.get("fact_id") or ""),
             pinned=body.get("pinned") if "pinned" in body else None,
             importance=body.get("importance") if "importance" in body else None,
+            facts_list=body.get("facts_list") if isinstance(body.get("facts_list"), list) else None,
             session_id=body.get("session_id"),
         )
         handler._send_json({"ok": True, **res})

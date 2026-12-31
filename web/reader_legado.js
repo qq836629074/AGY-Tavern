@@ -1407,12 +1407,12 @@
             on: { click: () => { if (fileInput) fileInput.click(); } },
           }, "📂 选择本地 .json / .txt 书源文件");
 
-          // 3. Remote URL Import
+          // 3. Remote URL Import (supports http(s):// as well as legado:// / yuedu:// deep-links)
           const urlInput = h("input", {
             cls: "field-input",
             id: "legadoRemoteUrlInput",
-            type: "url",
-            placeholder: "https://example.com/sources.json",
+            type: "text",
+            placeholder: "https://... 或粘贴 legado://import/bookSource?src=...",
           });
           const urlBtn = h("button", {
             cls: "btn-outline",
@@ -1421,8 +1421,8 @@
             on: {
               click: async () => {
                 const u = urlInput.value.trim();
-                if (!u) { showToast("请输入书源远程 URL"); return; }
-                if (!/^https?:\/\//i.test(u)) { showToast("URL 需以 http:// 或 https:// 开头"); return; }
+                if (!u) { showToast("请输入书源远程 URL 或 legado:// 导入链接"); return; }
+                if (!/^(?:https?|legado|yuedu):\/\//i.test(u)) { showToast("链接需以 http://、https:// 或 legado:// 开头"); return; }
                 urlBtn.disabled = true;
                 urlBtn.textContent = "拉取中…";
                 try {
@@ -2958,7 +2958,8 @@
       const pendingTitle = (tocEntry && tocEntry.title) || ("第 " + (targetIdx + 1) + " 章");
       if ($("readerTitle")) $("readerTitle").textContent = pendingTitle;
       if ($("stripBookTitle")) $("stripBookTitle").textContent = bk.name + " · " + pendingTitle;
-      if ($("pagerFootTitle")) $("pagerFootTitle").textContent = pendingTitle;
+      if ($("pagerHeadTitle")) $("pagerHeadTitle").textContent = pendingTitle;
+      if ($("pagerFootTitle")) $("pagerFootTitle").textContent = bk.name || pendingTitle;
       const art = $("readerArticle");
       if (art) {
         clearEl(art);
@@ -3657,6 +3658,7 @@
     openChapter: (bookId, idx, opts) => openOnlineBook(bookId, idx, opts),
     pagerHooks: {
       getChapterInfo: () => (L.onlineBook && L.onlineChapter) ? {
+        bookTitle: L.onlineBook.name || "",
         chapterTitle: L.onlineChapter.title || ("第 " + (Number(L.onlineChapter.index || 0) + 1) + " 章"),
         chapterIndex: Number(L.onlineChapter.index || 0) + 1,
         totalChapters: Number(L.onlineChapter.total_chapters || L.onlineToc.length || 1),

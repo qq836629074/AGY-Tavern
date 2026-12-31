@@ -669,14 +669,14 @@ class CopilotAndDistillTests(unittest.TestCase):
                 session_id="win_align_sess",
             )
 
-            # Advance 25 turns so chain length grows from 1 -> 51, crossing window_nodes(32)+stride(8)=40
-            for turn in range(1, 26):
+            # Advance 29 turns so chain length grows from 1 -> 59, crossing window_nodes(32)+stride(16)=48
+            for turn in range(1, 30):
                 store.commit_turn(
                     user_input=f"第 {turn} 轮玩家行动",
                     assistant_reply=f"第 {turn} 轮剧情推进。",
                     session_id=sess["id"],
                 )
-                if turn >= 21:
+                if turn >= 25:
                     prep = store.prepare_turn(f"第 {turn + 1} 轮测试", session_id=sess["id"], recent_turns=16)
                     self.assertGreater(len(prep["recent_history"]), 0)
                     self.assertEqual(
@@ -690,16 +690,16 @@ class CopilotAndDistillTests(unittest.TestCase):
             st1 = web_ui.build_state_payload(store)
             self.assertEqual(len(st1["sessions"]), 1)
             self.assertEqual(st1["sessions"][0]["char_label"], "窗口测试角色")
-            self.assertEqual(st1["sessions"][0]["floor"], 50)
+            self.assertEqual(st1["sessions"][0]["floor"], 58)
             self.assertEqual(len(web_ui._SESSION_LIST_CACHE), 1)
 
             st2 = web_ui.build_state_payload(store)
-            self.assertEqual(st2["sessions"][0]["floor"], 50)
+            self.assertEqual(st2["sessions"][0]["floor"], 58)
             self.assertEqual(st2["sessions"][0]["char_label"], "窗口测试角色")
 
             store.commit_turn("第 26 轮", "第 26 轮回复", session_id=sess["id"])
             st3 = web_ui.build_state_payload(store)
-            self.assertEqual(st3["sessions"][0]["floor"], 52)
+            self.assertEqual(st3["sessions"][0]["floor"], 60)
 
 
 if __name__ == "__main__":

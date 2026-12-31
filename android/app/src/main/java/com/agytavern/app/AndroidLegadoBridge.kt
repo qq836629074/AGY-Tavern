@@ -46,6 +46,8 @@ object AndroidLegadoBridge {
     private var jsWebView: WebView? = null
     @Volatile
     private var bridgeJsWebView: WebView? = null
+    private val jsWebViewReady = AtomicBoolean(false)
+    private val bridgeJsWebViewReady = AtomicBoolean(false)
 
     private class NativeJsCryptoAndBridge {
         @JavascriptInterface
@@ -188,11 +190,35 @@ object AndroidLegadoBridge {
     @SuppressLint("SetJavaScriptEnabled")
     private fun ensureJsWebView(ctx: Context, forBridge: Boolean): WebView {
         val existing = if (forBridge) bridgeJsWebView else jsWebView
-        if (existing != null) return existing
+        val readyFlag = if (forBridge) bridgeJsWebViewReady else jsWebViewReady
+        if (existing != null && readyFlag.get()) return existing
         val readyLatch = CountDownLatch(1)
-        val createdRef = AtomicReference<WebView?>(null)
+        val createdRef = AtomicReference<WebView?>(existing)
         mainHandler.post {
             try {
+                val cur = if (forBridge) bridgeJsWebView else jsWebView
+                if (cur != null) {
+                    createdRef.set(cur)
+                    if (readyFlag.get()) {
+                        readyLatch.countDown()
+                        return@post
+                    }
+                    cur.webViewClient = object : WebViewClient() {
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            super.onPageFinished(view, url)
+                            readyFlag.set(true)
+                            readyLatch.countDown()
+                        }
+                    }
+                    cur.loadDataWithBaseURL(
+                        "https://agy.local/",
+                        "<!doctype html><html><body></body></html>",
+                        "text/html",
+                        "utf-8",
+                        null
+                    )
+                    return@post
+                }
                 val wv = WebView(ctx).apply {
                     settings.javaScriptEnabled = true
                     settings.domStorageEnabled = false
@@ -204,6 +230,7 @@ object AndroidLegadoBridge {
                     webViewClient = object : WebViewClient() {
                         override fun onPageFinished(view: WebView?, url: String?) {
                             super.onPageFinished(view, url)
+                            readyFlag.set(true)
                             readyLatch.countDown()
                         }
                     }
@@ -222,7 +249,7 @@ object AndroidLegadoBridge {
             }
         }
         try {
-            readyLatch.await(1500L, TimeUnit.MILLISECONDS)
+            readyLatch.await(2500L, TimeUnit.MILLISECONDS)
         } catch (_: InterruptedException) {
         }
         return createdRef.get() ?: (if (forBridge) bridgeJsWebView else jsWebView)
@@ -230,7 +257,7 @@ object AndroidLegadoBridge {
     }
 
     private fun runEvalOnWebView(ctx: Context, wrappedExpression: String, timeoutSec: Double, forBridge: Boolean): String {
-        val timeoutMs = ((timeoutSec.coerceIn(0.8, 16.0)) * 1000.0).toLong()
+        val timeoutMs = ((timeoutSec.coerceIn(0.8, 20.0)) * 1000.0).toLong()
         val lock = if (forBridge) bridgeJsLock else jsLock
         synchronized(lock) {
             val wv = try {

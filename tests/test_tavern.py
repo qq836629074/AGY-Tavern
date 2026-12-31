@@ -209,8 +209,8 @@ def _run_in_sandbox(td: str) -> None:
     delta_t2 = format_turn_brief(prep_t2, delta=True)
     assert "Carried-Over Active World Info (Deduped)" in delta_t2
 
-    # Push 11 filler turns so Floor 1-2 falls outside chunked window (recent_turns=6 + stride=8)
-    for i in range(11):
+    # Push 15 filler turns so Floor 1-2 falls outside chunked window (recent_turns=6*2=12 + stride=16 = 28)
+    for i in range(15):
         store.commit_turn(
             user_input=f"第{i+1}天只是在窗边安静看街景。",
             assistant_reply=f"苏星辞安静地翻阅古籍，替你添了一点热水({i+1})。",

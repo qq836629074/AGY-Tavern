@@ -126,19 +126,31 @@ def _save_persistent_catalog_cache(store: TavernStore, cache_obj: dict[str, Any]
         pass
 
 
-def _build_workshop_download_candidates(url: str) -> list[str]:
-    """Build ordered CDN/mirror candidates for GitHub raw URLs (index.json, .agypack.zip, covers)."""
-    cands: list[str] = []
+def _split_workshop_download_candidates(url: str) -> tuple[list[str], list[str]]:
+    """Split GitHub raw URL candidates into (fresh_realtime_mirrors, cdn_branch_mirrors).
+
+    jsDelivr `@main` CDN nodes aggressively cache branch refs for days, so callers that
+    require up-to-date metadata (like `index.json`) should race real-time mirrors first
+    and only fall back to jsDelivr if all real-time mirrors fail.
+    """
     clean = str(url or "").strip()
+    cdn_cands: list[str] = []
     m = _RAW_GITHUB_RE.match(clean)
     if m:
         owner, repo, ref, rel_path = m.groups()
-        cands.append(f"https://cdn.jsdelivr.net/gh/{owner}/{repo}@{ref}/{rel_path}")
-        cands.append(f"https://fastly.jsdelivr.net/gh/{owner}/{repo}@{ref}/{rel_path}")
+        cdn_cands.append(f"https://cdn.jsdelivr.net/gh/{owner}/{repo}@{ref}/{rel_path}")
+        cdn_cands.append(f"https://fastly.jsdelivr.net/gh/{owner}/{repo}@{ref}/{rel_path}")
+    fresh_cands: list[str] = []
     for c in build_download_candidates(clean):
-        if c not in cands:
-            cands.append(c)
-    return cands
+        if c not in fresh_cands and c not in cdn_cands:
+            fresh_cands.append(c)
+    return fresh_cands, cdn_cands
+
+
+def _build_workshop_download_candidates(url: str) -> list[str]:
+    """Build ordered CDN/mirror candidates for GitHub raw URLs (index.json, .agypack.zip, covers)."""
+    fresh_cands, cdn_cands = _split_workshop_download_candidates(url)
+    return cdn_cands + fresh_cands
 
 
 def _validate_catalog_index_bytes(raw: bytes) -> None:
@@ -389,25 +401,25 @@ def _save_installed_records(store: TavernStore, records: dict[str, dict[str, Any
     p.write_text(json.dumps(records, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def _fetch_bytes_with_mirrors(
-    url: str,
+def _race_mirror_candidates(
+    candidates: list[str],
     *,
-    timeout: float = 6.0,
-    max_bytes: int = MAX_WORKSHOP_ZIP_BYTES,
-    validator: Callable[[bytes], None] | None = None,
+    timeout: float,
+    max_bytes: int,
+    validator: Callable[[bytes], None] | None,
+    no_cache: bool = False,
 ) -> tuple[bytes, str]:
-    """Concurrently race CDN/mirror candidates and return the first payload passing content validation."""
-    safe_url = _validate_public_http_url(url)
-    candidates = _build_workshop_download_candidates(safe_url)
-    if not candidates:
-        raise RuntimeError("没有可用的下载地址")
-
+    """Concurrently race a tier of URLs and return the first payload passing validation."""
     done_event = threading.Event()
 
     def _try_one(cand: str) -> tuple[bytes, str]:
         if done_event.is_set():
             raise RuntimeError("已有更快节点完成")
-        req = urllib.request.Request(cand, headers=dict(DEFAULT_HEADERS))
+        headers = dict(DEFAULT_HEADERS)
+        if no_cache:
+            headers["Cache-Control"] = "no-cache"
+            headers["Pragma"] = "no-cache"
+        req = urllib.request.Request(cand, headers=headers)
         with _open_public_url(req, timeout=timeout) as resp:
             raw = resp.read(max_bytes + 1)
         if len(raw) > max_bytes:
@@ -432,7 +444,7 @@ def _fetch_bytes_with_mirrors(
                         other.cancel()
                 return raw, used_url
             except Exception as exc:
-                errors.append(str(exc)[:80])
+                errors.append(str(exc)[:100])
     except concurrent.futures.TimeoutError:
         errors.append("多节点竞速整体超时")
     finally:
@@ -444,6 +456,47 @@ def _fetch_bytes_with_mirrors(
 
     last_err = errors[-1] if errors else "未知网络错误"
     raise RuntimeError(f"下载失败（所有加速节点均不可达或校验未通过）: {last_err}")
+
+
+def _fetch_bytes_with_mirrors(
+    url: str,
+    *,
+    timeout: float = 6.0,
+    max_bytes: int = MAX_WORKSHOP_ZIP_BYTES,
+    validator: Callable[[bytes], None] | None = None,
+    prefer_fresh: bool = False,
+    no_cache: bool = False,
+) -> tuple[bytes, str]:
+    """Concurrently race CDN/mirror candidates and return the first payload passing content validation.
+
+    When `prefer_fresh=True`, real-time GitHub proxies/raw endpoints are raced first so
+    long-lived jsDelivr `@main` CDN caches cannot hijack fresh updates; jsDelivr is still
+    retained as a secondary fallback tier if all real-time endpoints fail.
+    """
+    safe_url = _validate_public_http_url(url)
+    if prefer_fresh:
+        fresh_cands, cdn_cands = _split_workshop_download_candidates(safe_url)
+        tiers = [t for t in (fresh_cands, cdn_cands) if t]
+    else:
+        cands = _build_workshop_download_candidates(safe_url)
+        tiers = [cands] if cands else []
+    if not tiers:
+        raise RuntimeError("没有可用的下载地址")
+
+    last_err: Exception | None = None
+    for tier in tiers:
+        try:
+            return _race_mirror_candidates(
+                tier,
+                timeout=timeout,
+                max_bytes=max_bytes,
+                validator=validator,
+                no_cache=no_cache,
+            )
+        except Exception as exc:
+            last_err = exc
+            continue
+    raise RuntimeError(str(last_err or "下载失败（所有加速节点均不可达或校验未通过）"))
 
 
 def _fetch_registry_index(
@@ -465,6 +518,8 @@ def _fetch_registry_index(
         timeout=timeout,
         max_bytes=4 * 1024 * 1024,
         validator=_validate_catalog_index_bytes,
+        prefer_fresh=True,
+        no_cache=True,
     )
     data = json.loads(raw.decode("utf-8-sig"))
     if not isinstance(data, dict) or not isinstance(data.get("items"), list):
@@ -791,12 +846,23 @@ def install_workshop_item(
     if not dl_url:
         raise ValueError("缺少 download_url")
 
-    # Download via concurrent mirror racing with ZIP magic validation; fallback to sibling local pack if offline preview
+    # Download via concurrent mirror racing with ZIP magic + SHA-256 validation
+    # (so stale jsDelivr branch caches on updated packs are automatically rejected in-race);
+    # fallback to sibling local pack if offline preview
+    expected_hash = str(expected_sha256 or "").strip().lower()
+
+    def _validate_zip_with_sha(raw: bytes) -> None:
+        _validate_zip_magic_bytes(raw)
+        if expected_hash:
+            actual = hashlib.sha256(raw).hexdigest().lower()
+            if actual != expected_hash:
+                raise ValueError("镜像返回的工坊包 SHA-256 与最新索引不一致（可能为过期缓存）")
+
     try:
         zip_bytes, used_url = _fetch_bytes_with_mirrors(
             dl_url,
             timeout=timeout,
-            validator=_validate_zip_magic_bytes,
+            validator=_validate_zip_with_sha,
         )
     except Exception:
         packs_root = (store.root.parent / "AGY-Tavern-Workshop" / "packs").resolve()

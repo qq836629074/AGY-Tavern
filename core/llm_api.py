@@ -1399,26 +1399,50 @@ def parse_tavern_meta(full_text: str) -> tuple[str, dict[str, Any]]:
     return prose, meta
 
 
+def _diagnose_http_error_zh(code: int, raw_msg: str) -> str:
+    """Append concise, actionable Chinese diagnostics for high-frequency API HTTP errors."""
+    msg = str(raw_msg or "").strip()
+    low = msg.lower()
+    if code == 401 or "invalid_api_key" in low or "authentication" in low or "incorrect api key" in low:
+        hint = "API Key 无效或格式有误（请检查是否漏掉 sk- 前缀、多复制空格或选错服务商）"
+    elif code == 402 or "insufficient balance" in low or "insufficient_quota" in low or "balance" in low and "insufficient" in low:
+        hint = "服务商账号余额不足，请前往对应控制台充值（或改用智谱/硅基流动免费模型）"
+    elif code == 403:
+        hint = "无权访问该接口（常见于地区限制/未开代理，或该 Key 未开通此模型权限）"
+    elif code == 404 or "model_not_found" in low:
+        hint = "模型名称不存在或接口地址少/多写了 /v1，请点「🔍 拉取模型」选择可用模型"
+    elif code == 429 or "rate limit" in low or "too many requests" in low:
+        hint = "接口触发限流或并发受限，请稍等几秒重试"
+    else:
+        hint = ""
+    base = f"HTTP {code}: {msg}" if msg else f"HTTP {code}"
+    return f"{hint}（{base}）" if hint else base
+
+
 def _http_error_detail(exc: urllib.error.HTTPError) -> str:
     try:
         body = exc.read().decode("utf-8", errors="replace").strip()
     except Exception:
         body = ""
+    raw_msg = str(exc.reason or "")
     if body:
         try:
             obj = json.loads(body)
             if isinstance(obj, dict):
                 err = obj.get("error")
                 if isinstance(err, dict) and err.get("message"):
-                    return f"HTTP {exc.code}: {err['message']}"
-                if isinstance(err, str):
-                    return f"HTTP {exc.code}: {err}"
-                if obj.get("message"):
-                    return f"HTTP {exc.code}: {obj['message']}"
+                    raw_msg = str(err["message"])
+                elif isinstance(err, str):
+                    raw_msg = err
+                elif obj.get("message"):
+                    raw_msg = str(obj["message"])
+                else:
+                    raw_msg = body[:240]
+            else:
+                raw_msg = body[:240]
         except Exception:
-            pass
-        return f"HTTP {exc.code}: {body[:240]}"
-    return f"HTTP {exc.code}: {exc.reason}"
+            raw_msg = body[:240]
+    return _diagnose_http_error_zh(int(exc.code), raw_msg)
 
 
 def _build_stream_request(
@@ -1744,21 +1768,25 @@ _HTTP_POOL = _KeepAliveConnPool(max_per_key=4)
 
 def _format_http_error(code: int, reason: str, raw_body: bytes) -> str:
     body = raw_body.decode("utf-8", errors="replace").strip() if raw_body else ""
+    raw_msg = str(reason or "")
     if body:
         try:
             obj = json.loads(body)
             if isinstance(obj, dict):
                 err = obj.get("error")
                 if isinstance(err, dict) and err.get("message"):
-                    return f"HTTP {code}: {err['message']}"
-                if isinstance(err, str):
-                    return f"HTTP {code}: {err}"
-                if obj.get("message"):
-                    return f"HTTP {code}: {obj['message']}"
+                    raw_msg = str(err["message"])
+                elif isinstance(err, str):
+                    raw_msg = err
+                elif obj.get("message"):
+                    raw_msg = str(obj["message"])
+                else:
+                    raw_msg = body[:240]
+            else:
+                raw_msg = body[:240]
         except Exception:
-            pass
-        return f"HTTP {code}: {body[:240]}"
-    return f"HTTP {code}: {reason}"
+            raw_msg = body[:240]
+    return _diagnose_http_error_zh(int(code), raw_msg)
 
 
 _SENSITIVE_AUTH_HEADERS = frozenset(
@@ -2296,19 +2324,23 @@ def _stream_llm_events_once(
         try:
             conn_key, conn, resp = _open_keepalive_stream(req, timeout=timeout)
         except TimeoutError as exc:
-            raise RuntimeError(f"请求超时（>{timeout}s），已取消自动重发以避免重复计费：{exc}") from exc
+            raise RuntimeError(f"网络连接超时（>{timeout}s，常见于海外接口未走代理或切后台断连；草稿已保留，可安全重试）：{exc}") from exc
         except urllib.error.URLError as exc:
-            if isinstance(exc.reason, TimeoutError):
-                raise RuntimeError(f"请求超时（>{timeout}s），已取消自动重发以避免重复计费：{exc.reason}") from exc
+            low_u = str(exc.reason or exc).lower()
+            if isinstance(exc.reason, TimeoutError) or "timed out" in low_u or "errno 110" in low_u:
+                raise RuntimeError(f"网络连接超时（>{timeout}s，常见于海外接口未走代理或手机切后台/切网断连；草稿已保留，可安全重试）：{exc.reason}") from exc
             if attempt == 0:
                 time.sleep(1.0)
                 continue
-            raise RuntimeError(f"无法连接 API 地址：{exc}") from exc
+            raise RuntimeError(f"无法连接 API 地址（请检查网络/代理或 Base URL 是否正确）：{exc}") from exc
         except (OSError, http.client.HTTPException) as exc:
+            low_o = str(exc).lower()
+            if "timed out" in low_o or "errno 110" in low_o:
+                raise RuntimeError(f"网络连接超时（常见于海外接口未走代理或手机切后台/切网断连；草稿已保留，可安全重试）：{exc}") from exc
             if attempt == 0:
                 time.sleep(1.0)
                 continue
-            raise RuntimeError(f"无法连接 API 地址：{exc}") from exc
+            raise RuntimeError(f"无法连接 API 地址（请检查网络/代理或 Base URL 是否正确）：{exc}") from exc
 
         status_code = int(getattr(resp, "status", getattr(resp, "code", 200)))
         if status_code >= 400:

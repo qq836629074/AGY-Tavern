@@ -264,14 +264,19 @@ def quarantine_facts_for_timeline(
     quarantined_facts: list[Any],
     active_chain: list[dict[str, Any]],
     target_floor: int,
+    max_total: int = 120,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Partition key facts between active timeline and quarantine on rewind / branch switch.
 
     Facts originating from future floors or non-ancestor branches are moved to quarantine
     (never permanently lost, so switching back to that branch restores them cleanly).
     """
+    cap = max(0, int(max_total))
+    if cap <= 0:
+        return [], []
     valid_node_ids = {str(n.get("id") or "") for n in (active_chain or []) if n.get("id")}
-    combined = prune_key_facts(list(active_facts or []) + list(quarantined_facts or []), max_total=240)
+    combined_cap = max(240, cap * 2)
+    combined = prune_key_facts(list(active_facts or []) + list(quarantined_facts or []), max_total=combined_cap)
     kept: list[dict[str, Any]] = []
     quarantined: list[dict[str, Any]] = []
     for f in combined:
@@ -283,7 +288,7 @@ def quarantine_facts_for_timeline(
             quarantined.append(f)
         else:
             kept.append(f)
-    return prune_key_facts(kept, max_total=120), quarantined[-120:]
+    return prune_key_facts(kept, max_total=cap), quarantined[-cap:]
 
 
 def split_facts_by_tier(
@@ -293,9 +298,13 @@ def split_facts_by_tier(
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Split facts into (pinned_core_facts, on_demand_recalled_cold_facts).
 
+    - max_pinned <= 0: inject nothing (returns `([], [])`).
     - Pinned or importance >= 4: stay in permanent core facts (capped at `max_pinned`).
     - Importance <= 3 (unpinned): stay in cold pool (0 tokens unless matched by alias/text!).
     """
+    cap = max(0, int(max_pinned))
+    if cap <= 0:
+        return [], []
     facts = [normalize_fact(f) for f in (raw_facts or [])]
     facts = [f for f in facts if f["text"]]
 
@@ -304,9 +313,9 @@ def split_facts_by_tier(
 
     # Sort pinned by pinned-first, higher importance, newer floor
     pinned_pool.sort(key=lambda f: (0 if f["pinned"] else 1, -f["importance"], -f["floor"]))
-    active_pinned = pinned_pool[:max_pinned]
+    active_pinned = pinned_pool[:cap]
     # Overflow high-importance facts fall into the cold recall pool instead of being lost
-    cold_pool.extend(pinned_pool[max_pinned:])
+    cold_pool.extend(pinned_pool[cap:])
 
     recalled_cold: list[dict[str, Any]] = []
     if query_text and cold_pool:

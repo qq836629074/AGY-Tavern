@@ -23,7 +23,7 @@ from datetime import datetime
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 from urllib.parse import parse_qs, quote, unquote, urlparse
 import urllib.request
 
@@ -219,6 +219,7 @@ from core.ext_config import (
 from core.ext_image import (
     ExtEngineDisabledError,
     cancel_image_job,
+    delete_floor_cg,
     fetch_checkpoints,
     get_default_workflow_templates,
     get_image_job_status,
@@ -671,6 +672,7 @@ def compute_data_etag(store: TavernStore) -> str:
         store.data_dir / "api_config.json",
         store.data_dir / "agy_cli_config.json",
         store.data_dir / "asset_groups.json",
+        store.data_dir / "cg" / "index.json",
     ]
     with _ACTIVE_GENERATING_LOCK:
         _gen_seq = _GENERATING_STATE_SEQ
@@ -746,10 +748,30 @@ class _UserCancelledGeneration(Exception):
     """Raised only when the user explicitly requests cancellation/stop."""
 
 
+_ANDROID_GEN_HOOK: Callable[[bool, int], None] | None = None
+
+
+def register_android_generation_hook(fn: Callable[[bool, int], None] | None) -> None:
+    """Register optional Android native callback invoked when active LLM generation starts/finishes."""
+    global _ANDROID_GEN_HOOK
+    _ANDROID_GEN_HOOK = fn
+
+
+def _notify_android_generation_state(active_count: int) -> None:
+    hook = _ANDROID_GEN_HOOK
+    if hook is None:
+        return
+    try:
+        hook(active_count > 0, int(active_count))
+    except Exception:
+        pass
+
+
 def _mark_session_generating(session_id: str, engine: str = "llm", task_id: str = "") -> threading.Event:
     global _GENERATING_STATE_SEQ
     sid = str(session_id or "").strip()
     ev = threading.Event()
+    active_cnt = 0
     if sid:
         with _ACTIVE_GENERATING_LOCK:
             _ACTIVE_GENERATING_SESSIONS[sid] = {
@@ -759,7 +781,9 @@ def _mark_session_generating(session_id: str, engine: str = "llm", task_id: str 
                 "cancel_event": ev,
             }
             _GENERATING_STATE_SEQ += 1
+            active_cnt = len(_ACTIVE_GENERATING_SESSIONS)
         _invalidate_live_cache()
+        _notify_android_generation_state(active_cnt)
     return ev
 
 
@@ -769,14 +793,17 @@ def _clear_session_generating(session_id: str, cancel_event: threading.Event | N
     if not sid:
         return
     changed = False
+    active_cnt = 0
     with _ACTIVE_GENERATING_LOCK:
         cur = _ACTIVE_GENERATING_SESSIONS.get(sid)
         if cur is not None and (cancel_event is None or cur.get("cancel_event") is cancel_event):
             _ACTIVE_GENERATING_SESSIONS.pop(sid, None)
             _GENERATING_STATE_SEQ += 1
             changed = True
+            active_cnt = len(_ACTIVE_GENERATING_SESSIONS)
     if changed:
         _invalidate_live_cache()
+        _notify_android_generation_state(active_cnt)
 
 
 def _cancel_session_generation(session_id: str) -> bool:
@@ -1344,6 +1371,11 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
             except Exception:
                 pass
 
+            try:
+                floor_cgs_list = list_floor_cgs(store, session_id=s["id"])
+            except Exception:
+                floor_cgs_list = []
+
             active_session_data = {
                 "id": s["id"],
                 "bound_conv_id": bound_cid,
@@ -1396,6 +1428,7 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                 "triggered_lore": head.get("triggered_lore", []),
                 "saves": list((s.get("saves") or {}).values()),
                 "messages": messages,
+                "floor_cgs": floor_cgs_list,
                 "usage_totals": {
                     "turns": sum(1 for m in messages if isinstance(m.get("usage"), dict) and int(m["usage"].get("prompt_tokens") or 0) > 0),
                     "prompt_tokens": sum(int((m.get("usage") or {}).get("prompt_tokens") or 0) for m in messages if isinstance(m.get("usage"), dict)),
@@ -1411,7 +1444,12 @@ def build_state_payload(store: TavernStore) -> dict[str, Any]:
                 "latest_choices": head.get("choices") or [],
                 "tree_nodes": tree_nodes,
                 "generating": _is_session_generating(s["id"]),
-                "auto_archive_on_act_switch": bool(s.get("auto_archive_on_act_switch", cfg.get("auto_archive_on_act_switch", False))),
+                "auto_archive_on_act_switch": bool(store.get_memory_settings(s)["auto_dossier_on_act_end"]),
+                "auto_dossier_on_act_end": bool(store.get_memory_settings(s)["auto_dossier_on_act_end"]),
+                "auto_summary_on_act_end": bool(store.get_memory_settings(s)["auto_summary_on_act_end"]),
+                "auto_facts_on_act_end": bool(store.get_memory_settings(s)["auto_facts_on_act_end"]),
+                "key_facts_retention_limit": int(store.get_memory_settings(s)["key_facts_retention_limit"]),
+                "key_facts_inject_limit": int(store.get_memory_settings(s)["key_facts_inject_limit"]),
                 "auto_archive_keep_recent": int(s.get("auto_archive_keep_recent") or cfg.get("auto_archive_keep_recent") or 3),
                 "auto_opening_on_act_switch": bool(s.get("auto_opening_on_act_switch", cfg.get("auto_opening_on_act_switch", False))),
                 "act_transition_pipeline": s.get("act_transition_pipeline"),
@@ -2208,9 +2246,9 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
         guided_instruction = str(body.get("guided_instruction") or "").strip()[:800]
         chain_now = store.get_branch_chain(sess)
 
-        # Mirror prepare_turn's chunked eviction alignment (window_nodes = max(8, ctx_turns * 2), stride = 8)
+        # Mirror prepare_turn's chunked eviction alignment (window_nodes = max(8, ctx_turns * 2), stride = 16)
         window_nodes = max(8, int(ctx_turns) * 2)
-        stride = 8
+        stride = 16
         if len(chain_now) <= window_nodes + stride:
             win_start = 0
         else:
@@ -2218,15 +2256,17 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
             if win_start > 0 and win_start < len(chain_now) - 1 and chain_now[win_start].get("role") == "assistant":
                 win_start += 1
 
+        mem_cfg_now = store.get_memory_settings(sess)
         pending_overflow: dict[str, Any] | None = None
-        if not as_swipe and enable_meta and win_start > 0:
+        if not as_swipe and enable_meta and mem_cfg_now["auto_summary_on_act_end"] and win_start > 0:
             newest_overflow_floor = int(chain_now[win_start - 1].get("floor", 0))
             last_auto_floor = int(sess.get("last_auto_summary_floor", -1))
             if last_auto_floor > newest_overflow_floor:
                 last_auto_floor = -1
+            is_stale_recompute = bool(sess.get("summary_stale"))
             fail_map = sess.get("auto_summary_failures") or {}
             prev_fails = int(fail_map.get(str(newest_overflow_floor), 0)) if isinstance(fail_map, dict) else 0
-            if prev_fails < 2 and ((not str(sess.get("memory_summary") or "").strip()) or bool(sess.get("summary_stale")) or (newest_overflow_floor > last_auto_floor)):
+            if prev_fails < 2 and ((not str(sess.get("memory_summary") or "").strip()) or is_stale_recompute or (newest_overflow_floor > last_auto_floor)):
                 overflow_slice = [
                     {
                         "floor": n.get("floor", 0),
@@ -2234,14 +2274,18 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                         "content": store.node_text(n),
                     }
                     for n in chain_now[:win_start]
-                    if int(n.get("floor", 0)) > last_auto_floor and not n.get("archived_dossier_id")
-                ][-24:]
+                    if (is_stale_recompute or int(n.get("floor", 0)) > last_auto_floor) and not n.get("archived_dossier_id")
+                ][-32:]
                 if overflow_slice:
+                    head_now = store.current_head(sess)
                     pending_overflow = {
                         "session_id": sess["id"],
+                        "expected_branch": str(sess.get("active_branch") or "main"),
+                        "expected_head_id": str((head_now or {}).get("id") or ""),
+                        "is_stale_recompute": is_stale_recompute,
                         "newest_overflow_floor": newest_overflow_floor,
                         "overflow_slice": overflow_slice,
-                        "existing_summary": str(sess.get("memory_summary") or ""),
+                        "existing_summary": "" if is_stale_recompute else str(sess.get("memory_summary") or ""),
                         "persona_id": sess["persona_id"],
                         "character_id": sess["character_id"],
                         "profile": dict(extractor_profile),
@@ -2619,26 +2663,47 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                         )
                         with store._store_lock():
                             fresh = store.get_session(session_id=ov_sid)
+                            # Guard against writing stale summary back after a rewind or branch switch
+                            cur_branch_now = str(fresh.get("active_branch") or "main")
+                            if cur_branch_now != str(ov.get("expected_branch") or "main"):
+                                return
+                            exp_head = str(ov.get("expected_head_id") or "")
+                            if exp_head:
+                                fresh_chain = store.get_branch_chain(fresh)
+                                fresh_ids = {str(n.get("id") or "") for n in fresh_chain}
+                                if exp_head not in fresh_ids:
+                                    return
+                            fresh_mem_cfg = store.get_memory_settings(fresh)
                             if st_out.get("ok"):
-                                if new_sum and (new_sum != ov["existing_summary"] or new_facts):
-                                    cur_sum = str(fresh.get("memory_summary") or "").strip()
-                                    old_sum = str(ov["existing_summary"] or "").strip()
-                                    if cur_sum == old_sum or not cur_sum:
-                                        fresh["memory_summary"] = merge_summary_safely(old_sum, new_sum)
-                                    elif new_sum not in cur_sum:
-                                        fresh["memory_summary"] = merge_summary_safely(new_sum, cur_sum)
-                                    if new_facts:
-                                        kf = list(fresh.get("key_facts") or [])
-                                        for ft in new_facts:
-                                            kf.append(
-                                                {
-                                                    "text": ft,
-                                                    "floor": ov_floor,
-                                                    "importance": 5,
-                                                    "pinned": True,
-                                                }
-                                            )
-                                        fresh["key_facts"] = prune_key_facts(kf, max_total=120)
+                                if fresh_mem_cfg["auto_summary_on_act_end"] and new_sum and (ov.get("is_stale_recompute") or new_sum != ov["existing_summary"] or new_facts):
+                                    if ov.get("is_stale_recompute"):
+                                        fresh["memory_summary"] = new_sum
+                                    else:
+                                        cur_sum = str(fresh.get("memory_summary") or "").strip()
+                                        old_sum = str(ov["existing_summary"] or "").strip()
+                                        if cur_sum == old_sum or not cur_sum:
+                                            fresh["memory_summary"] = merge_summary_safely(old_sum, new_sum)
+                                        elif new_sum not in cur_sum:
+                                            fresh["memory_summary"] = merge_summary_safely(new_sum, cur_sum)
+                                    # Sync active head CoW snapshot so future World Tree rollbacks preserve the refreshed summary
+                                    cur_head_fresh = store.current_head(fresh)
+                                    if isinstance(cur_head_fresh, dict):
+                                        cur_head_fresh.pop("codex_ref", None)
+                                        cur_head_fresh["codex_snapshot"] = store._make_codex_snapshot(fresh)
+                                if new_facts and fresh_mem_cfg["auto_facts_on_act_end"]:
+                                    kf = list(fresh.get("key_facts") or [])
+                                    for ft in new_facts:
+                                        kf.append(
+                                            {
+                                                "text": ft,
+                                                "floor": ov_floor,
+                                                "importance": 5,
+                                                "pinned": True,
+                                            }
+                                        )
+                                    fresh["key_facts"] = prune_key_facts(
+                                        kf, max_total=int(fresh_mem_cfg["key_facts_retention_limit"])
+                                    )
                                 fresh["last_auto_summary_floor"] = max(
                                     int(fresh.get("last_auto_summary_floor", -1)), ov_floor
                                 )
@@ -4435,6 +4500,16 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                     seed=seed_val,
                 )
                 self._send_json(res)
+                return
+
+            if path == "/api/ext/image/floor_cg/delete":
+                res = delete_floor_cg(
+                    store,
+                    cg_id=str(body.get("id") or body.get("cg_id") or ""),
+                    filename=str(body.get("filename") or ""),
+                )
+                _invalidate_live_cache()
+                self._send_json(res, status=200 if res.get("ok") else 404)
                 return
 
             if path.startswith("/api/ext/image/jobs/") and path.endswith("/cancel"):

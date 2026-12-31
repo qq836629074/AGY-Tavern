@@ -1067,6 +1067,15 @@ async function exportStarGraphPng() {
   async function checkoutTreeBranch(branchName) {
     var b = String(branchName || "").trim();
     if (!b) return;
+    if (typeof _guardStreamingSwitch === "function" && _guardStreamingSwitch()) return;
+    var curBranch = (window.DATA && DATA.active_session && DATA.active_session.active_branch) || "";
+    if (curBranch && curBranch === b) {
+      _wtToast("🌿 当前已处于世界线：" + b);
+      return;
+    }
+    if (!window.confirm("确定切换到世界线「" + b + "」吗？\n切换后状态栏与记忆会自动同步为该分支的时间线状态。")) {
+      return;
+    }
     await _wtApiPost("/api/session/checkout", { branch: b });
     _wtToast("🌿 已切换至世界线：" + b);
     if (typeof refresh === "function") await refresh(true);

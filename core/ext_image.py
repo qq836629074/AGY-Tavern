@@ -798,6 +798,62 @@ def list_floor_cgs(
     return out
 
 
+def delete_floor_cg(
+    store_or_root: TavernStore | Path | str,
+    *,
+    cg_id: str = "",
+    filename: str = "",
+) -> dict[str, Any]:
+    """Delete a saved 16:9 floor story CG record and remove its local image file."""
+    want_id = str(cg_id or "").strip()
+    want_fname = str(filename or "").strip()
+    if not want_id and not want_fname:
+        return {"ok": False, "error": "请提供要删除的 CG id 或文件名"}
+
+    removed: list[dict[str, Any]] = []
+    with _CG_INDEX_LOCK:
+        idx = _load_cg_index(store_or_root)
+        kept: list[dict[str, Any]] = []
+        for it in idx.get("items", []):
+            if not isinstance(it, dict):
+                continue
+            hit_id = bool(want_id and str(it.get("id") or "") == want_id)
+            hit_fn = bool(want_fname and str(it.get("filename") or "") == want_fname)
+            if hit_id or hit_fn:
+                removed.append(it)
+            else:
+                kept.append(it)
+        if removed:
+            idx["items"] = kept
+            p = _cg_index_path(store_or_root)
+            tmp = p.with_name(f".{p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+            tmp.write_text(json.dumps(idx, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, p)
+
+    deleted_files = 0
+    fnames_to_unlink = {str(it.get("filename") or "").strip() for it in removed if it.get("filename")}
+    if want_fname:
+        fnames_to_unlink.add(want_fname)
+    for fn in fnames_to_unlink:
+        target = resolve_cg_file(store_or_root, fn)
+        if target is not None:
+            try:
+                target.unlink(missing_ok=True)
+                deleted_files += 1
+            except OSError:
+                pass
+
+    if not removed and deleted_files == 0:
+        return {"ok": False, "error": "未找到对应的剧情 CG 记录"}
+    return {
+        "ok": True,
+        "deleted": len(removed),
+        "deleted_files": deleted_files,
+        "id": want_id,
+        "filename": want_fname or (removed[0].get("filename") if removed else ""),
+    }
+
+
 def resolve_cg_file(store_or_root: TavernStore | Path | str, filename: str) -> Path | None:
     """Safely resolve a CG file inside `data/cg/` (strictly rejects traversal)."""
     clean = str(filename or "").strip()

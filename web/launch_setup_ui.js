@@ -206,6 +206,12 @@
       }
       return;
     }
+    if (action === "open-api-setup") {
+      close();
+      if (typeof startOnboardingTour === "function") startOnboardingTour({ force: true, step: 1 });
+      else if (typeof switchTab === "function") switchTab("api");
+      return;
+    }
     if (action === "submit") {
       _submitLaunch();
     }
@@ -386,6 +392,17 @@
       </div>
     ` : "";
 
+    const apiReadyNow = (typeof isApiMode !== "function" || !isApiMode()) || (() => {
+      const ap = typeof getActiveApiProfile === "function" ? getActiveApiProfile() : null;
+      return Boolean(ap && (ap.has_key || ap.provider === "ollama" || ap.provider === "custom"));
+    })();
+    const reassureBannerHtml = `
+      <div class="ls-reassure-bar">
+        <span>✨ 默认已为你选好最佳搭配，直接点右下角「确认配置并开局」即可游玩；想自定义开场白、人设或文风再按需调整。</span>
+        ${!apiReadyNow ? `<button type="button" class="btn sm primary" data-ls-action="open-api-setup">⚡ 尚未填 AI Key，先 10 秒快配</button>` : ""}
+      </div>
+    `;
+
     card.innerHTML = `
       <div class="ls-header">
         <div class="ls-header-main">
@@ -399,6 +416,7 @@
       </div>
 
       <div class="ls-body">
+        ${reassureBannerHtml}
         ${scenarioControlsHtml}
 
         <div class="ls-section">

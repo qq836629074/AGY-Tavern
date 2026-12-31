@@ -721,6 +721,48 @@ class TavernStore:
                     pass
             return True
 
+    def get_memory_settings(self, session: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Resolve effective auto-memory toggles and key-facts retention/injection limits.
+
+        Supports global defaults in config.json plus optional per-session overrides.
+        `auto_dossier_on_act_end` stays unified and backward-compatible with `auto_archive_on_act_switch`.
+        `key_facts_retention_limit` and `key_facts_inject_limit` accept any non-negative integer (no hard upper cap).
+        """
+        cfg = self.get_config()
+        sess = session if isinstance(session, dict) else {}
+
+        def _pick_bool(keys: tuple[str, ...], default: bool) -> bool:
+            for k in keys:
+                if k in sess and sess[k] is not None:
+                    return bool(sess[k])
+            for k in keys:
+                if k in cfg and cfg[k] is not None:
+                    return bool(cfg[k])
+            return default
+
+        def _pick_nonneg_int(key: str, default: int) -> int:
+            for src in (sess, cfg):
+                if key in src and src[key] is not None and str(src[key]).strip() != "":
+                    try:
+                        return max(0, int(src[key]))
+                    except (TypeError, ValueError):
+                        pass
+            return default
+
+        auto_dossier = _pick_bool(("auto_dossier_on_act_end", "auto_archive_on_act_switch"), False)
+        auto_summary = _pick_bool(("auto_summary_on_act_end",), True)
+        auto_facts = _pick_bool(("auto_facts_on_act_end",), True)
+        retention_limit = _pick_nonneg_int("key_facts_retention_limit", 120)
+        inject_limit = _pick_nonneg_int("key_facts_inject_limit", 20)
+        return {
+            "auto_dossier_on_act_end": auto_dossier,
+            "auto_archive_on_act_switch": auto_dossier,
+            "auto_summary_on_act_end": auto_summary,
+            "auto_facts_on_act_end": auto_facts,
+            "key_facts_retention_limit": retention_limit,
+            "key_facts_inject_limit": inject_limit,
+        }
+
     def get_active_directives(self, session: dict[str, Any]) -> list[dict[str, Any]]:
         """Return enabled global directives + world directives matching current session."""
         char_id = str(session.get("character_id") or "")
@@ -1801,9 +1843,9 @@ class TavernStore:
             e for e in triggered if e.get("entry_key") not in static_lore_keys
         ]
 
-        # Chunked eviction: align window start to stride=8 (4 turns) and land on a `user` node for clean Prefix Caching
+        # Chunked eviction: align window start to stride=16 (8 turns) and land on a `user` node for clean Prefix Caching
         window_nodes = max(8, int(recent_turns) * 2)
-        stride = 8
+        stride = 16
         if len(scan_chain) <= window_nodes + stride:
             sliced_chain = scan_chain
         else:
@@ -1846,9 +1888,11 @@ class TavernStore:
 
         entities = self._normalize_entities_map(session.get("entities"))
         raw_facts = session.get("key_facts") or []
+        mem_cfg = self.get_memory_settings(session)
+        inject_limit = int(mem_cfg["key_facts_inject_limit"])
 
         # Tier-2/3: Split importance/pinned facts & match dynamic Entity Memory Cards
-        pinned_facts, recalled_cold_facts = split_facts_by_tier(raw_facts, query_text=user_input, max_pinned=20)
+        pinned_facts, recalled_cold_facts = split_facts_by_tier(raw_facts, query_text=user_input, max_pinned=inject_limit)
         entity_scan = user_input + "\n" + (_effective_text(base_node) if base_node else "")
         triggered_entities = match_entities(entities, entity_scan)
 
@@ -2414,20 +2458,23 @@ class TavernStore:
                     kept_base_facts.append(nf)
                 session["key_facts"] = kept_base_facts
 
-        if summary_update is not None and str(summary_update).strip():
+        mem_cfg = self.get_memory_settings(session)
+        if summary_update is not None and str(summary_update).strip() and mem_cfg["auto_summary_on_act_end"]:
             session["memory_summary"] = merge_summary_safely(
                 session.get("memory_summary", ""),
                 str(summary_update),
             )
             session["summary_stale"] = False
 
-        if facts_add:
+        if facts_add and mem_cfg["auto_facts_on_act_end"]:
             cur_facts = [normalize_fact(f) for f in (session.get("key_facts") or [])]
             new_norm = [
                 normalize_fact(raw_f, default_floor=target_fact_floor, default_node_id=target_fact_node_id)
                 for raw_f in facts_add
             ]
-            kept_facts, evicted_facts = prune_key_facts_with_evicted(cur_facts + new_norm, max_total=120)
+            kept_facts, evicted_facts = prune_key_facts_with_evicted(
+                cur_facts + new_norm, max_total=int(mem_cfg["key_facts_retention_limit"])
+            )
             session["key_facts"] = kept_facts
             if evicted_facts:
                 try:
@@ -3443,6 +3490,7 @@ class TavernStore:
             "entities": copy.deepcopy(session.get("entities") or {}),
             "player_profile": copy.deepcopy(self.ensure_player_profile(session)),
             "scenario_progress": sc_progress,
+            "memory_summary": str(session.get("memory_summary") or ""),
         }
 
     @staticmethod
@@ -3570,31 +3618,55 @@ class TavernStore:
                 return node
         raise ValueError(f"Floor {floor} not found in branch '{session['active_branch']}'")
 
-    def _sync_timeline_memory(self, session: dict[str, Any], target_node: dict[str, Any]) -> None:
-        """Quarantine future/off-branch facts and rewind summary cursor cleanly on rewind or branch switch."""
+    def _sync_timeline_memory(
+        self,
+        session: dict[str, Any],
+        target_node: dict[str, Any],
+        *,
+        prev_floor: int | None = None,
+        branch_changed: bool = False,
+        preserve_summary: bool = False,
+    ) -> None:
+        """Quarantine future/off-branch facts and sync/clear memory_summary cleanly on rewind or branch switch."""
         target_floor = int(target_node.get("floor", 0))
         chain = self.get_branch_chain(session)
+        mem_cfg = self.get_memory_settings(session)
         kept, quarantined = quarantine_facts_for_timeline(
             session.get("key_facts") or [],
             session.get("quarantined_facts") or [],
             chain,
             target_floor=target_floor,
+            max_total=int(mem_cfg["key_facts_retention_limit"]),
         )
         session["key_facts"] = kept
         session["quarantined_facts"] = quarantined
+
         last_auto = int(session.get("last_auto_summary_floor", -1))
+        rewound = (prev_floor is not None and target_floor < prev_floor) or (last_auto > target_floor)
+        if not preserve_summary:
+            _, snap = self._resolve_node_codex_snapshot(session, target_node)
+            if isinstance(snap, dict) and "memory_summary" in snap:
+                session["memory_summary"] = str(snap.get("memory_summary") or "")
+                session["summary_stale"] = bool(rewound and not session["memory_summary"].strip())
+            elif rewound or branch_changed:
+                # Legacy save without memory_summary snapshot: clear to prevent future plot spoilers
+                session["memory_summary"] = ""
+                session["summary_stale"] = True
+
         if last_auto > target_floor:
             session["last_auto_summary_floor"] = max(-1, target_floor)
-            session["summary_stale"] = True
+            if not preserve_summary and not str(session.get("memory_summary") or "").strip():
+                session["summary_stale"] = True
         session.pop("auto_summary_failures", None)
 
     def rewind(self, floor: int, session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
         with self._store_lock():
             session = self.get_session(session_id=session_id, conv_id=conv_id)
+            prev_floor = int((self.current_head(session) or {}).get("floor", 0))
             target = self._find_node_at_floor(session, floor)
             session["branches"][session["active_branch"]] = target["id"]
             self._restore_codex_from_node(session, target)
-            self._sync_timeline_memory(session, target)
+            self._sync_timeline_memory(session, target, prev_floor=prev_floor)
             self.save_session(session)
             return {
                 "branch": session["active_branch"],
@@ -3609,6 +3681,7 @@ class TavernStore:
             bname = slugify(branch_name)
             if bname in session["branches"]:
                 raise ValueError(f"Branch already exists: {bname}")
+            prev_floor = int((self.current_head(session) or {}).get("floor", 0))
             target = (
                 self._find_node_at_floor(session, from_floor)
                 if from_floor is not None
@@ -3618,7 +3691,7 @@ class TavernStore:
             session["branches"][bname] = target["id"]
             session["active_branch"] = bname
             self._restore_codex_from_node(session, target)
-            self._sync_timeline_memory(session, target)
+            self._sync_timeline_memory(session, target, prev_floor=prev_floor, branch_changed=(bname != old_branch))
             self.save_session(session)
             try:
                 from .worldline import copy_branch_worldline
@@ -3639,10 +3712,12 @@ class TavernStore:
             session = self.get_session(session_id=session_id, conv_id=conv_id)
             if branch_name not in session["branches"]:
                 raise ValueError(f"Unknown branch: {branch_name}. Available: {list(session['branches'])}")
+            prev_branch = str(session.get("active_branch") or "main")
+            prev_floor = int((self.current_head(session) or {}).get("floor", 0))
             session["active_branch"] = branch_name
             head = self.current_head(session)
             self._restore_codex_from_node(session, head)
-            self._sync_timeline_memory(session, head)
+            self._sync_timeline_memory(session, head, prev_floor=prev_floor, branch_changed=(branch_name != prev_branch))
             self.save_session(session)
             return {"branch": branch_name, "floor": head["floor"], "state": head["state"]}
 
@@ -3694,7 +3769,7 @@ class TavernStore:
             if "scenario" in slot and slot["scenario"] is not None:
                 session["scenario"] = copy.deepcopy(slot["scenario"])
             target_node = session["nodes"][target_nid]
-            self._sync_timeline_memory(session, target_node)
+            self._sync_timeline_memory(session, target_node, preserve_summary=True)
             self.save_session(session)
             return slot
 
@@ -4002,8 +4077,9 @@ class TavernStore:
             if choices_list:
                 node["choices"] = choices_list
 
+            mem_cfg = self.get_memory_settings(session)
             summary_val = str(m.get("summary") or "").strip()
-            if summary_val:
+            if summary_val and mem_cfg["auto_summary_on_act_end"]:
                 session["memory_summary"] = merge_summary_safely(session.get("memory_summary", ""), summary_val)
                 session["summary_stale"] = False
 
@@ -4030,13 +4106,15 @@ class TavernStore:
 
             target_floor = int(node.get("floor", 0))
             facts_list = _as_str_list(m.get("facts"))
-            if facts_list:
+            if facts_list and mem_cfg["auto_facts_on_act_end"]:
                 cur_facts = [normalize_fact(f) for f in (session.get("key_facts") or [])]
                 new_norm = [
                     normalize_fact(raw_f, default_floor=target_floor, default_node_id=expected_node_id)
                     for raw_f in facts_list
                 ]
-                kept_facts, evicted_facts = prune_key_facts_with_evicted(cur_facts + new_norm, max_total=120)
+                kept_facts, evicted_facts = prune_key_facts_with_evicted(
+                    cur_facts + new_norm, max_total=int(mem_cfg["key_facts_retention_limit"])
+                )
                 session["key_facts"] = kept_facts
                 if evicted_facts:
                     try:
@@ -4436,19 +4514,25 @@ class TavernStore:
         fact_id: str = "",
         pinned: bool | None = None,
         importance: int | None = None,
+        facts_list: list[Any] | None = None,
         session_id: str | None = None,
         conv_id: str | None = None,
     ) -> dict[str, Any]:
-        """In-place edit of long-term memory summary and key facts from the right inspector panel."""
+        """In-place edit & batch management of long-term memory summary and key facts."""
         act = str(action or "set_summary").strip().lower()
         with self._store_lock():
             session = self.get_session(session_id=session_id, conv_id=conv_id)
             head = self.current_head(session)
             facts = [normalize_fact(f) for f in (session.get("key_facts") or [])]
+            mem_cfg = self.get_memory_settings(session)
+            retention_limit = int(mem_cfg["key_facts_retention_limit"])
 
             if memory_summary is not None and act in ("set_summary", "save_all"):
                 session["memory_summary"] = str(memory_summary).strip()
                 session["summary_stale"] = False
+                # Refresh active head snapshot so future World Tree rollbacks know the edited summary
+                head.pop("codex_ref", None)
+                head["codex_snapshot"] = self._make_codex_snapshot(session)
 
             if act == "add_fact":
                 txt = str(fact_text or "").strip()
@@ -4464,7 +4548,33 @@ class TavernStore:
                     default_node_id=str(head.get("id") or ""),
                 )
                 facts.append(new_f)
-                kept_facts, evicted_facts = prune_key_facts_with_evicted(facts, max_total=120)
+                kept_facts, evicted_facts = prune_key_facts_with_evicted(facts, max_total=retention_limit)
+                session["key_facts"] = kept_facts
+                if evicted_facts:
+                    try:
+                        from .worldline import add_character_memoirs
+
+                        memoirs = build_memoirs_from_evicted_facts(evicted_facts, entities=session.get("entities"))
+                        if memoirs:
+                            add_character_memoirs(
+                                self,
+                                session["id"],
+                                str(session.get("active_branch") or "main"),
+                                memoirs,
+                            )
+                    except Exception:
+                        pass
+            elif act == "batch_update_facts":
+                if not isinstance(facts_list, list):
+                    raise ValueError("facts_list 必须为列表")
+                norm_batch: list[dict[str, Any]] = []
+                def_floor = int(head.get("floor", 0))
+                def_nid = str(head.get("id") or "")
+                for raw_item in facts_list:
+                    nf = normalize_fact(raw_item, default_floor=def_floor, default_node_id=def_nid)
+                    if nf["text"]:
+                        norm_batch.append(nf)
+                kept_facts, evicted_facts = prune_key_facts_with_evicted(norm_batch, max_total=retention_limit)
                 session["key_facts"] = kept_facts
                 if evicted_facts:
                     try:
@@ -4657,19 +4767,35 @@ class TavernStore:
             session = self.get_session(session_id=session_id, conv_id=conv_id)
             if node_id not in session["nodes"]:
                 raise ValueError(f"World Tree node not found: {node_id}")
+            prev_branch = str(session.get("active_branch") or "main")
+            prev_floor = int((self.current_head(session) or {}).get("floor", 0))
             node = session["nodes"][node_id]
             for bname, head_id in session["branches"].items():
                 if head_id == node_id:
                     session["active_branch"] = bname
                     self._restore_codex_from_node(session, node)
-                    self._sync_timeline_memory(session, node)
+                    self._sync_timeline_memory(
+                        session, node, prev_floor=prev_floor, branch_changed=(bname != prev_branch)
+                    )
                     self.save_session(session)
-                    return {"branch": bname, "node_id": node_id, "floor": node["floor"], "state": node["state"]}
+                    return {
+                        "branch": bname,
+                        "switched_branch": (bname != prev_branch),
+                        "node_id": node_id,
+                        "floor": node["floor"],
+                        "state": node["state"],
+                    }
             session["branches"][session["active_branch"]] = node_id
             self._restore_codex_from_node(session, node)
-            self._sync_timeline_memory(session, node)
+            self._sync_timeline_memory(session, node, prev_floor=prev_floor, branch_changed=False)
             self.save_session(session)
-            return {"branch": session["active_branch"], "node_id": node_id, "floor": node["floor"], "state": node["state"]}
+            return {
+                "branch": session["active_branch"],
+                "switched_branch": False,
+                "node_id": node_id,
+                "floor": node["floor"],
+                "state": node["state"],
+            }
 
     def fork_from_node(self, branch_name: str, node_id: str, session_id: str | None = None, conv_id: str | None = None) -> dict[str, Any]:
         """Fork a brand-new World Tree timeline branch starting from any historical node ID."""
@@ -4681,11 +4807,12 @@ class TavernStore:
             if bname in session["branches"]:
                 raise ValueError(f"Branch already exists: {bname}")
             old_branch = str(session.get("active_branch") or "main")
+            prev_floor = int((self.current_head(session) or {}).get("floor", 0))
             node = session["nodes"][node_id]
             session["branches"][bname] = node_id
             session["active_branch"] = bname
             self._restore_codex_from_node(session, node)
-            self._sync_timeline_memory(session, node)
+            self._sync_timeline_memory(session, node, prev_floor=prev_floor, branch_changed=(bname != old_branch))
             self.save_session(session)
             try:
                 from .worldline import copy_branch_worldline
@@ -4737,7 +4864,9 @@ class TavernStore:
             from .worldline import propose_worldline_diffs_llm
 
             sess = self.get_session(session_id=session_id)
-            recent_facts = list(sess.get("key_facts") or [])[-24:]
+            mem_cfg_wl = self.get_memory_settings(sess)
+            wl_fact_cap = max(24, int(mem_cfg_wl["key_facts_inject_limit"])) if int(mem_cfg_wl["key_facts_retention_limit"]) > 0 else 0
+            recent_facts = list(sess.get("key_facts") or [])[-wl_fact_cap:] if wl_fact_cap > 0 else []
             base_entries: list[dict[str, Any]] = []
             seen_bids: set[str] = set()
             for cid_item in list(sess.get("cast_ids") or [sess.get("character_id")]):

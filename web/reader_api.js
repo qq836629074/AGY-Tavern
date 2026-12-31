@@ -3,12 +3,56 @@
   "use strict";
 
   const QUICK_PRESETS = [
-    { label: "DeepSeek", name: "DeepSeek", provider: "openai_compat", base_url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
-    { label: "智谱免费", name: "智谱 GLM 免费版", provider: "openai_compat", base_url: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash" },
-    { label: "Gemini", name: "Google Gemini", provider: "gemini", base_url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-flash" },
+    { label: "🆓 智谱免费", name: "智谱 GLM 免费版（0元试玩）", provider: "openai_compat", base_url: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash" },
+    { label: "🆓 硅基免费", name: "硅基流动免费模型（0元试玩）", provider: "openai_compat", base_url: "https://api.siliconflow.cn/v1", model: "Qwen/Qwen2.5-7B-Instruct" },
+    { label: "⚡ DeepSeek(需充值)", name: "DeepSeek 官方", provider: "openai_compat", base_url: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+    { label: "🆓 Gemini", name: "Google Gemini", provider: "gemini", base_url: "https://generativelanguage.googleapis.com/v1beta", model: "gemini-2.5-flash" },
     { label: "OpenAI/中转", name: "OpenAI 兼容", provider: "openai_compat", base_url: "https://api.openai.com/v1", model: "gpt-4o-mini" },
     { label: "Ollama本机", name: "本地 Ollama", provider: "openai_compat", base_url: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b" },
   ];
+
+  function cleanApiKey(raw) {
+    return String(raw || "")
+      .replace(/[\u200B-\u200D\uFEFF\u00A0\r\n\t]/g, "")
+      .trim()
+      .replace(/^["'“”‘’]+|["'“”‘’]+$/g, "")
+      .trim();
+  }
+
+  function checkSoftKeyHint(rawKey, baseUrl, provider) {
+    const k = cleanApiKey(rawKey);
+    if (!k) return "";
+    const u = String(baseUrl || "").toLowerCase();
+    const prov = String(provider || "openai_compat").toLowerCase();
+    if ((u.includes("api.deepseek.com") || u.includes("api.openai.com")) && !k.startsWith("sk-")) {
+      return "💡 格式提醒：DeepSeek / OpenAI 官方 Key 通常以 sk- 开头（若为自定义中转站可忽略）。";
+    }
+    if (prov === "gemini" && k.startsWith("sk-")) {
+      return "💡 格式提醒：Gemini 原生 Key 通常以 AIza 开头，sk- 一般属于 OpenAI/DeepSeek/中转站。";
+    }
+    return "";
+  }
+
+  function diagnoseReaderApiError(errMsg) {
+    const raw = String(errMsg || "").trim();
+    const low = raw.toLowerCase();
+    if (/\b401\b/.test(low) || /invalid[_\s-]*api[_\s-]*key|authentication|unauthorized/i.test(raw)) {
+      return "API Key 认证失败（401）：请检查 Key 是否漏掉 sk- 前缀、多余空格或选错服务商";
+    }
+    if (/\b402\b/.test(low) || /insufficient[\s_]*balance|insufficient[\s_]*quota|余额不足/i.test(raw)) {
+      return "账号余额不足（402）：请前往对应控制台充值，或切到智谱/硅基流动免费模型";
+    }
+    if (/\b429\b/.test(low) || /rate[\s_]*limit|too many requests|限流/i.test(raw)) {
+      return "接口限流（429）：请稍等几秒后重试";
+    }
+    if (/errno\s*110|timed?\s*out|超时|failed to fetch|networkerror|无法连接|aborted/i.test(raw)) {
+      return "网络连接超时/断连（常见于海外接口未开代理或切后台断网；草稿已保留，可安全重试）";
+    }
+    if (/json\s*解析|jsondecode|expecting\s*['",:]|unterminated string/i.test(raw)) {
+      return "JSON 解析失败（输出疑似截断，建议调大 max_tokens 或切换非思考模型）";
+    }
+    return raw || "接口调用失败";
+  }
 
   const PROVIDERS = [
     ["openai_compat", "OpenAI 兼容（DeepSeek / 智谱 / 中转 / Ollama）"],
@@ -74,7 +118,20 @@
       const provSel = h("select", { cls: "field-input" });
       PROVIDERS.forEach(([val, lbl]) => provSel.append(h("option", { value: val }, lbl)));
       const urlInp = h("input", { cls: "field-input", type: "url", placeholder: "https://api.deepseek.com/v1", autocomplete: "off" });
-      const keyInp = h("input", { cls: "field-input", type: "password", placeholder: "sk-...（本地 Ollama 可留空）", autocomplete: "off" });
+      const keyInp = h("input", { cls: "field-input", type: "password", placeholder: "sk-...（本地 Ollama 可留空，自动清首尾空格）", autocomplete: "off" });
+      const keyHintEl = h("div", { cls: "entity-sub", style: { color: "var(--gold, #eab96d)", display: "none", marginTop: "4px" } });
+      const syncKeyHint = () => {
+        const msg = checkSoftKeyHint(keyInp.value, urlInp.value, provSel.value);
+        keyHintEl.textContent = msg;
+        keyHintEl.style.display = msg ? "block" : "none";
+      };
+      keyInp.addEventListener("blur", () => {
+        const c = cleanApiKey(keyInp.value);
+        if (c !== keyInp.value) keyInp.value = c;
+        syncKeyHint();
+      });
+      keyInp.addEventListener("input", syncKeyHint);
+      provSel.addEventListener("change", syncKeyHint);
       const modelInp = h("input", { cls: "field-input", type: "text", placeholder: "例如 deepseek-chat / glm-4-flash", autocomplete: "off" });
       const modelChips = h("div", { cls: "pill-group" });
       const statusBox = h("div", { cls: "entity-sub" }, "填好接口地址、密钥和模型后即可原地测通并开团。");
@@ -171,12 +228,14 @@
       });
 
       const collectPayload = () => {
+        const cleanedKey = cleanApiKey(keyInp.value);
+        if (cleanedKey !== keyInp.value) keyInp.value = cleanedKey;
         const pl = {
           id: editId || undefined,
           name: editName || modelInp.value.trim() || "极简快速配置",
           provider: provSel.value || "openai_compat",
           base_url: urlInp.value.trim(),
-          api_key: keyInp.value.trim(),
+          api_key: cleanedKey,
           model: modelInp.value.trim(),
           activate: true,
         };
@@ -210,7 +269,7 @@
                 statusBox.textContent = "已拉取 " + list.length + " 个模型（点下方胶囊快速填入）。";
               }
             } catch (err) {
-              statusBox.textContent = "拉取失败：" + err.message;
+              statusBox.textContent = "❌ 拉取失败：" + diagnoseReaderApiError(err.message);
             } finally {
               fetchModelsBtn.disabled = false;
             }
@@ -231,7 +290,7 @@
               const res = await apiPost("/api/llm/test", pl);
               statusBox.textContent = "✅ 连通成功（" + (res.model || pl.model) + "）：" + String(res.reply || "OK").slice(0, 40);
             } catch (err) {
-              statusBox.textContent = "❌ 连通失败：" + err.message;
+              statusBox.textContent = "❌ 连通失败：" + diagnoseReaderApiError(err.message);
             } finally {
               testBtn.disabled = false;
             }
@@ -273,7 +332,7 @@
         h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "常用服务商一键预填"), presetGroup),
         h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "协议类型"), provSel),
         h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "Base URL"), urlInp),
-        h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "API Key（仅存本机）"), keyInp),
+        h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "API Key（仅存本机）"), keyInp, keyHintEl),
         h("div", { cls: "set-row" }, h("div", { cls: "set-label" }, "模型名称"), h("div", { cls: "cover-search-bar" }, modelInp, fetchModelsBtn), modelChips),
         statusBox,
         h("div", { cls: "novel-pager-row" }, testBtn, saveBtn),
@@ -510,5 +569,5 @@
   }
 
   window.ReaderPrefetch = { isDirectReadSession, stopPoll, renderBar, syncStatus, triggerSilent, openSheet: openPrefetchSheet };
-  window.ReaderApiSheet = { open, hasReadyEngine };
+  window.ReaderApiSheet = { open, hasReadyEngine, cleanApiKey, diagnoseError: diagnoseReaderApiError };
 })();

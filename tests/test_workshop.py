@@ -463,6 +463,99 @@ class TestWorkshop(unittest.TestCase):
         self.assertEqual(zraw, valid_zip)
         self.assertIn("fastly.jsdelivr.net", zused)
 
+    def test_prefer_fresh_avoids_stale_jsdelivr_and_install_rejects_stale_sha(self):
+        import time as _time
+
+        raw_idx = "https://raw.githubusercontent.com/qq836629074/AGY-Tavern-Workshop/main/index.json"
+        stale_index = json.dumps({"updated_at": "2026-12-17", "items": [{"id": "old_only", "download_url": "https://example.com/old.zip"}]}).encode("utf-8")
+        fresh_index = json.dumps({"updated_at": "2026-12-25", "items": [{"id": "new_pack", "download_url": "https://example.com/new.zip"}]}).encode("utf-8")
+
+        class _FakeResp:
+            def __init__(self, payload: bytes):
+                self._payload = payload
+
+            def read(self, n: int = -1) -> bytes:
+                return self._payload if n < 0 else self._payload[:n]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        # 1) prefer_fresh=True must skip fast stale jsDelivr and pick fresh real-time mirror
+        def _open_prefer_fresh(req, timeout=6.0):
+            u = req.full_url if hasattr(req, "full_url") else str(req)
+            if "jsdelivr.net" in u:
+                return _FakeResp(stale_index)
+            if "gh-proxy.com" in u:
+                _time.sleep(0.05)
+                return _FakeResp(fresh_index)
+            _time.sleep(0.3)
+            raise TimeoutError("slow node")
+
+        with mock.patch("core.workshop._validate_public_http_url", side_effect=lambda u: u), \
+             mock.patch("core.workshop._open_public_url", side_effect=_open_prefer_fresh):
+            raw, used = workshop._fetch_bytes_with_mirrors(
+                raw_idx,
+                timeout=3.0,
+                validator=workshop._validate_catalog_index_bytes,
+                prefer_fresh=True,
+                no_cache=True,
+            )
+        self.assertEqual(raw, fresh_index)
+        self.assertNotIn("jsdelivr.net", used)
+
+        # 2) If all real-time mirrors fail, prefer_fresh=True falls back to jsDelivr tier
+        def _open_cdn_fallback(req, timeout=6.0):
+            u = req.full_url if hasattr(req, "full_url") else str(req)
+            if "jsdelivr.net" in u:
+                return _FakeResp(stale_index)
+            raise TimeoutError("realtime blocked")
+
+        with mock.patch("core.workshop._validate_public_http_url", side_effect=lambda u: u), \
+             mock.patch("core.workshop._open_public_url", side_effect=_open_cdn_fallback):
+            raw2, used2 = workshop._fetch_bytes_with_mirrors(
+                raw_idx,
+                timeout=2.0,
+                validator=workshop._validate_catalog_index_bytes,
+                prefer_fresh=True,
+            )
+        self.assertEqual(raw2, stale_index)
+        self.assertIn("jsdelivr.net", used2)
+
+        # 3) install_workshop_item must reject fast stale jsDelivr ZIP with mismatched SHA-256 in-race
+        stale_zip = _make_sample_pack_zip({"characters/old.json": b'{"id":"old","name":"old","first_mes":"hi"}'})
+        fresh_zip = _make_sample_pack_zip()
+        fresh_sha = hashlib.sha256(fresh_zip).hexdigest()
+
+        def _open_zip_stale_cdn(req, timeout=6.0):
+            u = req.full_url if hasattr(req, "full_url") else str(req)
+            if "jsdelivr.net" in u:
+                return _FakeResp(stale_zip)
+            if "gh-proxy.com" in u:
+                _time.sleep(0.05)
+                return _FakeResp(fresh_zip)
+            _time.sleep(0.3)
+            raise TimeoutError("slow node")
+
+        with tempfile.TemporaryDirectory() as td:
+            store = TavernStore(Path(td))
+            with mock.patch("core.workshop._validate_public_http_url", side_effect=lambda u: u), \
+                 mock.patch("core.workshop._open_public_url", side_effect=_open_zip_stale_cdn):
+                res = workshop.install_workshop_item(
+                    store,
+                    pack_id="fresh_sha_pack",
+                    download_url="https://raw.githubusercontent.com/qq836629074/AGY-Tavern-Workshop/main/packs/fresh_sha_pack/fresh_sha_pack.agypack.zip",
+                    name="更新包",
+                    version="1.1.0",
+                    expected_sha256=fresh_sha,
+                    timeout=3.0,
+                )
+            self.assertTrue(res["ok"])
+            self.assertNotIn("jsdelivr.net", res["used_url"])
+            self.assertTrue((store.chars_dir / "ws_test_hero.json").is_file())
+
     def test_persistent_catalog_cache_offline_fallback(self):
         index_bytes = json.dumps({
             "schema_version": 1,

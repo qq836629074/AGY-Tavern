@@ -22,7 +22,7 @@
       }
     } catch (_) {}
   </script>
-  <link rel="stylesheet" href="/styles.css?v=77" />
+  <link rel="stylesheet" href="/styles.css?v=79" />
 </head>
 <body>
   <div id="customBgLayer" class="custom-bg-layer" aria-hidden="true">
@@ -48,12 +48,23 @@
         </div>
       </div>
 
-      <div class="engine-switch" title="切换驱动引擎：反重力模式保持原样，API 直连模式解锁满血聊天前端">
-        <button id="engBtnAgy" class="engine-btn active" onclick="setEngineMode('antigravity')">🌌 反重力</button>
-        <button id="engBtnApi" class="engine-btn" onclick="setEngineMode('api')">⚡ API 直连</button>
+      <div id="engineSwitchWrap" class="engine-switch" title="切换驱动引擎：反重力模式保持原样，API 直连模式解锁满血聊天前端">
+        <button id="engBtnAgy" class="engine-btn" onclick="setEngineMode('antigravity')">🌌 反重力</button>
+        <button id="engBtnApi" class="engine-btn active api-on" onclick="setEngineMode('api')">⚡ API 直连</button>
       </div>
 
-      <div id="modeCard" class="mode-card" title="仅控制当前选中剧场对应的单个对话，绝不影响其他日常或写代码对话">
+      <div id="apiQuickStatusCard" class="api-quick-card" style="display:none;">
+        <div class="api-quick-top" onclick="switchTab('api')" title="点击切换模型或修改 API Key">
+          <div class="api-quick-main">
+            <span class="api-quick-dot" id="apiQuickDot"></span>
+            <span id="apiQuickModelText" class="api-quick-model">⚡ 准备中…</span>
+          </div>
+          <span class="api-quick-go">配置 ▸</span>
+        </div>
+        <button type="button" class="api-quick-agy-link" onclick="setEngineMode('antigravity')" title="如果你在本机安装了 Antigravity CLI，可点此切回反重力联动">使用 Antigravity CLI 联动 ↗</button>
+      </div>
+
+      <div id="modeCard" class="mode-card" style="display:none;" title="仅控制当前选中剧场对应的单个对话，绝不影响其他日常或写代码对话">
         <div>
           <div class="mode-label">当前剧场跑团开关</div>
           <div id="modeSub" class="mode-sub">按对话隔离 · 不影响其他聊天</div>
@@ -62,16 +73,19 @@
       </div>
 
       <nav class="nav-group">
+        <div class="nav-sec-label">开始游玩</div>
         <button class="nav-btn active" data-tab="stage">🎭 剧场大厅</button>
-        <button class="nav-btn" data-tab="codex">🧭 角色图鉴</button>
         <button class="nav-btn" data-tab="scenarios">📜 剧本库</button>
-        <button class="nav-btn" data-tab="workshop">🎨 创意工坊</button>
-        <button class="nav-btn" data-tab="novels">📚 小说工坊</button>
+        <button class="nav-btn" data-tab="codex">🧭 角色图鉴</button>
         <button class="nav-btn" data-tab="worldtree">🌳 世界树</button>
+        <div class="nav-sec-label">阅读与世界</div>
+        <button class="nav-btn" data-tab="novels">📚 小说工坊</button>
+        <button class="nav-btn" data-tab="workshop">🎨 创意工坊</button>
         <button class="nav-btn" data-tab="characters">🪪 角色卡库</button>
         <button class="nav-btn" data-tab="lorebooks">📖 世界书（Lorebook）</button>
-        <button class="nav-btn" data-tab="directives">📌 规则库</button>
+        <div class="nav-sec-label">引擎与设定</div>
         <button class="nav-btn" data-tab="api">🔌 API 接入</button>
+        <button class="nav-btn" data-tab="directives">📌 规则库</button>
         <button class="nav-btn" data-tab="settings">⚙️ 预设与人设</button>
       </nav>
       <a id="readerModeEntryBtn" class="reader-hero-entry" href="/m" title="极简移动阅读与互动剧场：看小说、一键从本章穿书开团">
@@ -370,8 +384,12 @@
           </select>
         </div>
       </div>
-      <div class="form-row"><label>API Base URL</label><input id="apBaseUrl" type="text" placeholder="https://api.openai.com/v1" /></div>
-      <div class="form-row"><label>API Key（仅存本机 data/api_config.json，留空保留已存密钥）</label><input id="apKey" type="password" placeholder="sk-..." /></div>
+      <div class="form-row"><label>API Base URL</label><input id="apBaseUrl" type="text" placeholder="https://api.openai.com/v1" oninput="if(typeof onApiKeyFormatCheck==='function') onApiKeyFormatCheck()" /></div>
+      <div class="form-row">
+        <label>API Key（仅存本机 data/api_config.json，留空保留已存密钥）</label>
+        <input id="apKey" type="password" placeholder="sk-..." oninput="if(typeof onApiKeyFormatCheck==='function') onApiKeyFormatCheck()" onblur="if(typeof onApiKeyInputSanitize==='function') onApiKeyInputSanitize(this)" />
+        <div id="apKeyFormatHint" class="api-key-format-hint" style="display:none;"></div>
+      </div>
       <div class="form-row">
         <label>模型名称（可直接填写，或点右侧一键拉取）</label>
         <div style="display:flex;gap:6px;">
@@ -380,37 +398,42 @@
         </div>
         <div id="apModelList" style="margin-top:5px;"></div>
       </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-        <div class="form-row"><label>Temperature</label><input id="apTemp" type="text" value="0.8" /></div>
-        <div class="form-row"><label>最大输出 Tokens</label><input id="apMaxTokens" type="text" value="6144" /></div>
-        <div class="form-row"><label>携带历史轮数（16轮=32条消息）</label><input id="apCtxTurns" type="text" value="16" /></div>
-        <div class="form-row"><label>思考强度（推理模型专用）</label>
-          <select id="apEffort">
-            <option value="">默认不传</option>
-            <option value="none">none（关闭思考 · DeepSeek V4.1）</option>
-            <option value="low">low（极速省流）</option>
-            <option value="medium">medium</option>
-            <option value="high">high</option>
-            <option value="max">max</option>
-          </select>
+      <details id="apAdvancedDetails" class="api-adv-details">
+        <summary>⚙️ 高级参数（采样 / 思考强度 / 状态同步 / 费用估算 · 新手可保持默认）</summary>
+        <div class="api-adv-body">
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+            <div class="form-row"><label>Temperature（文风发散度）</label><input id="apTemp" type="text" value="0.8" /></div>
+            <div class="form-row"><label>最大输出 Tokens</label><input id="apMaxTokens" type="text" value="6144" /></div>
+            <div class="form-row"><label>携带历史轮数（16轮=32条消息）</label><input id="apCtxTurns" type="text" value="16" /></div>
+            <div class="form-row"><label>思考强度（推理模型专用）</label>
+              <select id="apEffort">
+                <option value="">默认不传</option>
+                <option value="none">none（关闭思考 · 更省流）</option>
+                <option value="low">low（极速省流）</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="max">max</option>
+              </select>
+            </div>
+          </div>
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:4px;">
+            <div class="form-row"><label title="可选反重复采样参数（0~1，建议 0.05~0.10；官方 OpenAI/Claude/Gemini 自动忽略，除非强制发送）">Min-P (0~1)</label><input id="apMinP" type="number" min="0" max="1" step="0.01" placeholder="默认留空不传" /></div>
+            <div class="form-row"><label title="可选频率惩罚（-2~2，正值降低高频词重复）">频率惩罚 (Freq)</label><input id="apFreqPen" type="number" min="-2" max="2" step="0.05" placeholder="默认留空不传" /></div>
+            <div class="form-row"><label title="可选话题/存在惩罚（-2~2，正值鼓励新表达）">存在惩罚 (Pres)</label><input id="apPresPen" type="number" min="-2" max="2" step="0.05" placeholder="默认留空不传" /></div>
+          </div>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
+            <input id="apForceMinP" type="checkbox" /> 强制向中转/自定义接口发送 min_p（仅中转支持该参数时勾选）
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;font-size:12px;" title="底层在回复末尾隐形附带 <tavern_meta> 数据块，供酒馆自动记录状态变化">
+            <input id="apMetaSync" type="checkbox" checked /> 自动同步好感、图鉴与行动选项（纯聊天省钱可关闭）
+          </label>
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:4px;">
+            <div class="form-row"><label title="可选，用于右栏本局账单估算；留空将按常见模型参考价自动估算">输入单价 (￥/M)</label><input id="apPriceIn" type="number" step="0.01" min="0" placeholder="留空自动" /></div>
+            <div class="form-row"><label title="缓存命中输入单价（元/百万Token）">缓存单价 (￥/M)</label><input id="apPriceCached" type="number" step="0.01" min="0" placeholder="留空自动" /></div>
+            <div class="form-row"><label title="输出单价（元/百万Token）">输出单价 (￥/M)</label><input id="apPriceOut" type="number" step="0.01" min="0" placeholder="留空自动" /></div>
+          </div>
         </div>
-      </div>
-      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:4px;">
-        <div class="form-row"><label title="可选反重复采样参数（0~1，建议 0.05~0.10；官方 OpenAI/Claude/Gemini 自动忽略，除非强制发送）">Min-P (0~1)</label><input id="apMinP" type="number" min="0" max="1" step="0.01" placeholder="默认留空不传" /></div>
-        <div class="form-row"><label title="可选频率惩罚（-2~2，正值降低高频词重复）">频率惩罚 (Freq)</label><input id="apFreqPen" type="number" min="-2" max="2" step="0.05" placeholder="默认留空不传" /></div>
-        <div class="form-row"><label title="可选话题/存在惩罚（-2~2，正值鼓励新表达）">存在惩罚 (Pres)</label><input id="apPresPen" type="number" min="-2" max="2" step="0.05" placeholder="默认留空不传" /></div>
-      </div>
-      <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
-        <input id="apForceMinP" type="checkbox" /> 强制向中转/自定义接口发送 min_p（仅中转支持该参数时勾选）
-      </label>
-      <label style="display:flex;align-items:center;gap:6px;font-size:12px;">
-        <input id="apMetaSync" type="checkbox" checked /> 启用后台自动状态/图鉴/选项同步（模型输出末尾隐形附带 &lt;tavern_meta&gt;）
-      </label>
-      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-top:4px;">
-        <div class="form-row"><label title="可选，用于右栏本局账单估算；留空将按常见模型参考价自动估算">输入单价 (￥/M)</label><input id="apPriceIn" type="number" step="0.01" min="0" placeholder="留空自动" /></div>
-        <div class="form-row"><label title="缓存命中输入单价（元/百万Token）">缓存单价 (￥/M)</label><input id="apPriceCached" type="number" step="0.01" min="0" placeholder="留空自动" /></div>
-        <div class="form-row"><label title="输出单价（元/百万Token）">输出单价 (￥/M)</label><input id="apPriceOut" type="number" step="0.01" min="0" placeholder="留空自动" /></div>
-      </div>
+      </details>
       <div id="apTestOut" style="font-size:12px;color:var(--accent);min-height:16px;"></div>
       <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
         <button class="btn" type="button" onclick="testApiInModal()">⚡ 测试连接</button>
@@ -883,27 +906,27 @@
   <script src="/magius_picker_ui.js?v=6"></script>
   <script src="/workshop_ui.js?v=10"></script>
   <script src="/avatar_ui.js?v=5"></script>
-  <script src="/graph_ui.js?v=10"></script>
+  <script src="/graph_ui.js?v=11"></script>
   <script src="/asset_groups_ui.js?v=4"></script>
   <script src="/lore_manager_ui.js?v=9"></script>
   <script src="/scenario_editor_ui.js?v=5"></script>
   <script src="/char_editor_ui.js?v=5"></script>
-  <script src="/launch_setup_ui.js?v=1"></script>
+  <script src="/launch_setup_ui.js?v=2"></script>
   <script src="/ext_center_ui.js?v=4"></script>
   <script src="/ambiance_tts.js?v=9"></script>
-  <script src="/vn_stage_ui.js?v=16"></script>
+  <script src="/vn_stage_ui.js?v=17"></script>
   <script src="/st_native_ui.js?v=5"></script>
   <script src="/quick_gen_ui.js?v=2"></script>
   <script src="/agy_cli_ui.js?v=5"></script>
   <script src="/task_resume.js?v=1"></script>
-<script src="/api_chat.js?v=31"></script>
+<script src="/api_chat.js?v=32"></script>
   <script src="/novel_api.js?v=16"></script>
   <script src="/copilot_ui.js?v=16"></script>
   <script src="/mascot_pet_ui.js?v=5"></script>
-  <script src="/inspector_custom.js?v=3"></script>
-  <script src="/onboarding.js?v=6"></script>
+  <script src="/inspector_custom.js?v=4"></script>
+  <script src="/onboarding.js?v=7"></script>
   <script src="/codex_template_ui.js?v=1"></script>
-  <script src="/app.js?v=88"></script>
+  <script src="/app.js?v=90"></script>
   <script src="/mobile_nav.js?v=5"></script>
 </body>
 </html>

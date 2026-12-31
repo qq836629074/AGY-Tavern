@@ -1,3 +1,7 @@
+param(
+  [switch]$VendorOnly
+)
+
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -59,6 +63,11 @@ function Ensure-PurePythonVendorPackages {
       Write-Host "[AGY-Tavern] Optional package $($pkg.Name)==$($pkg.Version) unavailable offline; falling back to built-in parser."
     }
   }
+}
+
+if ($VendorOnly) {
+  Ensure-PurePythonVendorPackages -TargetVendorDir $vendorDir
+  exit 0
 }
 
 if (Test-Path $pyExe) {

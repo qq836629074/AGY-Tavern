@@ -861,14 +861,15 @@ html.amoled-black .reader-scroll {
   50% { opacity: 0.65; }
 }
 
-/* Fix bottom whitespace in mobile horizontal paged mode & smooth TOC scrolling */
+/* Symmetric top & bottom padding between #readerPagerHead and #readerPagerFoot hairline dividers */
 .reader-scroll.paged-mode {
-  padding: calc(8px + env(safe-area-inset-top, 0px)) 0 calc(26px + env(safe-area-inset-bottom, 0px));
+  padding-top: 10px;
+  padding-bottom: 10px;
 }
 @media (orientation: landscape) {
   .reader-scroll.paged-mode {
     padding-top: 8px;
-    padding-bottom: calc(32px + env(safe-area-inset-bottom, 0px));
+    padding-bottom: 8px;
   }
 }
 

@@ -95,6 +95,25 @@ def register_android_bridges(bridge_obj: Any) -> bool:
     return ok
 
 
+def register_android_generation_service(service_obj: Any) -> bool:
+    """Wire TavernService generation keep-alive WakeLock + dynamic notification into web_ui."""
+    if service_obj is None:
+        return False
+    try:
+        import web_ui
+
+        def _on_gen_state(active: bool, count: int) -> None:
+            try:
+                service_obj.setGenerationActive(bool(active), int(count))
+            except Exception:
+                pass
+
+        web_ui.register_android_generation_hook(_on_gen_state)
+        return True
+    except Exception:
+        return False
+
+
 def sync_android_proxy(http_proxy: str = "", https_proxy: str = "") -> None:
     """Sync Android system Wi-Fi/VPN HTTP proxy settings into Python urllib env."""
     hp = str(http_proxy or "").strip()

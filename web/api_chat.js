@@ -16,8 +16,155 @@ let _API_DIRTY_KINDS = new Set();
 let API_LAST_CACHE_INFO = null; // { prompt_tokens, cached_tokens, pct }
 let API_LENGTH_MODE = (typeof localStorage !== "undefined" && localStorage.getItem("agy_length_mode")) || "";
 let API_RESCUED_DRAFT = null; // { text, file, error }
+let API_ERROR_BANNER = null; // { title, summary, raw, actionType, retryText, retryAsSwipe }
 let MULTI_AI_PANEL_OPEN = false;
 const _EXTRACTOR_WATCHERS = new Set();
+const FIRST_REPLY_TIP_KEY = "agy_first_reply_tip_dismissed_v1";
+
+function cleanApiKey(raw) {
+  return String(raw || "")
+    .replace(/[\u200B-\u200D\uFEFF\u00A0\r\n\t]/g, "")
+    .trim()
+    .replace(/^["'“”‘’]+|["'“”‘’]+$/g, "")
+    .trim();
+}
+
+function checkApiKeySoftWarning(rawKey, baseUrl, provider) {
+  const k = cleanApiKey(rawKey);
+  if (!k) return "";
+  const url = String(baseUrl || "").toLowerCase();
+  const prov = String(provider || "openai_compat").toLowerCase();
+  const isOfficialSk = url.includes("api.deepseek.com") || url.includes("api.openai.com");
+  if (isOfficialSk && !k.startsWith("sk-")) {
+    return "💡 格式提醒：DeepSeek / OpenAI 官方 Key 通常以 sk- 开头，请检查是否漏复制前缀（若为自定义中转可忽略）。";
+  }
+  if (prov === "gemini" && k.startsWith("sk-")) {
+    return "💡 格式提醒：Google Gemini 原生 Key 通常以 AIza 开头，sk- 一般属于 OpenAI 兼容渠道。";
+  }
+  return "";
+}
+
+function diagnoseApiError(errMsg) {
+  const raw = String(errMsg || "").trim();
+  const low = raw.toLowerCase();
+  if (/\b401\b/.test(low) || /invalid[_\s-]*api[_\s-]*key|authentication|unauthorized|incorrect api key/i.test(raw)) {
+    return {
+      code: "401",
+      title: "API Key 认证失败（HTTP 401）",
+      summary: "请检查 API Key 是否完整（如是否漏掉 sk- 前缀、混入空格）或选错了对应的服务商。",
+      actionType: "config",
+    };
+  }
+  if (/\b402\b/.test(low) || /insufficient[\s_]*balance|insufficient[\s_]*quota|余额不足/i.test(raw)) {
+    return {
+      code: "402",
+      title: "账号余额不足（HTTP 402）",
+      summary: "当前服务商账号余额已耗尽，请前往对应控制台充值，或切换至「智谱 GLM / 硅基流动」免费模型继续游玩。",
+      actionType: "config",
+    };
+  }
+  if (/\b429\b/.test(low) || /rate[\s_]*limit|too many requests|限流/i.test(raw)) {
+    return {
+      code: "429",
+      title: "接口限流 / 并发受限（HTTP 429）",
+      summary: "当前请求过于频繁或免费渠道触发限流，请稍等几秒后点「安全重试」。",
+      actionType: "retry",
+    };
+  }
+  if (/errno\s*110|timed?\s*out|超时|connection\s*reset|failed to fetch|networkerror|无法连接|aborted/i.test(raw)) {
+    return {
+      code: "timeout",
+      title: "网络连接超时 / 断连",
+      summary: "常见于直连海外接口未开启代理，或手机切后台/切网断连。你的输入草稿已自动保留，可安全重试。",
+      actionType: "retry",
+    };
+  }
+  if (/json\s*解析|jsondecode|expecting\s*['",:]|unterminated string|json.*截断/i.test(raw)) {
+    return {
+      code: "json",
+      title: "JSON 解析失败（输出疑似截断）",
+      summary: "常见于思考模型 CoT 思考过程占满了 max_tokens。建议在高级参数调大「最大输出 Tokens」，或将蒸馏/提取角色切为非思考模型。",
+      actionType: "config",
+    };
+  }
+  if (/\b403\b/.test(low)) {
+    return {
+      code: "403",
+      title: "接口拒绝访问（HTTP 403）",
+      summary: "常见于地区限制/未开代理，或当前 Key 未开通对应模型权限。",
+      actionType: "config",
+    };
+  }
+  if (/\b404\b/.test(low) || /model[\s_]*not[\s_]*found/i.test(raw)) {
+    return {
+      code: "404",
+      title: "模型或接口地址不存在（HTTP 404）",
+      summary: "请检查 Base URL 是否漏写/多写 /v1，或点「🔍 拉取模型」重新选择模型名称。",
+      actionType: "config",
+    };
+  }
+  return {
+    code: "other",
+    title: "API 调用出错",
+    summary: raw || "请求未完成，输入草稿已自动保留，可稍后重试或检查 API 配置。",
+    actionType: "config",
+  };
+}
+
+function dismissApiErrorBanner() {
+  API_ERROR_BANNER = null;
+  if (typeof renderActionDock === "function") renderActionDock();
+}
+
+function retryLastFailedApiTurn() {
+  const b = API_ERROR_BANNER;
+  API_ERROR_BANNER = null;
+  if (typeof renderActionDock === "function") renderActionDock();
+  if (b && b.retryAsSwipe) {
+    sendApiMessage("", true);
+  } else if (b && b.retryText) {
+    sendApiMessage(b.retryText, false);
+  } else {
+    sendApiMessage();
+  }
+}
+
+function dismissFirstReplyTip() {
+  try { localStorage.setItem(FIRST_REPLY_TIP_KEY, "1"); } catch {}
+  if (typeof renderActionDock === "function") renderActionDock();
+}
+
+function onApiKeyInputSanitize(el) {
+  if (!el) return;
+  const cleaned = cleanApiKey(el.value);
+  if (cleaned !== el.value) el.value = cleaned;
+  onApiKeyFormatCheck();
+}
+
+function onApiKeyFormatCheck() {
+  const keyEl = document.getElementById("apKey");
+  const urlEl = document.getElementById("apBaseUrl");
+  const provEl = document.getElementById("apProvider");
+  const hintEl = document.getElementById("apKeyFormatHint");
+  if (!keyEl || !hintEl) return;
+  const warn = checkApiKeySoftWarning(keyEl.value, urlEl ? urlEl.value : "", provEl ? provEl.value : "");
+  if (warn) {
+    hintEl.textContent = warn;
+    hintEl.style.display = "block";
+  } else {
+    hintEl.textContent = "";
+    hintEl.style.display = "none";
+  }
+}
+
+window.cleanApiKey = cleanApiKey;
+window.checkApiKeySoftWarning = checkApiKeySoftWarning;
+window.diagnoseApiError = diagnoseApiError;
+window.dismissApiErrorBanner = dismissApiErrorBanner;
+window.retryLastFailedApiTurn = retryLastFailedApiTurn;
+window.dismissFirstReplyTip = dismissFirstReplyTip;
+window.onApiKeyInputSanitize = onApiKeyInputSanitize;
+window.onApiKeyFormatCheck = onApiKeyFormatCheck;
 
 let API_TUNE_OPEN = false;
 
@@ -766,8 +913,41 @@ function renderApiActionDock(dock, sess) {
     : "";
   const guidedActive = window.StNativeUI && typeof window.StNativeUI.hasGuidedText === "function" && window.StNativeUI.hasGuidedText();
 
+  const errBannerHtml = API_ERROR_BANNER ? `
+    <div class="api-diag-banner" role="alert">
+      <div class="api-diag-main">
+        <strong>⚠️ ${esc(API_ERROR_BANNER.title)}</strong>
+        <div class="api-diag-desc">${esc(API_ERROR_BANNER.summary)}</div>
+        ${API_ERROR_BANNER.raw && API_ERROR_BANNER.raw !== API_ERROR_BANNER.summary ? `<div class="api-diag-raw">${esc(API_ERROR_BANNER.raw.slice(0, 180))}</div>` : ""}
+      </div>
+      <div class="api-diag-actions">
+        ${API_ERROR_BANNER.actionType === "config"
+          ? `<button type="button" class="btn sm primary" onclick="dismissApiErrorBanner();switchTab('api')">🔌 去修改配置</button>`
+          : ""}
+        <button type="button" class="btn sm${API_ERROR_BANNER.actionType === "retry" ? " primary" : ""}" onclick="retryLastFailedApiTurn()">🔄 安全重试</button>
+        <button type="button" class="btn sm" onclick="dismissApiErrorBanner()" aria-label="关闭">✕</button>
+      </div>
+    </div>
+  ` : "";
+
+  let showFirstReplyTip = false;
+  try {
+    showFirstReplyTip = !API_STREAMING
+      && !API_ERROR_BANNER
+      && Number(sess.current_floor || 0) >= 2
+      && !localStorage.getItem(FIRST_REPLY_TIP_KEY);
+  } catch {}
+  const firstReplyTipHtml = showFirstReplyTip ? `
+    <div class="first-reply-tip">
+      <span>💡 <strong>新手小贴士：</strong>直接点上方选项或自由输入推进 · 不满意可点楼层 <strong>🎲 重摇</strong> · 右上角顶栏可一键切换 <strong>🎮 Galgame</strong> 视觉小说模式！</span>
+      <button type="button" class="btn sm" onclick="dismissFirstReplyTip()" aria-label="知道了">知道了</button>
+    </div>
+  ` : "";
+
   dock.innerHTML = `
     <div class="api-composer">
+      ${errBannerHtml}
+      ${firstReplyTipHtml}
       ${rescuedHtml}
       ${qrBarHtml}
       ${guidedBarHtml}
@@ -1045,11 +1225,21 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
   const useAgyDirect = !isApiMode() && typeof isAgyDirectActive === "function" && isAgyDirectActive();
   const agyInfo = useAgyDirect ? (DATA?.agy_cli || {}) : null;
   const prof = useAgyDirect ? null : getActiveApiProfile();
-  if (!useAgyDirect && (!prof || !prof.model)) {
-    toast("请先在「🔌 API 接入」配置模型与密钥");
-    switchTab("api");
+  const keyMissing = !useAgyDirect && (!prof || !prof.model || (!prof.has_key && !isLocalNoKeyProfile(prof)));
+  if (keyMissing) {
+    if (!asSwipe && text) {
+      API_FAILED_DRAFT = text;
+      if (window._agyDraft) window._agyDraft.save(String(sess.id || ""), text);
+    }
+    toast("⚡ 还没配置 AI 密钥哦（已保留输入草稿），10 秒快配即可开玩！");
+    if (typeof startOnboardingTour === "function") {
+      startOnboardingTour({ force: true, mode: "wizard", step: 0 });
+    } else {
+      switchTab("api");
+    }
     return;
   }
+  API_ERROR_BANNER = null;
 
   const sendingSid = String(sess.id || "");
   const floorBeforeSend = Number(sess.current_floor || 0);
@@ -1237,11 +1427,18 @@ async function sendApiMessage(overrideText = null, asSwipe = false) {
         if (fromInput && window._agyDraft) window._agyDraft.save(sendingSid, text);
       }
       const errText = String(err?.message || err || "");
+      const diag = diagnoseApiError(errText);
+      API_ERROR_BANNER = {
+        ...diag,
+        raw: errText,
+        retryText: text,
+        retryAsSwipe: Boolean(asSwipe),
+      };
       const activeProfNow = getActiveApiProfile();
       if (activeProfNow && activeProfNow.is_trial && /(额度|用完|429|限流|暂停|维护|体积|KB)/i.test(errText)) {
         toast("🎁 公益试玩提示：" + errText + "（可去「🔌 API 接入」30 秒领自己的免费 Key）");
       } else {
-        toast("API 调用失败（已自动保留输入草稿）：" + errText);
+        toast(`⚠️ ${diag.title}：${diag.summary}`);
       }
     }
   } finally {
@@ -1503,6 +1700,9 @@ function openApiProfileModal(pid) {
   }
   document.getElementById("apModelList").innerHTML = "";
   document.getElementById("apTestOut").textContent = "";
+  const advEl = document.getElementById("apAdvancedDetails");
+  if (advEl) advEl.open = false;
+  onApiKeyFormatCheck();
   openModal("apiProfileModal");
 }
 
@@ -1519,6 +1719,7 @@ function onApiProviderChange() {
   if (!cur || Object.values(defaults).includes(cur)) {
     urlEl.value = defaults[prov] || defaults.openai_compat;
   }
+  onApiKeyFormatCheck();
 }
 
 function _parseOptionalNum(elId) {
@@ -1531,12 +1732,15 @@ function _parseOptionalNum(elId) {
 }
 
 function _collectApiModalPayload() {
+  const keyEl = document.getElementById("apKey");
+  const cleanedKey = cleanApiKey(keyEl ? keyEl.value : "");
+  if (keyEl && keyEl.value !== cleanedKey) keyEl.value = cleanedKey;
   return {
     id: document.getElementById("apId").value.trim() || undefined,
     name: document.getElementById("apName").value.trim(),
     provider: document.getElementById("apProvider").value,
     base_url: document.getElementById("apBaseUrl").value.trim(),
-    api_key: document.getElementById("apKey").value.trim(),
+    api_key: cleanedKey,
     model: document.getElementById("apModel").value.trim(),
     temperature: Number(document.getElementById("apTemp").value || 0.8),
     min_p: _parseOptionalNum("apMinP"),
@@ -1582,7 +1786,8 @@ async function fetchModelsInModal() {
     </select>`;
     out.textContent = `✓ 成功拉取 ${models.length} 个模型`;
   } catch (e) {
-    out.textContent = `拉取失败：${e.message}`;
+    const d = diagnoseApiError(e && e.message);
+    out.textContent = `❌ ${d.title}：${d.summary}`;
   }
 }
 
@@ -1593,7 +1798,8 @@ async function testApiInModal() {
     const res = await api("/api/llm/test", _collectApiModalPayload());
     out.textContent = `✅ 连接成功（${res.model}）：${res.reply}`;
   } catch (e) {
-    out.textContent = `❌ 连接失败：${e.message}`;
+    const d = diagnoseApiError(e && e.message);
+    out.textContent = `❌ ${d.title}：${d.summary}`;
   }
 }
 
@@ -1603,7 +1809,8 @@ async function quickTestApiProfile(pid) {
     const res = await api("/api/llm/test", { id: pid });
     toast(`✅ 连接成功（${res.model}）：${res.reply.slice(0, 30)}`);
   } catch (e) {
-    toast(`❌ 测试失败：${e.message}`);
+    const d = diagnoseApiError(e && e.message);
+    toast(`❌ ${d.title}：${d.summary}`);
   }
 }
 

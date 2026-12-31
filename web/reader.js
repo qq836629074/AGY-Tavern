@@ -589,14 +589,15 @@
         empty.append(
           h("div", { cls: "shelf-empty-title" }, "欢迎来到 AGY-Tavern 极简书架 ✨"),
           h("div", { cls: "guide-steps" },
-            h("div", { cls: "guide-step" }, h("strong", null, "① 10 秒原地接入 AI 模型"), "点上方「⚡ 接 AI」即可直接填入 DeepSeek / 智谱免费 / Gemini 等 API Key 并测通，也支持切到完整版精调。"),
-            h("div", { cls: "guide-step" }, h("strong", null, "② 导入小说，随时穿书当主角"), "切到「我的书库」导入 .txt / .epub / .docx，看书免费，任意章节末尾可一键「穿书开团」。"),
-            h("div", { cls: "guide-step" }, h("strong", null, "③ 电脑与手机自动同步进度"), "所有存档和看书章节自动同步，随时轻点正文呼出排版、目录与摸鱼开关。")
+            h("div", { cls: "guide-step" }, h("strong", null, "① 10 秒原地接入 AI 模型"), "点上方「⚡ 接 AI」即可填入智谱免费 / 硅基流动 / DeepSeek 等 API Key 并原地测通。"),
+            h("div", { cls: "guide-step" }, h("strong", null, "② 直接玩内置剧本，或看书穿书"), "没带小说也能直接开一局内置剧本；去「发现找书」或「我的书库」看小说，任意章节都能一键穿书。"),
+            h("div", { cls: "guide-step" }, h("strong", null, "③ 离线听书 & 横屏双栏翻页"), "阅读时轻点正文中间呼出排版、横屏双栏、系统离线听书 TTS 与摸鱼开关。")
           ),
           h("div", { cls: "shelf-empty-actions" },
-            h("button", { cls: "btn-primary", type: "button", data: { action: "open-api" } }, "⚡ 接入 AI 模型"),
-            h("button", { cls: "btn-outline", type: "button", data: { shelfTab: "novels" } }, "📚 去书库看小说"),
-            h("a", { cls: "btn-outline", href: "/" }, "⚙️ 完整控制台")
+            h("button", { cls: "btn-primary", type: "button", data: { action: "open-quick-scenarios" } }, "🎭 选一部内置剧本开玩"),
+            h("button", { cls: "btn-outline", type: "button", data: { action: "open-api" } }, "⚡ 接入 AI 模型"),
+            h("button", { cls: "btn-outline", type: "button", data: { action: "open-discover" } }, "🔍 发现找书"),
+            h("button", { cls: "btn-outline", type: "button", data: { shelfTab: "novels" } }, "📚 去书库")
           )
         );
         return;
@@ -695,10 +696,12 @@
       grid.classList.add("hidden"); empty.classList.remove("hidden");
       empty.append(
         h("div", { cls: "shelf-empty-title" }, "书库还是空的 📚"),
-        h("div", { cls: "shelf-empty-desc" }, "支持导入本地 .txt / .epub / .docx / .md / .html 小说，纯看原著零消耗，任意章节末尾都能一键穿书开团。"),
+        h("div", { cls: "shelf-empty-desc" }, "可以去「发现找书」导入 Legado 书源在线追更，或导入本地 .txt / .epub / .docx 小说；手头没小说也能直接开一局内置剧本！"),
         h("div", { cls: "shelf-empty-actions" },
-          h("button", { cls: "btn-primary", type: "button", data: { action: "trigger-import" } }, "+ 导入本地小说"),
-          h("button", { cls: "btn-outline", type: "button", data: { action: "open-guide" } }, "❓ 查看上手指南")
+          h("button", { cls: "btn-primary", type: "button", data: { action: "open-discover" } }, "🔍 发现找书（在线书源）"),
+          h("button", { cls: "btn-outline", type: "button", data: { action: "trigger-import" } }, "+ 导入本地小说"),
+          h("button", { cls: "btn-outline", type: "button", data: { action: "open-quick-scenarios" } }, "🎭 直接玩内置剧本"),
+          h("button", { cls: "btn-outline", type: "button", data: { action: "open-guide" } }, "❓ 上手指南")
         )
       );
       return;
@@ -1542,6 +1545,60 @@
     btn.dataset.action = S.streaming ? "stop-stream" : "send-turn";
   }
 
+  let _bgGenPollTimer = null;
+  let _bgGenNotified = false;
+
+  function stopTheaterBgSyncPoll() {
+    if (_bgGenPollTimer) { clearTimeout(_bgGenPollTimer); _bgGenPollTimer = null; }
+    _bgGenNotified = false;
+  }
+
+  function startTheaterBgSyncPoll() {
+    if (_bgGenPollTimer || S.streaming) return;
+    _bgGenPollTimer = setTimeout(async () => {
+      _bgGenPollTimer = null;
+      if (document.visibilityState === "hidden" || S.streaming) return;
+      await syncTheaterAfterForegroundReturn({ fromPoll: true });
+    }, 2000);
+  }
+
+  async function syncTheaterAfterForegroundReturn(opts) {
+    if (S.streaming) return;
+    const o = opts || {};
+    const pending = S.bgGenPending || null;
+    if (!pending && S.view !== "theater") return;
+    try {
+      await refreshLiveState();
+    } catch (_) {
+      return;
+    }
+    const sess = S.live && S.live.active_session;
+    const isGen = Boolean((sess && sess.generating) || (S.live && S.live.generating));
+    if (isGen) {
+      if (!_bgGenNotified) {
+        _bgGenNotified = true;
+        showToast("⏳ 后台仍在生成剧情，完成后自动同步…", 2800);
+      }
+      startTheaterBgSyncPoll();
+      return;
+    }
+    stopTheaterBgSyncPoll();
+    if (pending) {
+      const sameSess = sess && String(sess.id || "") === String(pending.sessionId || "");
+      const committed = Boolean(sameSess && Number(sess.current_floor || 0) > Number(pending.floorBefore || 0));
+      S.bgGenPending = null;
+      if (committed) {
+        if (S.view === "theater") renderTheaterMessages(true);
+        showToast("✅ 后台生成的回复已自动同步", 2400);
+      } else if (pending.draft && !pending.asSwipe && !o.fromDisconnect) {
+        const inp = $("theaterInput");
+        if (inp && !inp.value.trim()) inp.value = pending.draft;
+      }
+    } else if (S.view === "theater") {
+      renderTheaterMessages(false);
+    }
+  }
+
   async function runStreamTurn(userText, asSwipe) {
     if (S.streaming) return;
     const sess = S.live && S.live.active_session;
@@ -1558,7 +1615,21 @@
       openApiSheet();
       return;
     }
+    if (eng === "api" && window.ReaderApiSheet && !window.ReaderApiSheet.hasReadyEngine(S.live)) {
+      const inp = $("theaterInput");
+      if (!asSwipe && inp && !inp.value.trim()) inp.value = text;
+      showToast("⚡ 还没填 AI 密钥哦（已保留输入），10 秒快配即可开玩", 3200);
+      openApiSheet();
+      return;
+    }
 
+    S.bgGenPending = {
+      sessionId: String(sess.id || ""),
+      floorBefore: Number(sess.current_floor || 0),
+      draft: asSwipe ? "" : text,
+      asSwipe: Boolean(asSwipe),
+    };
+    stopTheaterBgSyncPoll();
     S.streaming = true;
     S.abortCtrl = new AbortController();
     updateSendButton();
@@ -1609,18 +1680,28 @@
         processChunks(parts);
         if (done) break;
       }
+      S.bgGenPending = null;
       await refreshLiveState();
       finishStreaming();
       renderTheaterMessages(true);
     } catch (err) {
       const isAbort = Boolean(err && err.name === "AbortError");
       const msg = (err && err.message) || String(err);
+      const isNetworkDisconnect = !isAbort && /failed to fetch|networkerror|errno\s*110|timed?\s*out|load failed|connection|aborted/i.test(msg);
+      if (isAbort) S.bgGenPending = null;
       if (!isAbort && !asSwipe && text && $("theaterInput") && !$("theaterInput").value.trim()) $("theaterInput").value = text;
-      showToast(isAbort ? "已停止生成" : ("生成失败：" + msg), 3600);
-      await refreshLiveState().catch(() => {});
+      const niceMsg = (window.ReaderApiSheet && typeof window.ReaderApiSheet.diagnoseError === "function")
+        ? window.ReaderApiSheet.diagnoseError(msg)
+        : msg;
+      showToast(isAbort ? "已停止生成" : (isNetworkDisconnect ? "⏳ 连接中断，正在检查后台是否已生成完成…" : ("生成失败：" + niceMsg)), 3800);
       finishStreaming();
-      renderTheaterMessages(false);
-      if (!isAbort && /api\s*key|密钥|未配置|profile/i.test(msg)) openApiSheet();
+      if (isNetworkDisconnect && S.bgGenPending) {
+        await syncTheaterAfterForegroundReturn({ fromDisconnect: true });
+      } else {
+        await refreshLiveState().catch(() => {});
+        renderTheaterMessages(false);
+        if (!isAbort && /api\s*key|密钥|未配置|profile|401|402/i.test(msg)) openApiSheet();
+      }
     } finally {
       if (S.streaming || S.abortCtrl) finishStreaming();
     }
@@ -1830,18 +1911,88 @@
     });
   }
 
+  function openDiscoverTab() {
+    const btn = document.querySelector('.shelf-tab[data-legado-tab="discover"]');
+    if (btn) {
+      btn.click();
+    } else {
+      showToast("点击顶部「发现找书」即可导入书源并在线搜书");
+    }
+  }
+
+  function openQuickScenarioSheet() {
+    const allSc = Array.isArray(S.live && S.live.scenarios) ? S.live.scenarios : [];
+    const seenWorlds = new Set();
+    const picked = [];
+    allSc.forEach((sc) => {
+      if (!sc || !sc.id) return;
+      const wk = String(sc.world || sc.id).trim();
+      if (!seenWorlds.has(wk)) {
+        seenWorlds.add(wk);
+        picked.push(sc);
+      }
+    });
+    allSc.forEach((sc) => {
+      if (picked.length < 8 && sc && sc.id && !picked.includes(sc)) picked.push(sc);
+    });
+    openSheet("🎭 挑一部内置剧本直接开玩", (body) => {
+      if (!picked.length) {
+        body.append(
+          h("div", { cls: "entity-sub", style: { padding: "12px 0" } }, "当前还没有内置剧本，可以前往完整版「创意工坊」一键下载更多剧本，或在「发现找书」看小说穿书。"),
+          h("a", { cls: "btn-primary", href: "/?tab=workshop", style: { textAlign: "center", display: "block", textDecoration: "none" } }, "🎨 去创意工坊逛逛")
+        );
+        return;
+      }
+      body.append(h("div", { cls: "entity-sub", style: { marginBottom: "8px" } }, "免导入小说、默认配好推荐人设与文风，点一下立刻开演："));
+      picked.slice(0, 8).forEach((sc) => {
+        const actsLen = Array.isArray(sc.acts) ? sc.acts.length : 0;
+        const btn = h("button", { cls: "btn-primary", type: "button", style: { flexShrink: "0", padding: "6px 12px", fontSize: "12.5px" } }, "▶ 开玩");
+        btn.addEventListener("click", async () => {
+          btn.disabled = true;
+          btn.textContent = "开局中…";
+          try {
+            const res = await apiPost("/api/session/start", { scenario_id: sc.id });
+            if (res && res.session_id) {
+              closeSheet();
+              await refreshLiveState();
+              await openSession(res.session_id, false);
+              showToast("🎭 已开启「" + (sc.name || sc.id) + "」！");
+            } else {
+              throw new Error((res && res.error) || "开局失败");
+            }
+          } catch (err) {
+            btn.disabled = false;
+            btn.textContent = "▶ 开玩";
+            showToast("开局失败：" + (err.message || err));
+          }
+        });
+        body.append(
+          h("div", { cls: "entity-item", style: { display: "flex", alignItems: "center", justifyContent: "space-between", gap: "10px" } },
+            h("div", { style: { minWidth: "0", flex: "1" } },
+              h("div", { cls: "entity-head", style: { overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, sc.name || sc.id),
+              h("div", { cls: "entity-sub" }, (sc.world || "通用世界观") + (actsLen ? " · 共 " + actsLen + " 幕" : ""))
+            ),
+            btn
+          )
+        );
+      });
+    });
+  }
+
   function openGuideSheet() {
     try { localStorage.setItem(GUIDE_KEY, "1"); } catch (_) {}
     openSheet("✨ 极简阅读与剧场 · 30 秒上手", (body) => {
       body.append(
         h("div", { cls: "guide-steps" },
-          h("div", { cls: "guide-step" }, h("strong", null, "⚡ 10 秒原地接入 AI"), "点击书架顶栏「⚡ 接 AI」（或下方按钮），就能直接填入 DeepSeek / 智谱免费 / Gemini 等 API Key 并原地测通，无需反复跳转。"),
-          h("div", { cls: "guide-step" }, h("strong", null, "📚 看小说 & 任意章一键穿书"), "在「我的书库」导入本地小说即可舒适阅读，封面上点 ⋯ 可用 Pixiv 搜图换封面；每章末尾点「✨ 从本章穿书开团」直接变成主角开演。"),
-          h("div", { cls: "guide-step" }, h("strong", null, "🎭 沉浸剧场 & 完整控制台"), "阅读时轻点正文呼出排版/摸鱼开关；需要逛创意工坊装剧本、世界树分叉或 Galgame 舞台时，点右上角「⚙️ 完整版」直达。")
+          h("div", { cls: "guide-step" }, h("strong", null, "⚡ 10 秒原地接入 AI"), "点击书架顶栏「⚡ 接 AI」，可优先选智谱/硅基流动免费试玩模型或 DeepSeek 主力，填入 Key 原地测通。"),
+          h("div", { cls: "guide-step" }, h("strong", null, "🔍 在线书源 & 本地看书穿书"), "「发现找书」支持导入 Legado 书源在线追更（也支持本地 .txt/.epub/.docx），任意章节都能一键「穿书开团」当主角。"),
+          h("div", { cls: "guide-step" }, h("strong", null, "🎧 离线听书 & 横屏双栏排版"), "看书轻点正文中间呼出目录、横屏双栏翻页、系统原生离线听书（MultiTTS 等）与摸鱼模式；零小说也能直接开内置剧本！"),
+          h("div", { cls: "guide-step" }, h("strong", null, "⚙️ 创意工坊与 Galgame 舞台"), "想装社区剧本、玩世界树分叉或 Galgame 视觉小说立绘模式时，点右上角「⚙️ 完整版」无缝切换。")
         ),
         h("div", { cls: "novel-pager-row" },
-          h("button", { cls: "btn-primary", type: "button", on: { click: () => { closeSheet(); openApiSheet(); } } }, "⚡ 接入 AI 模型"),
-          h("button", { cls: "btn-outline", type: "button", on: { click: () => { closeSheet(); S.shelfTab = "novels"; renderShelf(); $("novelFileInput").click(); } } }, "📥 导入小说")
+          h("button", { cls: "btn-primary", type: "button", on: { click: () => { closeSheet(); openApiSheet(); } } }, "⚡ 接入 AI"),
+          h("button", { cls: "btn-outline", type: "button", on: { click: () => { closeSheet(); openDiscoverTab(); } } }, "🔍 发现找书"),
+          h("button", { cls: "btn-outline", type: "button", on: { click: () => { closeSheet(); openQuickScenarioSheet(); } } }, "🎭 内置剧本")
         ),
         h("button", { cls: "btn-outline", type: "button", on: { click: closeSheet } }, "我知道了，进入书架")
       );
@@ -1853,6 +2004,8 @@
     if (!action) return;
     if (action === "open-api" || action === "open-engine") { openApiSheet(); return; }
     if (action === "open-guide") { openGuideSheet(); return; }
+    if (action === "open-discover") { openDiscoverTab(); return; }
+    if (action === "open-quick-scenarios") { openQuickScenarioSheet(); return; }
     if (action === "trigger-import") { $("novelFileInput").click(); return; }
     if (action === "open-session") { await openSession(target.dataset.sessionId, false); return; }
     if (action === "open-novel") { await openNovel(target.dataset.novelId, null, true); return; }
@@ -1908,7 +2061,13 @@
     inp.addEventListener("compositionend", () => { S.isComposing = false; });
     inp.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey && !S.isComposing && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); const val = inp.value.trim(); if (val && !S.streaming) { inp.value = ""; runStreamTurn(val, false); } } });
     window.addEventListener("scroll", () => { const y = window.scrollY; if (S.view !== "shelf" && S.menuVisible && Math.abs(y - S.lastScrollY) > 24) setMenuVisible(false); S.lastScrollY = y; if (S.view === "novel") scheduleSaveNovelProgress(); }, { passive: true });
-    document.addEventListener("visibilitychange", () => { if (document.visibilityState === "hidden") flushNovelProgressNow(); });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        flushNovelProgressNow();
+      } else if (document.visibilityState === "visible") {
+        syncTheaterAfterForegroundReturn({ fromVisibility: true });
+      }
+    });
     window.addEventListener("pagehide", flushNovelProgressNow);
     window.addEventListener("agy:task-finished", () => {
       if (S.streaming) return;
@@ -1944,7 +2103,7 @@
     loadPrefs();
     if (window.ReaderPager) {
       window.ReaderPager.init({
-        getChapterInfo: () => S.novel ? { chapterTitle: S.novel.chapter_title, chapterIndex: S.novel.index, totalChapters: S.novel.total_chapters } : null,
+        getChapterInfo: () => S.novel ? { bookTitle: S.novel.title || "", chapterTitle: S.novel.chapter_title, chapterIndex: S.novel.index, totalChapters: S.novel.total_chapters } : null,
         isModalOpen: () => !$("sheetBackdrop").classList.contains("hidden") || S.moreOpen,
         closeMenusIfOpen: () => { if (S.menuVisible) setMenuVisible(false); if (S.moreOpen) closeMorePopover(); },
         onPageChange: () => scheduleSaveNovelProgress(),

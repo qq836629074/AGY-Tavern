@@ -264,6 +264,22 @@ def _is_forbidden_js(code: str) -> str | None:
     return None
 
 
+_BATCH_DISALLOWED_BRIDGE_RE = re.compile(
+    r"\bjava\s*\.\s*(?:ajax|post|connect|head|webView|getString|getStringList|getElements|getElement|setContent|get\s*\(\s*['\"]?https?)"
+)
+
+
+def is_pure_batchable_js(code: str) -> bool:
+    """Return True if *code* is safe & pure enough to evaluate in a single batched JS loop."""
+    if not code or not code.strip():
+        return False
+    if _is_forbidden_js(code):
+        return False
+    if _BATCH_DISALLOWED_BRIDGE_RE.search(code):
+        return False
+    return True
+
+
 class LegadoJsRuntime:
     """Sandboxed QuickJS runtime exposing Legado-compatible `java`, `cookie`, `source`, and `book` helpers."""
 
@@ -396,6 +412,7 @@ class LegadoJsRuntime:
         string_list_eval: Callable[[str, bool], list[str]] | None = None,
         elements_eval: Callable[[str], list[Any]] | None = None,
         content_setter: Callable[[Any, str], None] | None = None,
+        batch_results: list[Any] | None = None,
     ) -> Any:
         if _ANDROID_JS_HANDLER is None:
             raise JsRuntimeError("Android WebView JS handler is not registered.")
@@ -437,6 +454,10 @@ class LegadoJsRuntime:
         payload = {
             "code": code,
             "result": result if isinstance(result, (str, int, float, bool, list, dict, type(None))) else str(result),
+            "batchResults": [
+                (x if isinstance(x, (str, int, float, bool, list, dict, type(None))) else str(x))
+                for x in batch_results
+            ] if batch_results is not None else None,
             "baseUrl": base_url,
             "key": key,
             "page": page,
@@ -680,23 +701,39 @@ class LegadoJsRuntime:
     refreshTocUrl: function(){{}}
   }};
   try {{
-    var __val;
-    try {{
-      __val = eval(String(P.code || ""));
-    }} catch (_e1) {{
-      if (_e1 instanceof SyntaxError && /\\breturn\\b/.test(String(P.code || ""))) {{
-        var __retFn = new Function("result","baseUrl","key","page","src","java","cookie","source","book","cache", String(P.code || ""));
-        __val = __retFn(result, baseUrl, key, page, src, java, cookie, source, book, cache);
-      }} else {{
-        throw _e1;
+    var __codeStr = String(P.code || "");
+    var __evalSingle = function(result, src) {{
+      var __v;
+      try {{
+        __v = eval(__codeStr);
+      }} catch (_e1) {{
+        if (_e1 instanceof SyntaxError && /\\breturn\\b/.test(__codeStr)) {{
+          var __retFn = new Function("result","baseUrl","key","page","src","java","cookie","source","book","cache", __codeStr);
+          __v = __retFn(result, baseUrl, key, page, src, java, cookie, source, book, cache);
+        }} else {{
+          throw _e1;
+        }}
       }}
+      return __v === undefined ? result : __v;
+    }};
+    if (Array.isArray(P.batchResults)) {{
+      var __outList = new Array(P.batchResults.length);
+      for (var __bi = 0; __bi < P.batchResults.length; __bi++) {{
+        var __item = P.batchResults[__bi];
+        __outList[__bi] = __evalSingle(__item, __item);
+      }}
+      return JSON.stringify({{ ok: true, value: __outList, stateVars: stateVars, logs: logs, sourceVar: srcObj.variable, cacheOps: cacheOps }});
     }}
-    return JSON.stringify({{ ok: true, value: __val === undefined ? result : __val, stateVars: stateVars, logs: logs, sourceVar: srcObj.variable, cacheOps: cacheOps }});
+    var __val = __evalSingle(result, src);
+    return JSON.stringify({{ ok: true, value: __val, stateVars: stateVars, logs: logs, sourceVar: srcObj.variable, cacheOps: cacheOps }});
   }} catch (err) {{
     return JSON.stringify({{ ok: false, error: String(err && err.message ? err.message : err) }});
   }}
 }})()"""
-        run_timeout = max(1.5, (self.timeout_ms / 1000.0 + 2.0) if not needs_net_bridge else 12.0)
+        run_timeout = max(
+            1.5,
+            8.0 if batch_results is not None else ((self.timeout_ms / 1000.0 + 2.0) if not needs_net_bridge else 12.0),
+        )
         try:
             try:
                 resp = _ANDROID_JS_HANDLER(wrapped, run_timeout, bridge_port, bridge_token) if needs_bridge else _ANDROID_JS_HANDLER(wrapped, run_timeout)
@@ -754,6 +791,7 @@ class LegadoJsRuntime:
         string_list_eval: Callable[[str, bool], list[str]] | None = None,
         elements_eval: Callable[[str], list[Any]] | None = None,
         content_setter: Callable[[Any, str], None] | None = None,
+        batch_results: list[Any] | None = None,
     ) -> Any:
         if not _NODE_BIN:
             raise JsRuntimeError("Neither quickjs nor node is available; JS execution is unavailable.")
@@ -864,8 +902,18 @@ class LegadoJsRuntime:
 
         payload = {
             "code": code,
-            "timeout_ms": max(100, min(self.timeout_ms if not needs_net_bridge else max(self.timeout_ms, 8000), 10000)),
+            "timeout_ms": max(
+                100,
+                min(
+                    8000 if batch_results is not None else (self.timeout_ms if not needs_net_bridge else max(self.timeout_ms, 8000)),
+                    10000,
+                ),
+            ),
             "result": result if isinstance(result, (str, int, float, bool, list, dict, type(None))) else str(result),
+            "batchResults": [
+                (x if isinstance(x, (str, int, float, bool, list, dict, type(None))) else str(x))
+                for x in batch_results
+            ] if batch_results is not None else None,
             "baseUrl": base_url,
             "key": key,
             "page": page,
@@ -1193,6 +1241,35 @@ try {
     if (!Array.prototype.get) Object.defineProperty(Array.prototype, 'get', { value: function(i){ return this[i]; } });
     if (!Array.prototype.isEmpty) Object.defineProperty(Array.prototype, 'isEmpty', { value: function(){ return this.length === 0; } });
   `, ctx);
+  if (Array.isArray(input.batchResults)) {
+    sandbox.__batchItems = input.batchResults;
+    sandbox.__batchCode = String(input.code || '');
+    const batchRunner = `
+      (function(){
+        var __arr = __batchItems;
+        var __c = __batchCode;
+        var __out = new Array(__arr.length);
+        for (var __i = 0; __i < __arr.length; __i++) {
+          result = __arr[__i];
+          src = __arr[__i];
+          var __v;
+          try {
+            __v = eval(__c);
+          } catch (_e1) {
+            if (_e1 instanceof SyntaxError && /\\breturn\\b/.test(__c)) {
+              __v = (new Function('result','baseUrl','key','page','src','java','cookie','source','book','cache', __c))(result, baseUrl, key, page, src, java, cookie, source, book, cache);
+            } else {
+              throw _e1;
+            }
+          }
+          __out[__i] = (__v === undefined ? result : __v);
+        }
+        return __out;
+      })()
+    `;
+    const batchOut = vm.runInContext(batchRunner, ctx, { timeout: input.timeout_ms });
+    return { ok: true, value: batchOut, vars, logs, sourceVar: srcObj.variable, cacheOps };
+  }
   const out = vm.runInContext(input.code, ctx, { timeout: input.timeout_ms });
   const finalVal = out === undefined ? sandbox.result : out;
   return { ok: true, value: finalVal, vars, logs, sourceVar: srcObj.variable, cacheOps };
@@ -1219,7 +1296,10 @@ if (process.env.AGY_NODE_DAEMON === '1') {
   process.stdout.write(JSON.stringify(runOne(input)));
 }
 """
-        run_timeout = max(1.5, (self.timeout_ms / 1000.0 + 1.0) if not needs_net_bridge else 12.0)
+        run_timeout = max(
+            1.5,
+            8.0 if batch_results is not None else ((self.timeout_ms / 1000.0 + 1.0) if not needs_net_bridge else 12.0),
+        )
         raw_out = ""
         try:
             if not needs_bridge:
@@ -1293,6 +1373,99 @@ if (process.env.AGY_NODE_DAEMON === '1') {
                 elif op[0] == "del":
                     _cache_delete(op[1])
         return res_obj.get("value")
+
+    def eval_js_batch(
+        self,
+        code: str,
+        results: list[Any],
+        *,
+        base_url: str = "",
+        key: str = "",
+        page: int = 1,
+        variables: dict[str, Any] | None = None,
+        source_ctx: dict[str, Any] | None = None,
+        book_ctx: dict[str, Any] | None = None,
+        chunk_size: int = 800,
+    ) -> list[Any]:
+        """Evaluate pure (bridge-free) *code* across a batch of *results* in minimal JS round-trips."""
+        if not results:
+            return []
+        if len(results) == 1:
+            return [
+                self.eval_js(
+                    code,
+                    result=results[0],
+                    base_url=base_url,
+                    key=key,
+                    page=page,
+                    src=results[0],
+                    variables=variables,
+                    source_ctx=source_ctx,
+                    book_ctx=book_ctx,
+                )
+            ]
+        violation = _is_forbidden_js(code)
+        if violation:
+            raise JsSandboxViolation(violation)
+        norm_code = _normalize_rhino_js(code)
+        state_vars: dict[str, Any] = variables if variables is not None else {}
+        src_data: dict[str, Any] = source_ctx if source_ctx is not None else {}
+        book_data: dict[str, Any] = book_ctx if book_ctx is not None else {}
+        composed = _compose_with_js_lib(norm_code, src_data)
+        step = max(50, int(chunk_size or 800))
+
+        if quickjs is None:
+            out_all: list[Any] = []
+            for start in range(0, len(results), step):
+                chunk = results[start : start + step]
+                if _NODE_BIN:
+                    res_chunk = self._eval_via_node_vm(
+                        composed,
+                        result="",
+                        base_url=base_url,
+                        key=key,
+                        page=page,
+                        src="",
+                        state_vars=state_vars,
+                        src_data=src_data,
+                        book_data=book_data,
+                        batch_results=chunk,
+                    )
+                elif _ANDROID_JS_HANDLER is not None:
+                    res_chunk = self._eval_via_android_webview(
+                        composed,
+                        result="",
+                        base_url=base_url,
+                        key=key,
+                        page=page,
+                        src="",
+                        state_vars=state_vars,
+                        src_data=src_data,
+                        book_data=book_data,
+                        batch_results=chunk,
+                    )
+                else:
+                    raise JsRuntimeError("Neither quickjs, node, nor Android WebView JS is available.")
+                if not isinstance(res_chunk, list) or len(res_chunk) != len(chunk):
+                    raise JsRuntimeError("Batch JS evaluation returned unexpected length")
+                out_all.extend(res_chunk)
+            return out_all
+
+        # QuickJS fallback: execute per item (QuickJS runs in-process at native speed)
+        return [
+            self.eval_js(
+                code,
+                result=item,
+                base_url=base_url,
+                key=key,
+                page=page,
+                src=item,
+                variables=state_vars,
+                source_ctx=src_data,
+                book_ctx=book_data,
+            )
+            for item in results
+        ]
 
     def eval_js(
         self,

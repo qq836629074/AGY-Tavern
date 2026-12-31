@@ -19,7 +19,32 @@
     hooks: null,
     dual: false,
     lastOrientation: "",
+    clockTimer: null,
   };
+
+  function formatClockNow() {
+    try {
+      const d = new Date();
+      const hh = String(d.getHours()).padStart(2, "0");
+      const mm = String(d.getMinutes()).padStart(2, "0");
+      return hh + ":" + mm;
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function syncClockTimer(active) {
+    if (active) {
+      if (!P.clockTimer) {
+        P.clockTimer = setInterval(() => {
+          if (isPagedMode()) updateFooter();
+        }, 30000);
+      }
+    } else if (P.clockTimer) {
+      clearInterval(P.clockTimer);
+      P.clockTimer = null;
+    }
+  }
 
   function readPref(name, fallback) {
     try {
@@ -49,6 +74,7 @@
   function applyModeClasses() {
     const view = $("readerView");
     const scroll = $("readerScroll");
+    const head = $("readerPagerHead");
     const foot = $("readerPagerFoot");
     const strip = $("novelStatusStrip");
     const nav = $("novelFooterNav");
@@ -59,10 +85,15 @@
     scroll.classList.toggle("anim-slide", paged && P.mode === "slide");
     scroll.classList.toggle("anim-cover", paged && P.mode === "cover");
     scroll.classList.toggle("anim-none", paged && P.mode === "none");
+    if (head) {
+      head.classList.toggle("hidden", !paged);
+      head.setAttribute("aria-hidden", String(!paged));
+    }
     if (foot) {
       foot.classList.toggle("hidden", !paged);
       foot.setAttribute("aria-hidden", String(!paged));
     }
+    syncClockTimer(paged);
     if (strip && P.active) strip.classList.toggle("hidden", paged);
     if (nav && P.active) nav.classList.toggle("hidden", paged);
     if (!paged) {
@@ -72,6 +103,7 @@
       if (art) {
         art.style.transform = "";
         art.style.width = "";
+        art.style.height = "";
       }
       scroll.style.removeProperty("--pager-pad-x");
       scroll.style.removeProperty("--pager-col-w");
@@ -82,16 +114,20 @@
   function updateFooter() {
     if (!isPagedMode() || !P.hooks) return;
     const info = P.hooks.getChapterInfo ? P.hooks.getChapterInfo() : null;
-    const titleEl = $("pagerFootTitle");
-    const metaEl = $("pagerFootMeta");
-    if (!titleEl || !metaEl) return;
     const chTitle = (info && info.chapterTitle) || "";
+    const bookTitle = (info && info.bookTitle) || "";
     const chIndex = Math.max(1, Number((info && info.chapterIndex) || 1));
     const totalCh = Math.max(1, Number((info && info.totalChapters) || 1));
     const pageFrac = P.totalPages <= 1 ? 1 : (P.page + 1) / P.totalPages;
     const bookPct = clamp(Math.round((((chIndex - 1) + pageFrac) / totalCh) * 100), 1, 100);
-    titleEl.textContent = chTitle;
-    metaEl.textContent = "第 " + (P.page + 1) + "/" + P.totalPages + " 页 · " + bookPct + "%";
+    const headTitleEl = $("pagerHeadTitle");
+    const headMetaEl = $("pagerHeadMeta");
+    if (headTitleEl) headTitleEl.textContent = chTitle || bookTitle;
+    if (headMetaEl) headMetaEl.textContent = formatClockNow();
+    const titleEl = $("pagerFootTitle");
+    const metaEl = $("pagerFootMeta");
+    if (titleEl) titleEl.textContent = bookTitle || ("全书进度 " + bookPct + "%");
+    if (metaEl) metaEl.textContent = "第 " + (P.page + 1) + "/" + P.totalPages + " 页 · " + bookPct + "%";
   }
 
   function applyTransform(instant) {
@@ -133,10 +169,19 @@
     const rawClientW = vp.clientWidth || window.innerWidth || 360;
     const prevPadX = parseFloat(scroll.style.getPropertyValue("--pager-pad-x")) || 0;
     const cs = window.getComputedStyle ? window.getComputedStyle(vp) : null;
+    const scrollCs = window.getComputedStyle ? window.getComputedStyle(scroll) : null;
     const extraL = cs ? Math.max(0, (parseFloat(cs.paddingLeft) || 0) - prevPadX) : 0;
     const extraR = cs ? Math.max(0, (parseFloat(cs.paddingRight) || 0) - prevPadX) : 0;
     const vpW = Math.max(240, Math.floor(rawClientW - extraL - extraR));
-    const vpH = Math.max(240, Math.floor(vp.clientHeight || window.innerHeight || 640));
+    const viewEl = $("readerView");
+    const headEl = $("readerPagerHead");
+    const footEl = $("readerPagerFoot");
+    const headH = (headEl && !headEl.classList.contains("hidden")) ? Math.ceil(headEl.getBoundingClientRect().height || 0) : 0;
+    const footH = (footEl && !footEl.classList.contains("hidden")) ? Math.ceil(footEl.getBoundingClientRect().height || 0) : 0;
+    const padY = scrollCs ? ((parseFloat(scrollCs.paddingTop) || 0) + (parseFloat(scrollCs.paddingBottom) || 0)) : 16;
+    const totalH = (viewEl && viewEl.clientHeight) || window.innerHeight || 640;
+    const availH = Math.max(200, Math.floor(totalH - headH - footH - padY));
+    const vpH = Math.max(200, Math.min(Math.floor(vp.clientHeight || availH), availH));
     scroll.style.setProperty("--pager-spine-left", (extraL === extraR) ? "50%" : (((rawClientW - extraL - extraR) / 2 + extraL) + "px"));
     const isWide = vpW > vpH && vpW >= 600;
     const wantDual = readPref("getWideLayout", "single") === "dual" && vpW >= 640 && vpW > vpH * 1.15;
@@ -172,6 +217,7 @@
     const prevTrans = art.style.transition;
     art.style.transition = "none";
     art.style.width = artW + "px";
+    art.style.height = vpH + "px";
     art.style.transform = "translate3d(0, 0, 0)";
     void art.offsetWidth;
 

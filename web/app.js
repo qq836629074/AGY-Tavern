@@ -230,12 +230,32 @@ function renderAll(opts = {}) {
     LAST_STAGE_MSG_COUNT = curMsgCount;
   }
   const apiOn = typeof isApiMode === "function" && isApiMode();
+  const agyInstalled = Boolean(DATA.agy_cli && DATA.agy_cli.installed);
   const btnAgy = document.getElementById("engBtnAgy");
   const btnApi = document.getElementById("engBtnApi");
   if (btnAgy && btnApi) {
     btnAgy.classList.toggle("active", !apiOn);
     btnApi.classList.toggle("active", apiOn);
     btnApi.classList.toggle("api-on", apiOn);
+  }
+  const engWrap = document.getElementById("engineSwitchWrap");
+  const apiQuickCard = document.getElementById("apiQuickStatusCard");
+  const hideAgyClutter = apiOn && !agyInstalled;
+  if (engWrap) engWrap.style.display = hideAgyClutter ? "none" : "grid";
+  if (apiQuickCard) {
+    apiQuickCard.style.display = hideAgyClutter ? "flex" : "none";
+    if (hideAgyClutter) {
+      const apNow = typeof getActiveApiProfile === "function" ? getActiveApiProfile() : null;
+      const keyOk = Boolean(apNow && (apNow.has_key || apNow.provider === "ollama" || apNow.provider === "custom"));
+      const dotEl = document.getElementById("apiQuickDot");
+      const txtEl = document.getElementById("apiQuickModelText");
+      if (dotEl) dotEl.classList.toggle("ready", keyOk);
+      if (txtEl) {
+        txtEl.textContent = keyOk
+          ? `⚡ ${apNow.model || apNow.name || "API 已就绪"}`
+          : "⚡ 尚未配置 AI Key · 点击 10 秒接入";
+      }
+    }
   }
   const modeCard = document.getElementById("modeCard");
   if (modeCard) modeCard.style.display = apiOn ? "none" : "flex";
@@ -353,7 +373,12 @@ function renderAll(opts = {}) {
     else if (ACTIVE_TAB === "settings") renderSettings();
   }
 
-  if (showRight) renderInspector({ skipScrollRestore: true });
+  const activeInInsp = Boolean(
+    document.activeElement
+    && document.getElementById("inspector")?.contains(document.activeElement)
+    && (window._FACT_INLINE_EDIT || (window._FACT_BATCH && window._FACT_BATCH.open))
+  );
+  if (showRight && !activeInInsp) renderInspector({ skipScrollRestore: true });
 
   const shouldPinBottom = ACTIVE_TAB === "stage" && !opts.fromTabSwitch && (isFirstStageLoad || (hasNewFloor && snap.viewWasNearBottom));
   restoreScrollState(snap, { scrollToBottom: shouldPinBottom });
@@ -453,7 +478,7 @@ function renderTopbar() {
       : ACTIVE_TAB === "scenarios"
       ? `<button class="btn primary" onclick="window.ScenarioEditorUI ? ScenarioEditorUI.openCreate() : openScenarioModal()">＋ 创建自定义剧本</button>`
       : ACTIVE_TAB === "novels"
-      ? `<button class="btn primary" onclick="document.getElementById('fileInput').click()">📥 导入 .txt 小说</button>`
+      ? `<button class="btn primary" onclick="document.getElementById('fileInput').click()">📥 导入小说（EPUB/DOCX/TXT）</button>`
       : ACTIVE_TAB === "characters"
       ? `<button class="btn primary" onclick="openModal('charModal')">＋ 新建角色卡</button>`
       : ACTIVE_TAB === "lorebooks"
@@ -648,17 +673,20 @@ async function saveActSwitchSettings() {
     const res = await api("/api/session/act_switch_settings", {
       session_id: sess ? sess.id : "",
       auto_archive_on_act_switch: enabled,
+      auto_dossier_on_act_end: enabled,
       auto_archive_keep_recent: keepRecent,
       auto_opening_on_act_switch: autoOpening,
     });
     if (res && res.ok) {
       if (DATA && DATA.config) {
         DATA.config.auto_archive_on_act_switch = enabled;
+        DATA.config.auto_dossier_on_act_end = enabled;
         DATA.config.auto_archive_keep_recent = keepRecent;
         DATA.config.auto_opening_on_act_switch = autoOpening;
       }
       if (sess) {
         sess.auto_archive_on_act_switch = enabled;
+        sess.auto_dossier_on_act_end = enabled;
         sess.auto_archive_keep_recent = keepRecent;
         sess.auto_opening_on_act_switch = autoOpening;
       }
@@ -1238,6 +1266,13 @@ function renderStage(opts = {}) {
   const archHidden = lastArchivedIdx >= 0 ? (lastArchivedIdx + 1) : 0;
   const hiddenCount = !STAGE_SHOW_ALL_FLOORS ? Math.max(winHidden, archHidden) : 0;
   const msgs = hiddenCount > 0 ? allMsgs.slice(hiddenCount) : allMsgs;
+  const floorCgByFloor = {};
+  (Array.isArray(sess.floor_cgs) ? sess.floor_cgs : []).forEach((cg) => {
+    if (!cg || !cg.url) return;
+    const fk = String(cg.floor);
+    if (!floorCgByFloor[fk]) floorCgByFloor[fk] = [];
+    floorCgByFloor[fk].push(cg);
+  });
   const dossiers = Array.isArray(sess.archived_dossiers) ? sess.archived_dossiers : [];
   const archivedCount = allMsgs.filter(m => Boolean(m.archived_dossier_id)).length;
   const dossierBtnHtml = allMsgs.length > 2
@@ -1358,6 +1393,40 @@ function renderStage(opts = {}) {
              </div>`
           : "";
         const eventBadgesStr = [npcBadges, rmNpcBadges, compBadges, marryBadges, childBadges, affBadges, checkBadge].filter(Boolean).join("");
+        const floorCgs = floorCgByFloor[String(m.floor)] || [];
+        let floorCgHtml = "";
+        if (floorCgs.length) {
+          const selIdx = Math.max(0, Math.min(floorCgs.length - 1, Number((window._FLOOR_CG_SELECTED || {})[String(m.floor)] || 0)));
+          const curCg = floorCgs[selIdx] || floorCgs[0];
+          const cgIdEsc = escJs(String(curCg.id || ""));
+          const cgFnEsc = escJs(String(curCg.filename || ""));
+          const thumbsHtml = floorCgs.length > 1
+            ? `<div class="floor-cg-thumbs">${floorCgs.map((item, ti) => `
+                <button type="button" class="floor-cg-thumb-btn ${ti === selIdx ? "active" : ""}" title="切换本楼第 ${ti + 1} 张 CG" onclick="switchFloorCgThumb(${Number(m.floor)}, ${ti})">
+                  <img src="${esc(item.url)}" alt="CG #${ti + 1}" loading="lazy" />
+                  <span>#${ti + 1}</span>
+                </button>
+              `).join("")}</div>`
+            : "";
+          floorCgHtml = `
+            <div class="floor-cg-block" data-floor-cg="${Number(m.floor)}">
+              <div class="floor-cg-frame" onclick="openFloorCgLightbox('${cgIdEsc}')">
+                <img class="floor-cg-img" src="${esc(curCg.url)}" alt="F${m.floor} 剧情 CG" loading="lazy" />
+                <span class="floor-cg-badge">🖼️ F${m.floor} 剧情 CG${floorCgs.length > 1 ? ` · ${selIdx + 1}/${floorCgs.length}` : ""}</span>
+                <div class="floor-cg-overlay-hint">点击放大查看</div>
+              </div>
+              <div class="floor-cg-bar">
+                <span class="floor-cg-caption" title="${esc(curCg.prompt || "")}">${esc(curCg.prompt ? curCg.prompt.slice(0, 72) : "16:9 剧情插图")}${curCg.seed ? ` · Seed ${esc(curCg.seed)}` : ""}</span>
+                <div class="floor-cg-actions">
+                  <button type="button" class="btn sm" onclick="openFloorCgLightbox('${cgIdEsc}')">🔍 放大</button>
+                  <button type="button" class="btn sm" onclick="triggerFloorCgFromStage(${Number(m.floor)}, { redrawFromId: '${cgIdEsc}' })">🎨 重绘</button>
+                  <button type="button" class="btn sm danger" onclick="deleteFloorCg('${cgIdEsc}', '${cgFnEsc}')">🗑️ 删除</button>
+                </div>
+              </div>
+              ${thumbsHtml}
+            </div>
+          `;
+        }
         let extractStatusHtml = "";
         if (m.role === "assistant") {
           const extSt = String(m.extract_status || "");
@@ -1405,6 +1474,7 @@ function renderStage(opts = {}) {
                         : (m.role === "assistant" && typeof renderRichProse === "function" ? renderRichProse(m.content) : esc(m.content)))
                 }</div>`}
             ${m.act_clear && typeof renderActClearBanner === "function" ? renderActClearBanner(m.act_clear) : ""}
+            ${floorCgHtml}
             ${inlineChoicesHtml}
             ${loreTags}
             ${extractStatusHtml}
@@ -1509,7 +1579,16 @@ function renderWorldTree() {
   const body = document.getElementById("viewBody");
   const sess = DATA.active_session;
   if (!sess || !(sess.tree_nodes || []).length) {
-    body.innerHTML = `<div class="empty-state"><h2>世界树尚未发芽 🌱</h2><p>去「角色卡库」开启一局故事，世界树就会随着你的每次选择与分叉不断生长！</p></div>`;
+    body.innerHTML = `
+      <div class="empty-state">
+        <h2>世界树尚未发芽 🌱</h2>
+        <p style="margin-bottom:16px;">先挑一部内置剧本或角色卡开启故事，世界树就会记录你的每一次选择、回溯与分叉！</p>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center;">
+          <button class="btn primary" onclick="switchTab('scenarios')">📜 前往剧本库开局</button>
+          <button class="btn" onclick="switchTab('characters')">🪪 前往角色卡库</button>
+        </div>
+      </div>
+    `;
     return;
   }
 
@@ -1672,8 +1751,19 @@ function selectTreeNode(nid) {
 }
 
 async function jumpTreeNode(nid) {
-  await api("/api/session/jump", { node_id: nid });
-  toast("已跳跃到指定世界树节点！");
+  if (_guardStreamingSwitch()) return;
+  const sess = DATA && DATA.active_session;
+  const node = (sess && Array.isArray(sess.tree_nodes)) ? sess.tree_nodes.find(n => n.id === nid) : null;
+  const flLabel = node ? `F${node.floor}` : nid;
+  if (!window.confirm(`确定回溯 / 跳转到世界树节点 ${flLabel} 吗？\n时间线之后的未来事实会自动隔离，剧情摘要也会同步回退以防串线。`)) {
+    return;
+  }
+  const res = await api("/api/session/jump", { node_id: nid });
+  if (res && res.switched_branch && res.branch) {
+    toast(`🌿 已跨分支切换至「${res.branch}」（${flLabel}）！`);
+  } else {
+    toast(`已跳转到世界树节点 ${flLabel}${res && res.branch ? `（分支：${res.branch}）` : ""}！`);
+  }
   switchTab("stage");
   await refresh(true);
 }
@@ -1941,12 +2031,83 @@ function renderInspector(opts = {}) {
   ].filter(Boolean).join(" ");
 
   const memEditOn = Boolean(window._MEM_SUMMARY_EDIT);
+  const factBatchOn = Boolean(window._FACT_BATCH && window._FACT_BATCH.open && window._FACT_BATCH.sid === sess.id);
+  const rawFactsArr = Array.isArray(sess.key_facts) ? sess.key_facts : [];
+  const factsAreaHtml = (() => {
+    if (factBatchOn) {
+      const fb = window._FACT_BATCH;
+      const items = Array.isArray(fb.items) ? fb.items : [];
+      const selSet = fb.selected instanceof Set ? fb.selected : new Set();
+      const allSelected = items.length > 0 && selSet.size === items.length;
+      return `
+        <div class="fact-batch-wrap">
+          <div class="fact-batch-bar">
+            <button type="button" class="btn sm" onclick="factBatchToggleSelectAll()">${allSelected ? "取消全选" : "全选"} (${selSet.size}/${items.length})</button>
+            <button type="button" class="btn sm" onclick="factBatchApplyPin(true)">📌 置顶</button>
+            <button type="button" class="btn sm" onclick="factBatchApplyPin(false)">取消置顶</button>
+            <select style="font-size:11px;padding:2px 5px;" onchange="if(this.value){factBatchApplyImportance(Number(this.value));this.value='';}">
+              <option value="">★ 设重要度…</option>
+              <option value="5">★5 核心誓言</option>
+              <option value="4">★4 重要事实</option>
+              <option value="3">★3 一般线索</option>
+              <option value="2">★2 次要细节</option>
+              <option value="1">★1 琐碎备注</option>
+            </select>
+            <button type="button" class="btn sm danger" onclick="factBatchDeleteSelected()">🗑 删选中</button>
+          </div>
+          <div class="fact-batch-list">
+            ${items.length ? items.map((it, idx) => `
+              <div class="fact-batch-row">
+                <input type="checkbox" ${selSet.has(idx) ? "checked" : ""} onchange="factBatchToggleOne(${idx}, this.checked)" />
+                <button type="button" class="btn sm" style="padding:1px 5px;font-size:11px;" title="切换置顶" onclick="factBatchTogglePinOne(${idx})">${it.pinned ? "📌" : "○"}</button>
+                <input type="text" value="${esc(it.text || "")}" oninput="factBatchUpdateText(${idx}, this.value)" />
+                <select title="重要度" onchange="factBatchUpdateImportance(${idx}, Number(this.value))">
+                  ${[5, 4, 3, 2, 1].map(lv => `<option value="${lv}" ${Number(it.importance ?? 4) === lv ? "selected" : ""}>★${lv}</option>`).join("")}
+                </select>
+                <button type="button" style="background:none;border:none;color:var(--red);cursor:pointer;font-size:11px;padding:0 2px;" title="删除本条" onclick="factBatchDeleteOne(${idx})">✕</button>
+              </div>
+            `).join("") : `<div style="font-size:11.5px;color:var(--text-muted);padding:4px 2px;">暂无关键事实（保存将清空）</div>`}
+          </div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;padding-top:4px;border-top:1px dashed var(--border);">
+            <span style="font-size:11px;color:var(--text-muted);">修改完毕后一次性提交保存</span>
+            <div style="display:flex;gap:5px;">
+              <button type="button" class="btn sm" onclick="toggleFactBatchMode(false)">取消</button>
+              <button type="button" class="btn sm primary" id="factBatchSaveBtn" onclick="saveFactBatchChanges(this)">💾 保存全部修改</button>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+    if (!rawFactsArr.length) return "";
+    const inEdit = window._FACT_INLINE_EDIT;
+    return `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px;">${rawFactsArr.map((f, idx) => {
+      const txt = typeof f === "string" ? f : f.text;
+      const fid = (typeof f === "object" && f.id) ? String(f.id) : "";
+      const isPin = typeof f === "object" && Boolean(f.pinned);
+      const badge = typeof f === "string" ? "✦" : (isPin ? "📌" : `★${f.importance ?? 4}`);
+      const cls = (typeof f === "object" && (isPin || (f.importance ?? 4) >= 4)) ? "green" : "";
+      const isEditingThis = Boolean(inEdit && inEdit.sid === sess.id && inEdit.idx === idx);
+      if (isEditingThis) {
+        return `<span class="tag ${cls}" style="display:inline-flex;align-items:center;gap:4px;width:100%;">
+          <span>${badge}</span>
+          <input id="factInlineEditInput" class="fact-inline-input" type="text" value="${esc(txt)}" onkeydown="if(event.key==='Enter'&&!event.isComposing){event.preventDefault();commitEditKeyFactInline(${idx},'${escJs(fid)}',this.value);}else if(event.key==='Escape'){event.preventDefault();cancelEditKeyFactInline();}" onblur="commitEditKeyFactInline(${idx},'${escJs(fid)}',this.value)" />
+        </span>`;
+      }
+      return `<span class="tag ${cls}" style="display:inline-flex;align-items:center;gap:4px;">
+        <span style="cursor:pointer;" title="点击切换置顶（📌 永久保留）" onclick="toggleKeyFactPin(${idx},'${escJs(fid)}')">${badge}</span>
+        <span class="fact-chip-text" title="点击原地编辑此条关键事实" onclick="startEditKeyFactInline(${idx})">${esc(txt)}</span>
+        <button type="button" style="background:none;border:none;color:var(--red);cursor:pointer;font-size:10.5px;padding:0 1px;line-height:1;" title="删除此条关键事实" onclick="deleteKeyFactItem(${idx},'${escJs(fid)}')">✕</button>
+      </span>`;
+    }).join("")}</div>`;
+  })();
+
   panels.memory = `
     <h3>
       <span>🧠 长期记忆与账单</span>
-      <span style="display:inline-flex;gap:4px;align-items:center;">
+      <span style="display:inline-flex;gap:4px;align-items:center;flex-wrap:wrap;">
         ${memBadges}
-        <button type="button" class="btn sm" style="padding:2px 7px;font-size:11px;" title="原地编辑长期摘要与关键事实" onclick="toggleMemorySummaryEdit()">${memEditOn ? "完成" : "✎ 编辑"}</button>
+        <button type="button" class="btn sm${factBatchOn ? " primary" : ""}" style="padding:2px 7px;font-size:11px;" title="批量编辑、置顶、调整重要度与批量删除关键事实" onclick="toggleFactBatchMode()">${factBatchOn ? "退出批量" : "☑️ 批量管理"}</button>
+        <button type="button" class="btn sm" style="padding:2px 7px;font-size:11px;" title="原地编辑长期剧情摘要" onclick="toggleMemorySummaryEdit()">${memEditOn ? "完成" : "✎ 编辑"}</button>
       </span>
     </h3>
     ${billingHtml}
@@ -1961,18 +2122,7 @@ function renderInspector(opts = {}) {
     ` : (sess.memory_summary
       ? `<div style="font-size:12px;color:var(--text-body);margin-bottom:6px;white-space:pre-wrap;">${esc(sess.memory_summary)}</div>`
       : `<div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">超出上下文窗口时自动沉淀 600~1100 字长期摘要</div>`)}
-    ${(sess.key_facts || []).length ? `<div style="display:flex;flex-wrap:wrap;gap:4px;margin-bottom:6px;">${sess.key_facts.map((f, idx) => {
-      const txt = typeof f === "string" ? f : f.text;
-      const fid = (typeof f === "object" && f.id) ? String(f.id) : "";
-      const isPin = typeof f === "object" && Boolean(f.pinned);
-      const badge = typeof f === "string" ? "✦" : (isPin ? "📌" : `★${f.importance ?? 4}`);
-      const cls = (typeof f === "object" && (isPin || (f.importance ?? 4) >= 4)) ? "green" : "";
-      return `<span class="tag ${cls}" style="display:inline-flex;align-items:center;gap:4px;">
-        <span style="cursor:pointer;" title="点击切换置顶（📌 永久保留）" onclick="toggleKeyFactPin(${idx},'${escJs(fid)}')">${badge}</span>
-        <span>${esc(txt)}</span>
-        <button type="button" style="background:none;border:none;color:var(--red);cursor:pointer;font-size:10.5px;padding:0 1px;line-height:1;" title="删除此条关键事实" onclick="deleteKeyFactItem(${idx},'${escJs(fid)}')">✕</button>
-      </span>`;
-    }).join("")}</div>` : ""}
+    ${factsAreaHtml}
     <div style="display:flex;gap:5px;margin-bottom:6px;">
       <input id="memNewFactInput" type="text" style="flex:1;padding:4px 8px;font-size:12px;" placeholder="＋ 添加关键事实（Enter 快速新增）..." onkeydown="if(event.key==='Enter'&&!event.isComposing){event.preventDefault();addKeyFactInline();}" />
       <button type="button" class="btn sm" onclick="addKeyFactInline()">＋ 记事</button>
@@ -3197,11 +3347,42 @@ function renderLorebooks() {
   }
 }
 
+function _updateFactsInjectWarnUi() {
+  const el = document.getElementById("cfgFactsInjectLimit");
+  const warnEl = document.getElementById("cfgFactsInjectWarn");
+  if (!el || !warnEl) return;
+  const n = parseInt(el.value, 10);
+  warnEl.style.display = Number.isFinite(n) && n > 50 ? "block" : "none";
+}
+
 function renderMemoryDistillSettingsCard() {
   const cfg = (DATA && DATA.config) || {};
-  const autoArchive = Boolean(cfg.auto_archive_on_act_switch);
-  const keepRecent = Math.max(1, Math.min(10, Number(cfg.auto_archive_keep_recent || 3) || 3));
-  const autoOpening = Boolean(cfg.auto_opening_on_act_switch);
+  const sess = (DATA && DATA.active_session) || null;
+  const pickBool = (keys, defVal) => {
+    for (const k of keys) {
+      if (sess && sess[k] !== undefined && sess[k] !== null) return Boolean(sess[k]);
+    }
+    for (const k of keys) {
+      if (cfg[k] !== undefined && cfg[k] !== null) return Boolean(cfg[k]);
+    }
+    return defVal;
+  };
+  const pickInt = (key, defVal) => {
+    for (const src of [sess, cfg]) {
+      if (src && src[key] !== undefined && src[key] !== null && String(src[key]).trim() !== "") {
+        const v = parseInt(src[key], 10);
+        if (Number.isFinite(v) && v >= 0) return v;
+      }
+    }
+    return defVal;
+  };
+  const autoDossier = pickBool(["auto_dossier_on_act_end", "auto_archive_on_act_switch"], false);
+  const autoSummary = pickBool(["auto_summary_on_act_end"], true);
+  const autoFacts = pickBool(["auto_facts_on_act_end"], true);
+  const retentionLimit = pickInt("key_facts_retention_limit", 120);
+  const injectLimit = pickInt("key_facts_inject_limit", 20);
+  const keepRecent = Math.max(1, Math.min(10, Number((sess && sess.auto_archive_keep_recent) || cfg.auto_archive_keep_recent || 3) || 3));
+  const autoOpening = pickBool(["auto_opening_on_act_switch"], false);
   const pf = (typeof _getEffectivePrefetchConfig === "function")
     ? _getEffectivePrefetchConfig()
     : Object.assign({ enabled: true, auto_micro_distill_on_enter: true, lookahead_steps: 1, workshop_initial_acts: 3, cooldown_sec_on_rate_limit: 30 }, cfg.distill_prefetch || {});
@@ -3212,77 +3393,116 @@ function renderMemoryDistillSettingsCard() {
   const pfCooldown = Math.max(10, Math.min(300, Number(pf.cooldown_sec_on_rate_limit || 30) || 30));
 
   return `
-    <div class="panel-box" id="memoryDistillSettingsCard">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+    <details id="cfgAdvancedSettingsDetails" class="panel-box adv-settings-details" ${window._ADV_SETTINGS_OPEN ? "open" : ""} ontoggle="window._ADV_SETTINGS_OPEN=this.open">
+      <summary>
         <div>
-          <h3 style="margin:0;font-size:14.5px;">🗜️ 记忆压缩与蒸馏</h3>
-          <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">统一管理向后压缩（旧剧情归档）与向前蒸馏（原著新幕预处理），与顶栏换幕弹窗及 ⚡ 预蒸馏按钮双向同步。</div>
+          <strong style="font-size:14.5px;">⚙️ 高级设置（自动记忆 / 关键事实上限 / 预蒸馏策略）</strong>
+          <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">新手保持默认即可；展开可精细控制每幕自动记账开关、关键事实上限与原著预蒸馏参数。</div>
         </div>
-        <button type="button" class="btn sm primary" id="cfgMemDistillSaveBtn" onclick="saveMemoryDistillSettingsCard(this)">💾 保存记忆与蒸馏设置</button>
-      </div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;">
-        <div style="padding:11px 12px;border-radius:10px;border:1px solid var(--border);background:var(--bg-sub);display:flex;flex-direction:column;gap:8px;">
-          <div style="font-weight:700;font-size:13px;color:var(--text-strong);">📦 向后压缩（旧剧情归档）</div>
-          <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12.5px;">
-            <input type="checkbox" id="cfgAutoArchiveAct" ${autoArchive ? "checked" : ""} style="margin-top:2px;" />
-            <div>
-              <div>换幕时自动压缩上一幕旧楼层</div>
-              <div style="font-size:11.5px;color:var(--text-muted);">提炼进人物回忆录并折叠原文，节省 Token</div>
+        <span class="adv-settings-caret">▾</span>
+      </summary>
+      <div id="memoryDistillSettingsCard" style="margin-top:12px;padding-top:12px;border-top:1px dashed var(--border);">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:10px;">
+          <div style="font-size:12px;color:var(--text-muted);">以下设置全局生效并同步到当前剧场（手动点击生成按钮始终可用，不受自动开关限制）。</div>
+          <button type="button" class="btn sm primary" id="cfgMemDistillSaveBtn" onclick="saveMemoryDistillSettingsCard(this)">💾 保存高级记忆与蒸馏设置</button>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;">
+          <div style="padding:11px 12px;border-radius:10px;border:1px solid var(--border);background:var(--bg-sub);display:flex;flex-direction:column;gap:8px;">
+            <div style="font-weight:700;font-size:13px;color:var(--text-strong);">📦 自动记忆与换幕归档（三开关独立控制）</div>
+            <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12.5px;">
+              <input type="checkbox" id="cfgAutoArchiveAct" ${autoDossier ? "checked" : ""} style="margin-top:2px;" />
+              <div>
+                <div>换幕时自动压缩上一幕为活存档</div>
+                <div style="font-size:11.5px;color:var(--text-muted);">提炼进人物回忆录并折叠原文，节省 Token</div>
+              </div>
+            </label>
+            <div style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted);padding-left:22px;flex-wrap:wrap;">
+              <span>压缩保留末尾</span>
+              <input type="number" id="cfgAutoArchiveKeep" min="1" max="10" value="${keepRecent}" style="width:56px;padding:3px 6px;" />
+              <span>楼衔接文风（1～10）</span>
             </div>
-          </label>
-          <div style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-muted);padding-left:22px;flex-wrap:wrap;">
-            <span>压缩时保留末尾</span>
-            <input type="number" id="cfgAutoArchiveKeep" min="1" max="10" value="${keepRecent}" style="width:56px;padding:3px 6px;" />
-            <span>楼衔接文风（1～10，默认 3）</span>
+            <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12.5px;">
+              <input type="checkbox" id="cfgAutoSummaryAct" ${autoSummary ? "checked" : ""} style="margin-top:2px;" />
+              <div>
+                <div>自动生成 / 更新长期剧情摘要</div>
+                <div style="font-size:11.5px;color:var(--text-muted);">超出上下文滑窗或每幕推进时自动沉淀摘要</div>
+              </div>
+            </label>
+            <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12.5px;">
+              <input type="checkbox" id="cfgAutoFactsAct" ${autoFacts ? "checked" : ""} style="margin-top:2px;" />
+              <div>
+                <div>自动提取与沉淀关键事实</div>
+                <div style="font-size:11.5px;color:var(--text-muted);">每轮后台提取或溢出摘要时自动记入关键事实</div>
+              </div>
+            </label>
+            <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12.5px;">
+              <input type="checkbox" id="cfgAutoOpeningAct" ${autoOpening ? "checked" : ""} style="margin-top:2px;" />
+              <div>
+                <div>换幕后自动生成新幕开场白</div>
+                <div style="font-size:11.5px;color:var(--text-muted);">默认关闭，换幕后把开场输入权留给玩家</div>
+              </div>
+            </label>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;padding-top:6px;border-top:1px dashed var(--border);">
+              <label style="font-size:11.5px;color:var(--text-muted);display:flex;flex-direction:column;gap:3px;">
+                <span>关键事实保留上限（0=不保留）</span>
+                <input type="number" id="cfgFactsRetentionLimit" min="0" step="1" value="${retentionLimit}" style="width:100%;padding:3px 6px;" />
+              </label>
+              <label style="font-size:11.5px;color:var(--text-muted);display:flex;flex-direction:column;gap:3px;">
+                <span>每轮固定注入上限（0=不注入）</span>
+                <input type="number" id="cfgFactsInjectLimit" min="0" step="1" value="${injectLimit}" oninput="_updateFactsInjectWarnUi()" style="width:100%;padding:3px 6px;" />
+              </label>
+            </div>
+            <div id="cfgFactsInjectWarn" class="api-key-format-hint" style="display:${injectLimit > 50 ? "block" : "none"};margin-top:0;">
+              💡 提示：每轮注入超过 50 条关键事实会增加一定的输入 Token 消耗（不会限制保存，按需调整即可）。
+            </div>
           </div>
-          <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12.5px;margin-top:2px;">
-            <input type="checkbox" id="cfgAutoOpeningAct" ${autoOpening ? "checked" : ""} style="margin-top:2px;" />
-            <div>
-              <div>换幕后自动生成新幕开场白</div>
-              <div style="font-size:11.5px;color:var(--text-muted);">默认关闭，换幕后把开场输入权留给玩家</div>
-            </div>
-          </label>
-        </div>
-        <div style="padding:11px 12px;border-radius:10px;border:1px solid var(--border);background:var(--bg-sub);display:flex;flex-direction:column;gap:8px;">
-          <div style="font-weight:700;font-size:13px;color:var(--text-strong);">⚡ 向前蒸馏（原著新幕预处理）</div>
-          <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12.5px;">
-            <input type="checkbox" id="cfgPfEnabled" ${pfEnabled ? "checked" : ""} style="margin-top:2px;" />
-            <div>
-              <div>启用后台自动预蒸馏</div>
-              <div style="font-size:11.5px;color:var(--text-muted);">关闭后不再在后台提前消耗 Token 蒸馏后续幕</div>
-            </div>
-          </label>
-          <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12.5px;">
-            <input type="checkbox" id="cfgPfAutoEnter" ${pfAutoEnter ? "checked" : ""} style="margin-top:2px;" />
-            <div>
-              <div>进入新的一幕时自动蒸一次本幕</div>
-              <div style="font-size:11.5px;color:var(--text-muted);">关闭后换幕严格跳过微蒸馏，仅保留手动触发</div>
-            </div>
-          </label>
-          <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:2px;">
-            <label style="font-size:11.5px;color:var(--text-muted);display:flex;flex-direction:column;gap:3px;">
-              <span>提前预蒸(1~3)</span>
-              <input type="number" id="cfgPfLookahead" min="1" max="3" value="${pfLookahead}" style="width:100%;padding:3px 6px;" />
+          <div style="padding:11px 12px;border-radius:10px;border:1px solid var(--border);background:var(--bg-sub);display:flex;flex-direction:column;gap:8px;">
+            <div style="font-weight:700;font-size:13px;color:var(--text-strong);">⚡ 向前蒸馏（原著新幕预处理）</div>
+            <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12.5px;">
+              <input type="checkbox" id="cfgPfEnabled" ${pfEnabled ? "checked" : ""} style="margin-top:2px;" />
+              <div>
+                <div>启用后台自动预蒸馏</div>
+                <div style="font-size:11.5px;color:var(--text-muted);">关闭后不再在后台提前消耗 Token 蒸馏后续幕</div>
+              </div>
             </label>
-            <label style="font-size:11.5px;color:var(--text-muted);display:flex;flex-direction:column;gap:3px;">
-              <span>首蒸幕数(1~5)</span>
-              <input type="number" id="cfgPfInitialActs" min="1" max="5" value="${pfInitial}" style="width:100%;padding:3px 6px;" />
+            <label style="display:flex;align-items:flex-start;gap:8px;cursor:pointer;font-size:12.5px;">
+              <input type="checkbox" id="cfgPfAutoEnter" ${pfAutoEnter ? "checked" : ""} style="margin-top:2px;" />
+              <div>
+                <div>进入新的一幕时自动蒸一次本幕</div>
+                <div style="font-size:11.5px;color:var(--text-muted);">关闭后换幕严格跳过微蒸馏，仅保留手动触发</div>
+              </div>
             </label>
-            <label style="font-size:11.5px;color:var(--text-muted);display:flex;flex-direction:column;gap:3px;">
-              <span>冷却秒(10~300)</span>
-              <input type="number" id="cfgPfCooldown" min="10" max="300" step="5" value="${pfCooldown}" style="width:100%;padding:3px 6px;" />
-            </label>
+            <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:2px;">
+              <label style="font-size:11.5px;color:var(--text-muted);display:flex;flex-direction:column;gap:3px;">
+                <span>提前预蒸(1~3)</span>
+                <input type="number" id="cfgPfLookahead" min="1" max="3" value="${pfLookahead}" style="width:100%;padding:3px 6px;" />
+              </label>
+              <label style="font-size:11.5px;color:var(--text-muted);display:flex;flex-direction:column;gap:3px;">
+                <span>首蒸幕数(1~5)</span>
+                <input type="number" id="cfgPfInitialActs" min="1" max="5" value="${pfInitial}" style="width:100%;padding:3px 6px;" />
+              </label>
+              <label style="font-size:11.5px;color:var(--text-muted);display:flex;flex-direction:column;gap:3px;">
+                <span>冷却秒(10~300)</span>
+                <input type="number" id="cfgPfCooldown" min="10" max="300" step="5" value="${pfCooldown}" style="width:100%;padding:3px 6px;" />
+              </label>
+            </div>
           </div>
         </div>
       </div>
-    </div>
+    </details>
   `;
 }
 
 async function saveMemoryDistillSettingsCard(btnEl = null) {
   const autoArchive = Boolean(document.getElementById("cfgAutoArchiveAct")?.checked);
+  const autoSummary = Boolean(document.getElementById("cfgAutoSummaryAct")?.checked);
+  const autoFacts = Boolean(document.getElementById("cfgAutoFactsAct")?.checked);
   const keepRecent = parseInt(document.getElementById("cfgAutoArchiveKeep")?.value || "3", 10);
   const autoOpening = Boolean(document.getElementById("cfgAutoOpeningAct")?.checked);
+  const retentionRaw = document.getElementById("cfgFactsRetentionLimit")?.value ?? "120";
+  const injectRaw = document.getElementById("cfgFactsInjectLimit")?.value ?? "20";
+  const retentionLimit = parseInt(String(retentionRaw).trim(), 10);
+  const injectLimit = parseInt(String(injectRaw).trim(), 10);
   const pfEnabled = Boolean(document.getElementById("cfgPfEnabled")?.checked);
   const pfAutoEnter = Boolean(document.getElementById("cfgPfAutoEnter")?.checked);
   const pfLookahead = parseInt(document.getElementById("cfgPfLookahead")?.value || "1", 10);
@@ -3290,6 +3510,8 @@ async function saveMemoryDistillSettingsCard(btnEl = null) {
   const pfCooldown = parseInt(document.getElementById("cfgPfCooldown")?.value || "30", 10);
 
   if (!Number.isFinite(keepRecent) || keepRecent < 1 || keepRecent > 10) return toast("保留末尾楼数需在 1～10 之间");
+  if (!Number.isFinite(retentionLimit) || retentionLimit < 0) return toast("关键事实保留上限需为 ≥ 0 的整数");
+  if (!Number.isFinite(injectLimit) || injectLimit < 0) return toast("每轮固定注入上限需为 ≥ 0 的整数");
   if (!Number.isFinite(pfLookahead) || pfLookahead < 1 || pfLookahead > 3) return toast("提前预蒸幕数需在 1～3 之间");
   if (!Number.isFinite(pfInitial) || pfInitial < 1 || pfInitial > 5) return toast("首蒸幕数需在 1～5 之间");
   if (!Number.isFinite(pfCooldown) || pfCooldown < 10 || pfCooldown > 300) return toast("限流冷却秒数需在 10～300 之间");
@@ -3301,6 +3523,11 @@ async function saveMemoryDistillSettingsCard(btnEl = null) {
       api("/api/session/act_switch_settings", {
         session_id: sess ? sess.id : "",
         auto_archive_on_act_switch: autoArchive,
+        auto_dossier_on_act_end: autoArchive,
+        auto_summary_on_act_end: autoSummary,
+        auto_facts_on_act_end: autoFacts,
+        key_facts_retention_limit: retentionLimit,
+        key_facts_inject_limit: injectLimit,
         auto_archive_keep_recent: keepRecent,
         auto_opening_on_act_switch: autoOpening,
       }),
@@ -3326,18 +3553,23 @@ async function saveMemoryDistillSettingsCard(btnEl = null) {
       : (!pfOk ? ((pfRes && pfRes.error) || "服务端未返回成功状态") : "");
 
     if (actOk) {
-      const savedAutoArchive = Boolean(actRes.auto_archive_on_act_switch);
+      const savedAutoArchive = Boolean(actRes.auto_dossier_on_act_end ?? actRes.auto_archive_on_act_switch);
+      const savedAutoSummary = actRes.auto_summary_on_act_end !== undefined ? Boolean(actRes.auto_summary_on_act_end) : autoSummary;
+      const savedAutoFacts = actRes.auto_facts_on_act_end !== undefined ? Boolean(actRes.auto_facts_on_act_end) : autoFacts;
+      const savedRetention = Number.isFinite(Number(actRes.key_facts_retention_limit)) ? Number(actRes.key_facts_retention_limit) : retentionLimit;
+      const savedInject = Number.isFinite(Number(actRes.key_facts_inject_limit)) ? Number(actRes.key_facts_inject_limit) : injectLimit;
       const savedKeepRecent = Number(actRes.auto_archive_keep_recent || keepRecent);
       const savedAutoOpening = Boolean(actRes.auto_opening_on_act_switch);
-      if (DATA && DATA.config) {
-        DATA.config.auto_archive_on_act_switch = savedAutoArchive;
-        DATA.config.auto_archive_keep_recent = savedKeepRecent;
-        DATA.config.auto_opening_on_act_switch = savedAutoOpening;
-      }
-      if (sess) {
-        sess.auto_archive_on_act_switch = savedAutoArchive;
-        sess.auto_archive_keep_recent = savedKeepRecent;
-        sess.auto_opening_on_act_switch = savedAutoOpening;
+      for (const target of [DATA && DATA.config, sess]) {
+        if (!target) continue;
+        target.auto_archive_on_act_switch = savedAutoArchive;
+        target.auto_dossier_on_act_end = savedAutoArchive;
+        target.auto_summary_on_act_end = savedAutoSummary;
+        target.auto_facts_on_act_end = savedAutoFacts;
+        target.key_facts_retention_limit = savedRetention;
+        target.key_facts_inject_limit = savedInject;
+        target.auto_archive_keep_recent = savedKeepRecent;
+        target.auto_opening_on_act_switch = savedAutoOpening;
       }
     }
 
@@ -3683,20 +3915,121 @@ async function forkFromFloor(floor) {
   await refresh(true);
 }
 
-async function triggerFloorCgFromStage(floor) {
-  if (!window.ExtCenterUI || !window.ExtCenterUI.isImageEnabled()) return;
+async function triggerFloorCgFromStage(floor, opts = {}) {
+  if (!window.ExtCenterUI || typeof window.ExtCenterUI.isImageEnabled !== "function" || !window.ExtCenterUI.isImageEnabled()) {
+    toast("请先在「扩展中心」开启外部图像引擎并测试连接", true);
+    if (window.ExtCenterUI && typeof window.ExtCenterUI.open === "function") {
+      window.ExtCenterUI.open("image");
+    }
+    return;
+  }
   const sess = DATA && DATA.active_session;
   if (!sess) return;
-  const msg = (sess.messages || []).find(m => Number(m.floor) === Number(floor));
-  const loc = (sess.state && sess.state.location) ? String(sess.state.location) : "";
-  const snippet = msg ? String(msg.content || "").replace(/\s+/g, " ").trim().slice(0, 260) : "";
-  const scenePrompt = [sess.character_name || "", loc, snippet].filter(Boolean).join(", ");
+  let scenePrompt = String((opts && opts.scenePrompt) || "").trim();
+  if (!scenePrompt && opts && opts.redrawFromId) {
+    const prev = (Array.isArray(sess.floor_cgs) ? sess.floor_cgs : []).find(c => String(c.id || "") === String(opts.redrawFromId));
+    if (prev && prev.prompt) scenePrompt = String(prev.prompt).trim();
+  }
+  if (!scenePrompt) {
+    const msg = (sess.messages || []).find(m => Number(m.floor) === Number(floor));
+    const loc = (sess.state && sess.state.location) ? String(sess.state.location) : "";
+    const snippet = msg ? String(msg.content || "").replace(/\s+/g, " ").trim().slice(0, 260) : "";
+    scenePrompt = [sess.character_name || "", loc, snippet].filter(Boolean).join(", ");
+  }
   await window.ExtCenterUI.startFloorCg({
     session_id: sess.id || "",
     floor: Number(floor),
     scene_prompt: scenePrompt,
   });
 }
+
+function switchFloorCgThumb(floor, idx) {
+  if (!window._FLOOR_CG_SELECTED) window._FLOOR_CG_SELECTED = {};
+  window._FLOOR_CG_SELECTED[String(floor)] = Math.max(0, Number(idx) || 0);
+  renderStage({ preserveScroll: true });
+}
+
+function closeFloorCgLightbox() {
+  const el = document.getElementById("floorCgLightbox");
+  if (el) el.remove();
+  if (window._floorCgEscHandler) {
+    document.removeEventListener("keydown", window._floorCgEscHandler);
+    window._floorCgEscHandler = null;
+  }
+}
+
+function openFloorCgLightbox(cgId) {
+  const sess = DATA && DATA.active_session;
+  const list = Array.isArray(sess && sess.floor_cgs) ? sess.floor_cgs : [];
+  const cg = list.find(c => String(c.id || "") === String(cgId || "")) || list.find(c => String(c.filename || "") === String(cgId || ""));
+  if (!cg || !cg.url) {
+    toast("未找到对应的剧情 CG 记录");
+    return;
+  }
+  closeFloorCgLightbox();
+  const bd = document.createElement("div");
+  bd.id = "floorCgLightbox";
+  bd.className = "floor-cg-lightbox";
+  const cgIdEsc = escJs(String(cg.id || ""));
+  const cgFnEsc = escJs(String(cg.filename || ""));
+  const flNum = Number(cg.floor || 0);
+  const metaBits = [
+    `F${flNum}`,
+    (cg.width && cg.height) ? `${cg.width}×${cg.height}` : "",
+    cg.seed ? `Seed ${cg.seed}` : "",
+    cg.provider || "",
+  ].filter(Boolean).join(" · ");
+  bd.innerHTML = `
+    <div class="floor-cg-lb-card" onclick="event.stopPropagation()">
+      <div class="floor-cg-lb-head">
+        <div>
+          <strong>🖼️ 楼层剧情 CG · ${esc(metaBits)}</strong>
+        </div>
+        <button type="button" class="btn sm" onclick="closeFloorCgLightbox()">✕ 关闭</button>
+      </div>
+      <div class="floor-cg-lb-media">
+        <img src="${esc(cg.url)}" alt="F${flNum} 剧情 CG" />
+      </div>
+      ${cg.prompt ? `<div class="floor-cg-lb-prompt"><strong>提示词：</strong>${esc(cg.prompt)}</div>` : ""}
+      <div class="floor-cg-lb-foot">
+        <a class="btn sm" href="${esc(cg.url)}" target="_blank" rel="noopener noreferrer">↗ 原图新窗口</a>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button type="button" class="btn sm primary" onclick="closeFloorCgLightbox();triggerFloorCgFromStage(${flNum}, { redrawFromId: '${cgIdEsc}' })">🎨 重绘本楼 CG</button>
+          <button type="button" class="btn sm danger" onclick="deleteFloorCg('${cgIdEsc}', '${cgFnEsc}', { closeLightbox: true })">🗑️ 删除此 CG</button>
+        </div>
+      </div>
+    </div>
+  `;
+  bd.addEventListener("click", (e) => { if (e.target === bd) closeFloorCgLightbox(); });
+  document.body.appendChild(bd);
+  window._floorCgEscHandler = (e) => { if (e.key === "Escape") closeFloorCgLightbox(); };
+  document.addEventListener("keydown", window._floorCgEscHandler);
+}
+
+async function deleteFloorCg(cgId, filename, opts = {}) {
+  if (!confirm("确定删除这张楼层剧情 CG 吗？（本地图片文件也将一并移除）")) return;
+  try {
+    const res = await api("/api/ext/image/floor_cg/delete", {
+      id: String(cgId || ""),
+      filename: String(filename || ""),
+    });
+    if (res && res.ok) {
+      if (opts && opts.closeLightbox) closeFloorCgLightbox();
+      toast("🗑️ 已删除该剧情 CG");
+      await refresh(true);
+    } else {
+      toast("删除 CG 失败：" + ((res && res.error) || "未知错误"), true);
+    }
+  } catch (err) {
+    toast("删除 CG 失败：" + (err.message || err), true);
+  }
+}
+
+window.triggerFloorCgFromStage = triggerFloorCgFromStage;
+window.switchFloorCgThumb = switchFloorCgThumb;
+window.openFloorCgLightbox = openFloorCgLightbox;
+window.closeFloorCgLightbox = closeFloorCgLightbox;
+window.deleteFloorCg = deleteFloorCg;
 
 async function rewindToFloor(floor) {
   if (_guardStreamingSwitch()) return;
@@ -4620,6 +4953,176 @@ async function toggleKeyFactPin(idx, factId) {
     await refresh(true);
   } catch (err) {
     toast("操作失败：" + (err.message || err));
+  }
+}
+
+function startEditKeyFactInline(idx) {
+  const sess = DATA && DATA.active_session;
+  if (!sess) return;
+  window._FACT_INLINE_EDIT = { sid: sess.id, idx: Number(idx), saving: false };
+  renderInspector();
+  setTimeout(() => {
+    const inp = document.getElementById("factInlineEditInput");
+    if (inp) { inp.focus(); inp.select(); }
+  }, 20);
+}
+
+function cancelEditKeyFactInline() {
+  window._FACT_INLINE_EDIT = null;
+  renderInspector();
+}
+
+async function commitEditKeyFactInline(idx, factId, nextText) {
+  const st = window._FACT_INLINE_EDIT;
+  if (!st || st.saving) return;
+  const sess = DATA && DATA.active_session;
+  const orig = sess && Array.isArray(sess.key_facts) ? sess.key_facts[idx] : null;
+  const origText = typeof orig === "string" ? orig : String((orig && orig.text) || "");
+  const cleaned = String(nextText || "").trim();
+  if (!cleaned || cleaned === origText.trim()) {
+    window._FACT_INLINE_EDIT = null;
+    renderInspector();
+    return;
+  }
+  st.saving = true;
+  try {
+    await api("/api/session/memory", {
+      action: "edit_fact",
+      fact_index: idx,
+      fact_id: factId || "",
+      fact_text: cleaned,
+    });
+    window._FACT_INLINE_EDIT = null;
+    toast("💾 关键事实已更新");
+    await refresh(true);
+  } catch (err) {
+    st.saving = false;
+    toast("修改失败：" + (err.message || err));
+  }
+}
+
+function toggleFactBatchMode(forceOpen) {
+  const sess = DATA && DATA.active_session;
+  if (!sess) return;
+  const curOpen = Boolean(window._FACT_BATCH && window._FACT_BATCH.open && window._FACT_BATCH.sid === sess.id);
+  const nextOpen = typeof forceOpen === "boolean" ? forceOpen : !curOpen;
+  if (!nextOpen) {
+    window._FACT_BATCH = null;
+    renderInspector();
+    return;
+  }
+  window._FACT_INLINE_EDIT = null;
+  const items = (Array.isArray(sess.key_facts) ? sess.key_facts : []).map(f => {
+    if (typeof f === "string") return { text: f, pinned: false, importance: 4, aliases: [], floor: 0, node_id: "" };
+    return {
+      text: String(f.text || ""),
+      pinned: Boolean(f.pinned),
+      importance: Math.max(1, Math.min(5, Number(f.importance ?? 4) || 4)),
+      aliases: Array.isArray(f.aliases) ? [...f.aliases] : [],
+      floor: Number(f.floor || 0) || 0,
+      node_id: String(f.node_id || ""),
+    };
+  });
+  window._FACT_BATCH = { open: true, sid: sess.id, items, selected: new Set() };
+  renderInspector();
+}
+
+function factBatchToggleOne(idx, checked) {
+  const fb = window._FACT_BATCH;
+  if (!fb) return;
+  if (checked) fb.selected.add(idx);
+  else fb.selected.delete(idx);
+  renderInspector();
+}
+
+function factBatchToggleSelectAll() {
+  const fb = window._FACT_BATCH;
+  if (!fb) return;
+  if (fb.selected.size === fb.items.length) fb.selected.clear();
+  else fb.items.forEach((_, i) => fb.selected.add(i));
+  renderInspector();
+}
+
+function factBatchUpdateText(idx, val) {
+  const fb = window._FACT_BATCH;
+  if (!fb || !fb.items[idx]) return;
+  fb.items[idx].text = val;
+}
+
+function factBatchTogglePinOne(idx) {
+  const fb = window._FACT_BATCH;
+  if (!fb || !fb.items[idx]) return;
+  fb.items[idx].pinned = !fb.items[idx].pinned;
+  renderInspector();
+}
+
+function factBatchUpdateImportance(idx, lv) {
+  const fb = window._FACT_BATCH;
+  if (!fb || !fb.items[idx]) return;
+  fb.items[idx].importance = Math.max(1, Math.min(5, Number(lv) || 4));
+}
+
+function factBatchApplyPin(pinVal) {
+  const fb = window._FACT_BATCH;
+  if (!fb) return;
+  if (!fb.selected.size) return toast("请先勾选要批量操作的关键事实");
+  fb.selected.forEach(i => { if (fb.items[i]) fb.items[i].pinned = Boolean(pinVal); });
+  renderInspector();
+}
+
+function factBatchApplyImportance(lv) {
+  const fb = window._FACT_BATCH;
+  if (!fb) return;
+  if (!fb.selected.size) return toast("请先勾选要修改重要度的关键事实");
+  const clamped = Math.max(1, Math.min(5, Number(lv) || 4));
+  fb.selected.forEach(i => { if (fb.items[i]) fb.items[i].importance = clamped; });
+  renderInspector();
+}
+
+function factBatchDeleteOne(idx) {
+  const fb = window._FACT_BATCH;
+  if (!fb) return;
+  fb.items.splice(idx, 1);
+  fb.selected.clear();
+  renderInspector();
+}
+
+function factBatchDeleteSelected() {
+  const fb = window._FACT_BATCH;
+  if (!fb) return;
+  if (!fb.selected.size) return toast("请先勾选要删除的关键事实");
+  fb.items = fb.items.filter((_, i) => !fb.selected.has(i));
+  fb.selected.clear();
+  renderInspector();
+}
+
+async function saveFactBatchChanges(btnEl) {
+  const fb = window._FACT_BATCH;
+  if (!fb) return;
+  if (btnEl) btnEl.disabled = true;
+  try {
+    const cleaned = fb.items
+      .map(it => ({
+        text: String(it.text || "").trim(),
+        pinned: Boolean(it.pinned),
+        importance: Math.max(1, Math.min(5, Number(it.importance ?? 4) || 4)),
+        aliases: Array.isArray(it.aliases) ? it.aliases : [],
+        floor: Number(it.floor || 0) || 0,
+        node_id: String(it.node_id || ""),
+      }))
+      .filter(it => it.text);
+    await api("/api/session/memory", {
+      action: "batch_update_facts",
+      facts_list: cleaned,
+      session_id: fb.sid,
+    });
+    window._FACT_BATCH = null;
+    toast(`💾 已一次性保存 ${cleaned.length} 条关键事实`);
+    await refresh(true);
+  } catch (err) {
+    toast("批量保存失败：" + (err.message || err));
+  } finally {
+    if (btnEl) btnEl.disabled = false;
   }
 }
 

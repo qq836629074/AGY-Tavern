@@ -818,8 +818,17 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
+        val isFirstLaunchAfterInstall = try {
+            companionPrefs().getString("web_cache_build_stamp", "").isNullOrEmpty()
+        } catch (_: Throwable) {
+            false
+        }
         splashLabel = TextView(this).apply {
-            text = "AGY-Tavern 正在唤醒本地 Python 引擎..."
+            text = if (isFirstLaunchAfterInstall) {
+                "首次安装正在初始化本地引擎（约 5~10 秒，后续秒开）..."
+            } else {
+                "AGY-Tavern 正在唤醒本地 Python 引擎..."
+            }
             setTextColor(0xFFCFD8FF.toInt())
             textSize = 13.5f
             gravity = Gravity.CENTER_HORIZONTAL

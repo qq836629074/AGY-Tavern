@@ -70,8 +70,8 @@
       } catch (_) {}
     })();
   </script>
-  <link rel="stylesheet" href="/reader.css?v=18" />
-  <link rel="stylesheet" href="/reader_legado.css?v=8" />
+  <link rel="stylesheet" href="/reader.css?v=19" />
+  <link rel="stylesheet" href="/reader_legado.css?v=9" />
 </head>
 <body>
   <!-- Software Brightness & Eye-Care Overlay (never blocks clicks) -->
@@ -138,6 +138,12 @@
     <!-- Top More Menu Popover -->
     <div id="morePopover" class="more-popover hidden" role="menu" aria-hidden="true"></div>
 
+    <!-- Persistent Minimal Header (Novel Paged Mode Only — symmetric with footer) -->
+    <header id="readerPagerHead" class="pager-head hidden" aria-hidden="true">
+      <span id="pagerHeadTitle" class="pager-head-title"></span>
+      <span id="pagerHeadMeta" class="pager-head-meta"></span>
+    </header>
+
     <!-- Main Scrollable / Paged Content -->
     <main id="readerScroll" class="reader-scroll">
       <div id="pagedViewport" class="paged-viewport">
@@ -186,12 +192,12 @@
   <!-- Toast -->
   <div id="readerToast" class="reader-toast hidden" role="status" aria-live="polite"></div>
 
-  <script src="/reader_pager.js?v=5"></script>
+  <script src="/reader_pager.js?v=6"></script>
   <script src="/reader_tts.js?v=6"></script>
-  <script src="/reader_api.js?v=7"></script>
+  <script src="/reader_api.js?v=8"></script>
   <script src="/task_resume.js?v=1"></script>
   <script src="/reader_tools_ui.js?v=12"></script>
-  <script src="/reader.js?v=27"></script>
-  <script src="/reader_legado.js?v=22"></script>
+  <script src="/reader.js?v=29"></script>
+  <script src="/reader_legado.js?v=23"></script>
 </body>
 </html>

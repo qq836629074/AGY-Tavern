@@ -548,10 +548,12 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         sid = str(body.get("session_id") or "").strip() or None
         with store._store_lock():
             cfg = store.get_config()
-            if "auto_archive_on_act_switch" in body:
+            if "auto_dossier_on_act_end" in body:
+                enabled = bool(body.get("auto_dossier_on_act_end", False))
+            elif "auto_archive_on_act_switch" in body:
                 enabled = bool(body.get("auto_archive_on_act_switch", False))
             else:
-                enabled = bool(cfg.get("auto_archive_on_act_switch", False))
+                enabled = bool(cfg.get("auto_dossier_on_act_end", cfg.get("auto_archive_on_act_switch", False)))
             if "auto_archive_keep_recent" in body:
                 try:
                     keep_recent = max(1, min(10, int(body.get("auto_archive_keep_recent") or 3)))
@@ -566,9 +568,33 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                 auto_opening = bool(body.get("auto_opening_on_act_switch", False))
             else:
                 auto_opening = bool(cfg.get("auto_opening_on_act_switch", False))
+            if "auto_summary_on_act_end" in body:
+                auto_summary = bool(body.get("auto_summary_on_act_end", True))
+            else:
+                auto_summary = bool(cfg.get("auto_summary_on_act_end", True))
+            if "auto_facts_on_act_end" in body:
+                auto_facts = bool(body.get("auto_facts_on_act_end", True))
+            else:
+                auto_facts = bool(cfg.get("auto_facts_on_act_end", True))
+
+            def _parse_nonneg(key: str, default: int) -> int:
+                raw_v = body.get(key) if key in body else cfg.get(key, default)
+                try:
+                    return max(0, int(raw_v))
+                except (TypeError, ValueError):
+                    return default
+
+            retention_limit = _parse_nonneg("key_facts_retention_limit", 120)
+            inject_limit = _parse_nonneg("key_facts_inject_limit", 20)
+
             cfg["auto_archive_on_act_switch"] = enabled
+            cfg["auto_dossier_on_act_end"] = enabled
             cfg["auto_archive_keep_recent"] = keep_recent
             cfg["auto_opening_on_act_switch"] = auto_opening
+            cfg["auto_summary_on_act_end"] = auto_summary
+            cfg["auto_facts_on_act_end"] = auto_facts
+            cfg["key_facts_retention_limit"] = retention_limit
+            cfg["key_facts_inject_limit"] = inject_limit
             store.save_config(cfg)
             target_sid = sid or cfg.get("active_session")
             if target_sid:
@@ -576,8 +602,13 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                     sess = store.get_session(target_sid)
                     if isinstance(sess, dict):
                         sess["auto_archive_on_act_switch"] = enabled
+                        sess["auto_dossier_on_act_end"] = enabled
                         sess["auto_archive_keep_recent"] = keep_recent
                         sess["auto_opening_on_act_switch"] = auto_opening
+                        sess["auto_summary_on_act_end"] = auto_summary
+                        sess["auto_facts_on_act_end"] = auto_facts
+                        sess["key_facts_retention_limit"] = retention_limit
+                        sess["key_facts_inject_limit"] = inject_limit
                         store.save_session(sess)
                 except Exception:
                     pass
@@ -585,8 +616,13 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             {
                 "ok": True,
                 "auto_archive_on_act_switch": enabled,
+                "auto_dossier_on_act_end": enabled,
                 "auto_archive_keep_recent": keep_recent,
                 "auto_opening_on_act_switch": auto_opening,
+                "auto_summary_on_act_end": auto_summary,
+                "auto_facts_on_act_end": auto_facts,
+                "key_facts_retention_limit": retention_limit,
+                "key_facts_inject_limit": inject_limit,
             }
         )
         return True

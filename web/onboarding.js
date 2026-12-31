@@ -6,51 +6,94 @@
   const STORAGE_KEY = "agy_tavern_onboarding_v1";
 
   const QUICK_API_PRESETS = {
-    deepseek: {
-      id: "deepseek_official",
-      name: "DeepSeek 官方",
-      provider: "openai_compat",
-      base_url: "https://api.deepseek.com/v1",
-      model: "deepseek-chat",
-      temperature: 0.85,
-      max_tokens: 4096,
-      context_turns: 24,
-      hint: "前往 platform.deepseek.com 创建 API Key 粘贴即可开玩，性价比极高～",
-    },
     zhipu_free: {
       id: "zhipu_free_flash",
+      shortName: "智谱 GLM",
       name: "智谱 GLM 免费版（个人免费 Key）",
+      tierBadge: "🆓 0 元免费试玩",
+      tierCls: "free",
       provider: "openai_compat",
       base_url: "https://open.bigmodel.cn/api/paas/v4",
       model: "glm-4-flash",
       temperature: 0.85,
       max_tokens: 4096,
       context_turns: 16,
-      hint: "前往 open.bigmodel.cn 注册即可 0 元免费领 Key，glm-4-flash 免费额度充足～",
+      signupUrl: "https://open.bigmodel.cn/",
+      signupLabel: "open.bigmodel.cn",
+      hint: "注册即可 0 元免费领 Key，glm-4-flash 免费额度充足，适合纯试水开玩～",
     },
     siliconflow_free: {
       id: "siliconflow_free",
+      shortName: "硅基流动",
       name: "硅基流动免费模型（个人免费 Key）",
+      tierBadge: "🆓 0 元免费试玩",
+      tierCls: "free",
       provider: "openai_compat",
       base_url: "https://api.siliconflow.cn/v1",
       model: "Qwen/Qwen2.5-7B-Instruct",
       temperature: 0.85,
       max_tokens: 4096,
       context_turns: 16,
-      hint: "前往 cloud.siliconflow.cn 注册即可 0 元免费领 Key，7B/9B 系列免费可用～",
+      signupUrl: "https://cloud.siliconflow.cn/",
+      signupLabel: "cloud.siliconflow.cn",
+      hint: "注册即可 0 元免费领 Key，7B/9B 系列免费可用，稳定零门槛～",
+    },
+    deepseek: {
+      id: "deepseek_official",
+      shortName: "DeepSeek 官方",
+      name: "DeepSeek 官方",
+      tierBadge: "⚡ 高性价比主力 · 需充值",
+      tierCls: "paid",
+      provider: "openai_compat",
+      base_url: "https://api.deepseek.com/v1",
+      model: "deepseek-chat",
+      temperature: 0.85,
+      max_tokens: 4096,
+      context_turns: 24,
+      signupUrl: "https://platform.deepseek.com/",
+      signupLabel: "platform.deepseek.com",
+      hint: "文笔与长线记忆主力首选（需先充值几元余额，Key 以 sk- 开头）～",
+      expectSkPrefix: true,
     },
     gemini_free: {
       id: "gemini_native",
+      shortName: "Google Gemini",
       name: "Google Gemini 原生（免费层 Key）",
+      tierBadge: "🆓 免费层 · 需海外网络",
+      tierCls: "free",
       provider: "gemini",
       base_url: "https://generativelanguage.googleapis.com/v1beta",
       model: "gemini-2.5-flash",
       temperature: 0.85,
       max_tokens: 6144,
       context_turns: 20,
-      hint: "前往 aistudio.google.com 免费生成 Gemini API Key，粘贴到下方即可～",
+      signupUrl: "https://aistudio.google.com/apikey",
+      signupLabel: "aistudio.google.com",
+      hint: "前往 Google AI Studio 免费生成 API Key（AIza...，国内需开启代理）～",
     },
   };
+
+  function _cleanKey(raw) {
+    if (typeof window.cleanApiKey === "function") return window.cleanApiKey(raw);
+    return String(raw || "")
+      .replace(/[\u200B-\u200D\uFEFF\u00A0\r\n\t]/g, "")
+      .trim()
+      .replace(/^["'“”‘’]+|["'“”‘’]+$/g, "")
+      .trim();
+  }
+
+  function _checkObKeyHint(rawKey, presetKey) {
+    const k = _cleanKey(rawKey);
+    const pr = QUICK_API_PRESETS[presetKey] || QUICK_API_PRESETS.zhipu_free;
+    if (!k) return "";
+    if (pr && pr.expectSkPrefix && !k.startsWith("sk-")) {
+      return "💡 提示：DeepSeek 官方 Key 通常以 sk- 开头，请确认未漏复制前缀（如用自定义中转站请点「前往完整 API 页面」）。";
+    }
+    if (presetKey === "gemini_free" && k.startsWith("sk-")) {
+      return "💡 提示：Google Gemini 原生 Key 通常以 AIza 开头，sk- 一般属于 OpenAI/DeepSeek/中转站哦。";
+    }
+    return "";
+  }
 
   let tourActive = false;
   let tourMode = "wizard"; // "wizard" | "spotlight"
@@ -60,7 +103,7 @@
   let keyBound = false;
   let resizeBound = false;
   let tourOpenedAt = 0;
-  let selectedPresetKey = "deepseek";
+  let selectedPresetKey = "zhipu_free";
   let quickApiStatus = { kind: "", text: "" };
   let quickApiBusy = false;
 
@@ -127,7 +170,22 @@
   function getFeaturedScenarios(limit = 3) {
     const d = getLiveData();
     const arr = (d && Array.isArray(d.scenarios)) ? d.scenarios : [];
-    return arr.slice(0, limit);
+    if (arr.length <= limit) return arr.slice(0, limit);
+    // Deduplicate by world prefix so newcomers see diverse genres (not 3 acts of the same IP)
+    const picked = [];
+    const seenWorlds = new Set();
+    for (const sc of arr) {
+      const wKey = String(sc.world || sc.id || "").split(/[·•\-]/)[0].trim();
+      if (wKey && seenWorlds.has(wKey)) continue;
+      if (wKey) seenWorlds.add(wKey);
+      picked.push(sc);
+      if (picked.length >= limit) return picked;
+    }
+    for (const sc of arr) {
+      if (!picked.includes(sc)) picked.push(sc);
+      if (picked.length >= limit) break;
+    }
+    return picked;
   }
 
   function isMobileLayout() {
@@ -151,11 +209,34 @@
     const activeProf = getActiveApiProfile();
     const scenarios = getFeaturedScenarios(3);
     const hasSess = hasSessionsNow();
-    const preset = QUICK_API_PRESETS[selectedPresetKey] || QUICK_API_PRESETS.deepseek;
+    const preset = QUICK_API_PRESETS[selectedPresetKey] || QUICK_API_PRESETS.zhipu_free;
 
     const statusHtml = quickApiStatus.text
       ? `<div class="ob-callout ${quickApiStatus.kind === "ok" ? "ok" : (quickApiStatus.kind === "err" ? "warn" : "")}">${_esc(quickApiStatus.text)}</div>`
       : "";
+
+    const presetCardsHtml = `
+      <div class="ob-preset-cards">
+        ${Object.entries(QUICK_API_PRESETS).map(([pk, pv]) => `
+          <button type="button" class="ob-preset-card ${selectedPresetKey === pk ? "active" : ""}" onclick="obSelectQuickPreset('${_escJs(pk)}')">
+            <span class="ob-preset-name">${_esc(pv.shortName)}</span>
+            <span class="ob-preset-tier ${pv.tierCls === "free" ? "is-free" : "is-paid"}">${_esc(pv.tierBadge)}</span>
+          </button>
+        `).join("")}
+      </div>
+    `;
+    const hintLinkHtml = preset.signupUrl
+      ? `前往 <a href="${_esc(preset.signupUrl)}" target="_blank" rel="noopener noreferrer" style="color:var(--accent);text-decoration:underline;">${_esc(preset.signupLabel || preset.signupUrl)}</a> — ${_esc(preset.hint)}`
+      : _esc(preset.hint);
+
+    const quickFormHtml = `
+      ${presetCardsHtml}
+      <div class="ob-quick-row" style="margin-top:8px;">
+        <input id="obQuickKeyInput" class="ob-input" type="password" autocomplete="off" placeholder="${preset.expectSkPrefix ? "粘贴以 sk- 开头的 API Key（自动清除首尾空格）" : "粘贴 API Key（自动清除首尾空格与换行）"}" oninput="obUpdateQuickKeyHint()" onblur="obSanitizeQuickKeyInput(this)" />
+      </div>
+      <div id="obQuickKeyFormatHint" class="api-key-format-hint" style="display:none;"></div>
+      <div class="ob-quick-hint">${hintLinkHtml}</div>
+    `;
 
     let step1Body = "";
     if (!apiOn) {
@@ -165,16 +246,7 @@
         </div>
         <div class="ob-quick-api" style="margin-top:10px;">
           <div class="ob-quick-title">想在网页 / 手机里直接打字聊天？10 秒快配 API Key：</div>
-          <div class="ob-quick-row">
-            <select id="obPresetSel" class="ob-input" onchange="obSelectQuickPreset(this.value)">
-              <option value="deepseek"${selectedPresetKey === "deepseek" ? " selected" : ""}>DeepSeek 官方（高性价比）</option>
-              <option value="zhipu_free"${selectedPresetKey === "zhipu_free" ? " selected" : ""}>智谱 GLM 免费版（0 元 Key）</option>
-              <option value="siliconflow_free"${selectedPresetKey === "siliconflow_free" ? " selected" : ""}>硅基流动免费模型（0 元 Key）</option>
-              <option value="gemini_free"${selectedPresetKey === "gemini_free" ? " selected" : ""}>Google Gemini 免费层</option>
-            </select>
-            <input id="obQuickKeyInput" class="ob-input" type="password" autocomplete="off" placeholder="粘贴 API Key（sk-... / AIza...）" />
-          </div>
-          <div class="ob-quick-hint">${_esc(preset.hint)}</div>
+          ${quickFormHtml}
           <div class="ob-quick-actions">
             <button id="obQuickSaveBtn" class="btn sm primary" type="button" onclick="obQuickSaveApi()" ${quickApiBusy ? "disabled" : ""}>${quickApiBusy ? "⏳ 保存并测试中…" : "⚡ 保存并测试连接"}</button>
             <button class="btn sm" type="button" onclick="obJumpToTab('api')">前往完整 API 页面</button>
@@ -197,23 +269,14 @@
     } else {
       step1Body = `
         <div class="ob-callout warn">
-          💡 还没填 AI 密钥哦！挑一个常用渠道粘贴 Key，<strong>10 秒完成接入</strong>（密钥仅存在你本机）。
+          💡 还没填 AI 密钥哦！纯试水推荐先选 <strong>🆓 0 元免费试玩</strong> 渠道，<strong>10 秒完成接入</strong>（密钥仅存在你本机）。
         </div>
         <div class="ob-quick-api" style="margin-top:10px;">
-          <div class="ob-quick-row">
-            <select id="obPresetSel" class="ob-input" onchange="obSelectQuickPreset(this.value)">
-              <option value="deepseek"${selectedPresetKey === "deepseek" ? " selected" : ""}>DeepSeek 官方（高性价比）</option>
-              <option value="zhipu_free"${selectedPresetKey === "zhipu_free" ? " selected" : ""}>智谱 GLM 免费版（0 元 Key）</option>
-              <option value="siliconflow_free"${selectedPresetKey === "siliconflow_free" ? " selected" : ""}>硅基流动免费模型（0 元 Key）</option>
-              <option value="gemini_free"${selectedPresetKey === "gemini_free" ? " selected" : ""}>Google Gemini 免费层</option>
-            </select>
-            <input id="obQuickKeyInput" class="ob-input" type="password" autocomplete="off" placeholder="粘贴 API Key（sk-... / AIza...）" />
-          </div>
-          <div class="ob-quick-hint">${_esc(preset.hint)}</div>
+          ${quickFormHtml}
           <div class="ob-quick-actions">
             <button id="obQuickSaveBtn" class="btn sm primary" type="button" onclick="obQuickSaveApi()" ${quickApiBusy ? "disabled" : ""}>${quickApiBusy ? "⏳ 保存并测试中…" : "⚡ 保存并测试连接"}</button>
             <button class="btn sm" type="button" onclick="obSwitchToAgy()">🌌 我在用 Antigravity 直驱</button>
-            <button class="btn sm" type="button" onclick="obJumpToTab('api')">前往完整 API 页面</button>
+            <button class="btn sm" type="button" onclick="obJumpToTab('api')">中转站 / 完整 API 页</button>
           </div>
           ${statusHtml}
         </div>
@@ -221,13 +284,13 @@
     }
 
     const scMiniHtml = scenarios.length
-      ? `<div class="ob-sc-mini-list">${scenarios.map(sc => `
+      ? `<div class="ob-sc-mini-list">${scenarios.map((sc, idx) => `
           <div class="ob-sc-mini-item">
             <div class="ob-sc-mini-text">
-              <strong>${_esc(sc.name || sc.id)}</strong>
-              <span>${_esc((sc.summary || sc.world || "内置剧本").slice(0, 36))}</span>
+              <strong>${idx === 0 ? "🌟 " : ""}${_esc(sc.name || sc.id)} <span class="tag green" style="font-size:10px;padding:1px 5px;margin-left:4px;">新手推荐 · 平价模型友好</span></strong>
+              <span>${_esc((sc.summary || sc.world || "内置剧本").slice(0, 40))}</span>
             </div>
-            <button class="btn sm primary" type="button" onclick="obStartScenario('${_escJs(sc.id)}')">▶ 开玩</button>
+            <button class="btn sm primary" type="button" onclick="obStartScenario('${_escJs(sc.id)}')">▶ 选开局</button>
           </div>
         `).join("")}</div>`
       : `<div class="ob-callout">暂无内置剧本，可先去「🎨 创意工坊」一键安装一个～</div>`;
@@ -276,8 +339,8 @@
       {
         id: "ready_tips",
         shortLabel: "3 开玩",
-        badge: "第 3 / 3 步 · 完成",
-        title: "记住这 3 个最爽神技就够了 ✨",
+        badge: "第 3 / 3 步 · 立即开玩",
+        title: "记住 3 个神技，直接挑一部开演 ✨",
         html: `
           <div class="ob-tips-grid">
             <div class="ob-tip-card">
@@ -302,8 +365,9 @@
               </div>
             </div>
           </div>
-          <div class="ob-callout ok" style="margin-top:12px;">
-            🎉 全部搞定啦！以后随时点左上角 <strong>?</strong> 或在「⚙️ 预设与人设」里重看本向导。
+          <div class="ob-sc-section" style="margin-top:10px;">
+            <div class="ob-quick-title">🌟 新手推荐 · 平价模型友好（点「▶ 选开局」直接进开局配置）：</div>
+            ${scMiniHtml}
           </div>
         `,
         finishAction,
@@ -744,24 +808,49 @@
   }
 
   function obSelectQuickPreset(key) {
-    selectedPresetKey = QUICK_API_PRESETS[key] ? key : "deepseek";
+    selectedPresetKey = QUICK_API_PRESETS[key] ? key : "zhipu_free";
     const prevKey = ((document.getElementById("obQuickKeyInput") || {}).value || "");
     quickApiStatus = { kind: "", text: "" };
     renderStep();
     const inp = document.getElementById("obQuickKeyInput");
-    if (inp && prevKey) inp.value = prevKey;
+    if (inp && prevKey) {
+      inp.value = _cleanKey(prevKey);
+      obUpdateQuickKeyHint();
+    }
+  }
+
+  function obSanitizeQuickKeyInput(el) {
+    if (!el) return;
+    const cleaned = _cleanKey(el.value);
+    if (cleaned !== el.value) el.value = cleaned;
+    obUpdateQuickKeyHint();
+  }
+
+  function obUpdateQuickKeyHint() {
+    const inp = document.getElementById("obQuickKeyInput");
+    const box = document.getElementById("obQuickKeyFormatHint");
+    if (!inp || !box) return;
+    const hint = _checkObKeyHint(inp.value, selectedPresetKey);
+    if (hint) {
+      box.textContent = hint;
+      box.style.display = "block";
+    } else {
+      box.textContent = "";
+      box.style.display = "none";
+    }
   }
 
   async function obQuickSaveApi() {
     if (quickApiBusy) return;
     const inp = document.getElementById("obQuickKeyInput");
-    const apiKey = inp ? String(inp.value || "").trim() : "";
+    const apiKey = inp ? _cleanKey(inp.value) : "";
+    if (inp && inp.value !== apiKey) inp.value = apiKey;
     if (!apiKey) {
       quickApiStatus = { kind: "err", text: "请先粘贴你的 API Key 再点保存测试哦～" };
       renderStep();
       return;
     }
-    const preset = QUICK_API_PRESETS[selectedPresetKey] || QUICK_API_PRESETS.deepseek;
+    const preset = QUICK_API_PRESETS[selectedPresetKey] || QUICK_API_PRESETS.zhipu_free;
     quickApiBusy = true;
     quickApiStatus = { kind: "", text: "正在保存配置并测试连通性…" };
     renderStep();
@@ -788,9 +877,13 @@
       };
       if (typeof toast === "function") toast("⚡ AI 接口已连上并测试通过！");
     } catch (e) {
+      const rawErr = (e && e.message) || String(e || "");
+      const diag = typeof window.diagnoseApiError === "function" ? window.diagnoseApiError(rawErr) : null;
       quickApiStatus = {
         kind: "err",
-        text: `❌ 连接未通过：${(e && e.message) || e}（请核对 Key 是否正确，或点「前往完整 API 页面」微调）`,
+        text: diag
+          ? `❌ ${diag.title}：${diag.summary}`
+          : `❌ 连接未通过：${rawErr}（请核对 Key 是否正确，或点「前往完整 API 页面」微调）`,
       };
     } finally {
       quickApiBusy = false;
@@ -954,6 +1047,8 @@
   window.renderOnboardingStarterCard = renderOnboardingStarterCard;
   window.obGoStep = obGoStep;
   window.obSelectQuickPreset = obSelectQuickPreset;
+  window.obSanitizeQuickKeyInput = obSanitizeQuickKeyInput;
+  window.obUpdateQuickKeyHint = obUpdateQuickKeyHint;
   window.obQuickSaveApi = obQuickSaveApi;
   window.obSwitchToAgy = obSwitchToAgy;
   window.obJumpToTab = obJumpToTab;
