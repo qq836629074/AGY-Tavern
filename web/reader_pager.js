@@ -167,7 +167,8 @@
     if (!scroll || !vp || !art) return;
 
     const rawClientW = vp.clientWidth || window.innerWidth || 360;
-    const prevPadX = parseFloat(scroll.style.getPropertyValue("--pager-pad-x")) || 0;
+    const rawPrevPad = parseFloat(scroll.style.getPropertyValue("--pager-pad-x"));
+    const prevPadX = Number.isFinite(rawPrevPad) ? rawPrevPad : 16;
     const cs = window.getComputedStyle ? window.getComputedStyle(vp) : null;
     const scrollCs = window.getComputedStyle ? window.getComputedStyle(scroll) : null;
     const extraL = cs ? Math.max(0, (parseFloat(cs.paddingLeft) || 0) - prevPadX) : 0;

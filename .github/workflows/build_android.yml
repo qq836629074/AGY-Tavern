@@ -110,11 +110,11 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           ARM32="${{ inputs.include_arm32 || 'false' }}"
-          export ANDROID_VERSION_CODE=$((50 + ${{ github.run_number }}))
+          export ANDROID_VERSION_CODE=$((60 + ${{ github.run_number }}))
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             export ANDROID_VERSION_NAME="${GITHUB_REF_NAME#v}"
           else
-            export ANDROID_VERSION_NAME="0.8.3-dev.${{ github.run_number }}"
+            export ANDROID_VERSION_NAME="0.8.4-dev.${{ github.run_number }}"
           fi
           echo "Building versionCode=$ANDROID_VERSION_CODE versionName=$ANDROID_VERSION_NAME"
           gradle assembleRelease -PincludeArm32="${ARM32}" --no-daemon
@@ -122,7 +122,7 @@ jobs:
       - name: Rename APK output
         run: |
           APK_SRC=$(ls android/app/build/outputs/apk/release/*.apk | head -n 1)
-          VERSION_TAG="${GITHUB_REF_NAME:-v0.8.2}"
+          VERSION_TAG="${GITHUB_REF_NAME:-v0.8.3}"
           VERSION_TAG="${VERSION_TAG//\//-}"
           cp "$APK_SRC" "AGY-Tavern_${VERSION_TAG}_Android.apk"
           ls -lh "AGY-Tavern_${VERSION_TAG}_Android.apk"

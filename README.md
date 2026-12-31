@@ -8,14 +8,14 @@
 
 *纯 Python 3.10+ 标准库 + 原生 HTML/CSS/JS · Windows 免装便携 & Android 离线 APK · 97%+ 前缀缓存 · 100% 本地隐私*
 
-[![Version](https://img.shields.io/badge/Release-v0.7.5-7c5cff?style=for-the-badge)](https://github.com/qq836629074/AGY-Tavern/releases)
+[![Version](https://img.shields.io/badge/Release-v0.8.3-7c5cff?style=for-the-badge)](https://github.com/qq836629074/AGY-Tavern/releases)
 [![Android](https://img.shields.io/badge/Android-APK%20Ready-3ddc84?style=for-the-badge&logo=android&logoColor=white)](https://github.com/qq836629074/AGY-Tavern/releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B%20Stdlib%20Only-3776ab?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/Dependencies-Zero-00c896?style=for-the-badge)](#-为什么选择-agy-tavern)
-[![Tests](https://img.shields.io/badge/Unit%20Tests-187%2F187%20Passing-2ea44f?style=for-the-badge)](#-运行单元测试)
+[![Tests](https://img.shields.io/badge/Unit%20Tests-284%2F284%20Passing-2ea44f?style=for-the-badge)](#-运行单元测试)
 [![License](https://img.shields.io/badge/License-MIT-f5a623?style=for-the-badge)](LICENSE)
 
-[✨ 视觉特性](#-视觉与核心玩法一览) · [🗺️ 功能全景](#-两大入口--六大进化模块全景) · [🆕 v0.7.5 更新](#-v075-长线跑团防崩进化版含-v074-底座升级) · [🚀 30秒开玩](#-快速开始) · [🌌 CLI 协同](#-antigravity-协同-cli) · [🧪 单元测试](#-运行单元测试)
+[✨ 视觉特性](#-视觉与核心玩法一览) · [🗺️ 功能全景](#-两大入口--六大进化模块全景) · [🆕 v0.8.3 更新](#-v083-新人体验--阅读排版--记忆稳态--楼层-cg-全面进化版) · [🚀 30秒开玩](#-快速开始) · [🌌 CLI 协同](#-antigravity-协同-cli) · [🧪 单元测试](#-运行单元测试)
 
 <br />
 
@@ -34,11 +34,11 @@
 | 核心优势 | 具体表现 |
 | :--- | :--- |
 | **🪶 极致零依赖 · 4× 提速** | 纯 Python 标准库 + 原生前端，无需 `pip install` / Node / Docker；Windows 裸机双击自动拉取便携 Python（SHA-256 校验），Windows 独占端口秒绑 + `ETag / 304` 强缓存带来 **4× 冷启动提速** |
-| **📖 `/m` 极简阅读 × 任意章穿书** | 移动端与 Android APK 默认直达书架，支持搜图配封面、跨电脑/手机同步阅读进度、纯文字「摸鱼模式」、一键「🔌 接 AI」快配抽屉，以及任意章节原地穿书开团 |
-| **⚡ 极速直读 & 边玩边蒸** | 拖入整本小说即可 **0-Token 秒开五件套**（10% 超轻预蒸 + 90% 随剧情推进的实时单幕微蒸馏），配合纯本地零剧透「🔭 后期重戏人物雷达」，告别漫长等待与长线 OOC |
-| **💰 真·Prefix Caching** | `system_prompt` 永久静态，动态状态 / 世界书 / 记忆 / 单轮导演指令严格尾部挂载，实测 DeepSeek / Claude / OpenAI / Gemini 缓存命中率 **97.7%–98.1%**，大幅省钱 |
-| **📱 全平台多端畅玩** | Windows 绿色免装版 + **Android 原生离线 APK**（内置 Python、永久固定签名无损覆盖升级、多线路并发探活热更新）+ 控制台一键开启 **手机局域网伴侣**（6 位 PIN + 二维码 + 防爆破） |
-| **🔒 100% 本地隐私 · 187 项单测** | 所有存档、角色卡、世界书、头像壁纸与 API Key 均留存本机；187 项单测覆盖热更新白名单、SSRF 防护（兼容 TUN/FakeIP）、Zip-Slip/Bomb 防御、ERA/MVU 大卡净化、前缀缓存不变性与全量备份恢复 |
+| **📖 `/m` 极简阅读 × 任意章穿书** | 移动端与 Android APK 默认直达书架，兼容 **Legado 在线书源**（SSE 实时聚合搜书、`@js:` 批量提速、`legado://` 深链直导）、横竖屏对称页眉页脚与**横屏双栏排版**、安卓系统原生离线 TTS 听书、搜图配封面、纯文字「摸鱼模式」与任意章节原地穿书开团 |
+| **⚡ 极速直读 & 边玩边蒸** | 拖入整本小说即可 **0-Token 秒开五件套**（10% 超轻预蒸 + 90% 随剧情推进的实时单幕微蒸馏），配合纯本地零剧透「🔭 后期重戏人物雷达」、独立解耦的换幕压缩/蒸馏/开场开关，告别漫长等待与长线 OOC |
+| **💰 真·Prefix Caching** | `system_prompt` 永久静态（动态导演准则移出至尾部），长对话滑窗步长升级至 `stride=16`，实测 DeepSeek / Claude / OpenAI / Gemini 热缓存命中率 **97.7%–98.5%**，并在舞台浮窗直观显示本轮热缓存命中率 |
+| **📱 全平台多端畅玩** | Windows 绿色免装版 + **Android 原生离线 APK**（内置 Python、永久固定签名无损覆盖升级、生成期前台保活 + 断线自动同步、多线路并发探活热更新）+ 控制台一键开启 **手机局域网伴侣**（6 位 PIN + 二维码 + 防爆破） |
+| **🔒 100% 本地隐私 · 284 项单测** | 所有存档、角色卡、世界书、头像壁纸、图鉴自定义模板与 API Key 均留存本机；热更新自动备份旧源码支持一键回滚；284 项单测覆盖安全防护、Legado 书源引擎、世界树回溯防串线、关键事实批量管理、楼层 CG 与前缀缓存不变性 |
 
 ---
 
@@ -79,12 +79,40 @@
 
 ---
 
-## 🆕 v0.7.5 长线跑团防崩进化版（含 v0.7.4 底座升级）
+## 🆕 v0.8.3 新人体验 · 阅读排版 · 记忆稳态 · 楼层 CG 全面进化版
+
+- **🎯 新人前 5 分钟丝滑入坑（双端全覆盖）**：
+  - API Key 输入自动清理空格/换行并附 `sk-` 温和提示；向导快捷预设明确标出 **「🆓 0 元免费试玩」**（智谱/硅基流动）与 **「💎 高性价比主力 · 需充值」**（DeepSeek）及官网直达链接；发送前缺 Key 自动保草稿拦截。
+  - 全端高频 API 报错「说人话」中文诊断层（覆盖 `HTTP 401/402/403/404/429`、`Errno 110` 超时、JSON 截断解析失败），并配一键重试 / 跳转配置按钮；设置页按「基础 / 高级」分层折叠、侧边栏微标题分组、非 CLI 用户首屏去噪、手机 `/m` 空书库/空剧场新增 **发现找书 + 原地开玩内置剧本** 快捷入口。
+- **📖 阅读器横竖屏排版重构 & 安卓 `@js:` 书源百倍提速**：
+  - 分页模式新增上下对称极细分割线页眉 `#readerPagerHead` 与页脚 `#readerPagerFoot`，修复首帧误扣 32px 宽度、横屏紧凑规则覆盖、安卓边到边双层底部留白以及点击正中间呼出菜单时的状态栏跳动重排，支持横屏沉浸满屏、可选挖孔避让与横屏双栏排版。
+  - 新增 Legado 纯计算 `@js:` 目录批量求值（`eval_js_batch`），将「企鹅浏览」等大目录书源的千次桥接折叠为 1–3 次调用；放行 `legado://` / `yuedu://` 书源深链直导，修复 Android 11+ 系统原生离线 TTS 与双端兼容。
+- **🧠 记忆系统精细化 & 底盘稳态 + 降冷缓存**：
+  - 每幕结束自动触发拆分为 3 个独立开关（自动活存档 / 自动长期摘要 / 自动关键事实）；关键事实支持原地点击编辑、**批量管理（多选/单删保选/一次原子保存/透传 `id`）** 及无硬上限的保留/注入条数配置（`0` 时回溯隔离区不丢数据）。
+  - 世界树 CoW 快照同步保存/恢复 `memory_summary`（彻底杜绝回溯剧透串线），`jumpTreeNode` / `forkTreeNode` / `checkoutTreeBranch` 补齐流式切换拦截；动态导演准则移至尾部 `<turn_context>`、滑窗步长升级为 `stride=16` 并展示热缓存命中率；Android 端新增生成期前台通知 + `PARTIAL_WAKE_LOCK` 保活（兼容 Android 13/14+ 权限与异常兜底）及切回前台自动同步。
+- **🖼️ 外部生图「楼层剧情 CG」渲染闭环**：
+  - `active_session` 自动序列化绑定楼层的 16:9 剧情 CG（`data/cg/index.json` 纳入 `ETag` 实时失效，删除接口严格校验会话隔离与 `AND` 精确匹配）；主舞台楼层卡片自动渲染 16:9 CG 封面、多图切换、全屏灯箱、重绘与删除，Galgame 视觉小说模式同步支持事件 CG 全屏展示、立绘互切与 Backlog 缩略图。
+
+<details>
+<summary><b>📦 展开查看 v0.8.0 – v0.8.2 更新记录（Legado 书源阅读器 / 创意工坊 DLC / 自定义图鉴与分组 / 更新自动备份回滚）</b></summary>
+
+- **v0.8.2**：记忆压缩与换幕蒸馏完全解耦（全局设置统一卡片 + 换幕弹窗独立开关）；Android 横屏沉浸满屏与可选挖孔避让；批量修复换幕第 3 步提交参数、防跳幕加锁、微蒸馏开关防漏写、分页挖孔宽度扣除与横屏底部导航栏避让。
+- **v0.8.1**：热更新覆盖前自动备份旧源码到 `data/update_backups/` 支持一键还原；已删除内置资产记录 `data/deleted_builtins.json` 更新不复活；升级卷宗 AI 摘要与 BM25 全历史召回；人物回忆录可增删改并加防覆写锁；提示词透视镜支持展开全文；新增数据驱动**角色图鉴自定义模板**（西幻装备栏/修仙功法预设）；全面升级**创意工坊**（多节点并发竞速 + 内容校验 + 离线缓存 + 一键卸载/更新 + 作者投稿联动打包）及全站**自定义资产分组**、精装书导出优化。
+- **v0.8.0**：`/m` 极简阅读器正式接入 **Legado 在线书源生态**（SSE 流式并发搜书/换源、发现页、目录缓存与离线预下载、净化规则、WebDAV 同步、阅读统计）；压缩旧剧情放宽至 1 楼前后端彻底闭环；AI 管家本地聊天记录持久化；空回复自动静默重试与诊断透传。
+
+</details>
+
+<details>
+<summary><b>📦 展开查看 v0.7.5 更新记录（长线跑团防崩进化版：预蒸馏 / 动态世界线 / 四角色分工）</b></summary>
+
+### 🆕 v0.7.5 长线跑团防崩进化版（含 v0.7.4 底座升级）
 
 - **⚡ M1 后台预蒸馏（Pre-Distillation）+ 双端状态胶囊**：复用 `core/task_manager.py` 后台线程底座，在游玩第 $N$ 幕时静默预蒸馏后续幕（可配提前 `1~3` 幕、首蒸 `1~5` 幕、限流冷却 `10~300s`）写入独立隔离区 `pending_acts/act_<idx>.json`（严格 Spoiler Guard 防剧透，仅换幕时原子合并入活跃世界书）；支持唯一 `task_key` 去重与快切接管进度条、429 限流静默退避冷却，以及完整版与 `/m` 极简阅读器双端极简状态胶囊（`💤 预蒸已关 / ⏳ 预蒸中 / ⚡ 下幕已就绪 / ⚠️ 预蒸失败`）与点击即开轻设置弹窗。
 - **🌌 M2 动态世界线演化 & 人物回忆录（Worldline Overlay & Memoirs）**：实现「Layer 1 只读基线层 + Layer 2 分支独立覆写层」两层世界书架构（支持 `suppress / override / append / add` 且死守静态前缀缓存命中），世界树建分支自动深拷贝隔离；换幕或每 $K$ 轮异步生成冲突 Diff 审核卡片（采纳 / 微调后采纳 / 忽略）与 20 份历史快照一键回滚；长记忆压缩淘汰的早年人物羁绊自动归档为 `memoirs[]` 关键词按需召回，支持跨存档 JSON 导出/导入。
 - **🎭 M3 进阶四角色多 AI 分工路由**：默认折叠在模型设置「⚙️ 进阶多 AI 分工（可选）」，单 Key 开箱零配置兼容（导演默认关闭、提取与助手自动跟随写手）；进阶可拆分 **导演（节拍大纲） / 写手（纯正文剥离） / 低温异步提取（带 `generation_token` 四元组 Swipe 防串账锁 + 429 重试/回退 + 手动补提取） / 助手**，并按角色分别统计 Token 与费用。
 - **📱 M4 极简剧本模式精修 & v0.7.4 架构底座**：剧场模式隐藏无效的「左右翻页」选项并强制竖排兜底（不覆盖纯小说翻页偏好）；路由按业务拆分为 `routes/{chat,lore,novel,backup,system}.py`；内置纯标准库 Edge-TTS 与断线重连 `task_id` 续拉底座；修复 DeepSeek 思考关闭参数、5 路 Prefix Cache 暗坑、群像图鉴全链路、长期记忆原地编辑、世界书内嵌查看编辑与多项 P0/P1 安全边界。
+
+</details>
 
 <details>
 <summary><b>📦 展开查看 v0.7.3 更新记录（极简阅读器大升级与移动端热修）</b></summary>
@@ -213,7 +241,7 @@
 ## 🚀 快速开始
 
 ### 方式一：下载 Windows 便携压缩包（推荐新手，免装 Python）
-1. 前往本仓库右侧 **[Releases](https://github.com/qq836629074/AGY-Tavern/releases)** 下载最新版 `AGY-Tavern_v0.7.5_Windows.zip` 并解压到任意文件夹。
+1. 前往本仓库右侧 **[Releases](https://github.com/qq836629074/AGY-Tavern/releases)** 下载最新版 `AGY-Tavern_v0.8.3_Windows.zip` 并解压到任意文件夹。
 2. 双击 **`启动酒馆网页.bat`**（即使电脑未安装 Python，也会自动从国内镜像下载约 10.6 MB 绿色便携版 Python 3.12.8 并完成 SHA-256 校验，免安装零污染）；如需固定到桌面，可双击 **`生成桌面图标快捷方式.bat`** 一键创建带图标的 `AGY-Tavern` 桌面快捷方式。
 3. 浏览器自动打开 `http://127.0.0.1:8765`（也可直达 `http://127.0.0.1:8765/m` 进入极简阅读与穿书书架），按 30 秒新手引导在 **🔌 API 接入** 填入 API Key 或切换 **反重力 CLI 直连** 即可开玩！
 
@@ -221,7 +249,7 @@
 > 🛟 **启动打不开/超时排障**：请保持黑色控制台窗口不要关闭；如开启了 **UU 加速器 / 游戏加速器 / 全局代理**，请暂时关闭或将 `127.0.0.1` 加入直连白名单，并允许系统防火墙放行 Python。
 
 ### 方式二：Android 手机原生离线 APK / 局域网手机伴侣
-- **Android 独立客户端**：前往 **[Releases](https://github.com/qq836629074/AGY-Tavern/releases)** 直接下载 `AGY-Tavern_v0.7.5_Android.apk` 安装即玩（内置 Python 引擎，默认直达 `/m` 极简书架，随时切换完整工作台与全屏横屏 Galgame 模式；**永久固定签名**直接覆盖升级不丢存档，内置多线路并发探活热更新）。
+- **Android 独立客户端**：前往 **[Releases](https://github.com/qq836629074/AGY-Tavern/releases)** 直接下载 `AGY-Tavern_v0.8.3_Android.apk` 安装即玩（内置 Python 引擎，默认直达 `/m` 极简书架，随时切换完整工作台与全屏横屏 Galgame 模式；**永久固定签名**直接覆盖升级不丢存档，内置多线路并发探活热更新）。
 - **电脑端一键手机伴侣**：在电脑端网页控制台直接开启「📱 手机伴侣」（或双击 **`启动局域网手机版.bat`**），同一 Wi-Fi 下手机扫码或输入 6 位 PIN 口令即可同步畅玩与接力看书。
 
 ### 方式三：源码运行（需 Python 3.10+，零 `pip install`）

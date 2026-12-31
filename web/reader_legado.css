@@ -861,15 +861,15 @@ html.amoled-black .reader-scroll {
   50% { opacity: 0.65; }
 }
 
-/* Symmetric top & bottom padding between #readerPagerHead and #readerPagerFoot hairline dividers */
+/* Balanced top & bottom padding between #readerPagerHead and #readerPagerFoot hairline dividers */
 .reader-scroll.paged-mode {
-  padding-top: 10px;
-  padding-bottom: 10px;
+  padding-top: 8px;
+  padding-bottom: 4px;
 }
 @media (orientation: landscape) {
   .reader-scroll.paged-mode {
-    padding-top: 8px;
-    padding-bottom: 8px;
+    padding-top: 6px;
+    padding-bottom: 2px;
   }
 }
 

@@ -803,26 +803,38 @@ def delete_floor_cg(
     *,
     cg_id: str = "",
     filename: str = "",
+    session_id: str = "",
 ) -> dict[str, Any]:
     """Delete a saved 16:9 floor story CG record and remove its local image file."""
     want_id = str(cg_id or "").strip()
     want_fname = str(filename or "").strip()
+    want_sid = str(session_id or "").strip()
     if not want_id and not want_fname:
         return {"ok": False, "error": "请提供要删除的 CG id 或文件名"}
 
     removed: list[dict[str, Any]] = []
+    remaining_fnames: set[str] = set()
     with _CG_INDEX_LOCK:
         idx = _load_cg_index(store_or_root)
         kept: list[dict[str, Any]] = []
         for it in idx.get("items", []):
             if not isinstance(it, dict):
                 continue
+            item_sid = str(it.get("session_id") or "").strip()
+            if want_sid and item_sid != want_sid:
+                kept.append(it)
+                continue
             hit_id = bool(want_id and str(it.get("id") or "") == want_id)
             hit_fn = bool(want_fname and str(it.get("filename") or "") == want_fname)
-            if hit_id or hit_fn:
+            if want_id and want_fname:
+                matched = hit_id and hit_fn
+            else:
+                matched = hit_id or hit_fn
+            if matched:
                 removed.append(it)
             else:
                 kept.append(it)
+        remaining_fnames = {str(it.get("filename") or "").strip() for it in kept if it.get("filename")}
         if removed:
             idx["items"] = kept
             p = _cg_index_path(store_or_root)
@@ -832,9 +844,11 @@ def delete_floor_cg(
 
     deleted_files = 0
     fnames_to_unlink = {str(it.get("filename") or "").strip() for it in removed if it.get("filename")}
-    if want_fname:
+    if not removed and not want_sid and not want_id and want_fname and want_fname not in remaining_fnames:
         fnames_to_unlink.add(want_fname)
     for fn in fnames_to_unlink:
+        if fn in remaining_fnames:
+            continue
         target = resolve_cg_file(store_or_root, fn)
         if target is not None:
             try:
@@ -886,7 +900,11 @@ def save_floor_cg_bytes(
     """Save generated 16:9 story CG under `data/cg/` and record floor binding metadata."""
     ext = detect_ext_from_bytes(raw, fallback=".png")
     sid_clean = slugify(str(session_id or "global"))[:32] or "global"
-    floor_str = re.sub(r"[^0-9A-Za-z_-]+", "", str(floor if floor is not None else "0"))[:16] or "0"
+    try:
+        floor_int = max(0, int(floor)) if floor is not None and not isinstance(floor, bool) else 0
+    except (TypeError, ValueError):
+        floor_int = 0
+    floor_str = str(floor_int)
     short_hash = hashlib.sha1(f"{sid_clean}:{floor_str}:{seed}:{time.time_ns()}".encode("utf-8")).hexdigest()[:8]
     fname = f"cg_{sid_clean}_f{floor_str}_{short_hash}{ext}"
     cdir = cg_dir_for(store_or_root)
@@ -898,7 +916,7 @@ def save_floor_cg_bytes(
     record = {
         "id": f"{sid_clean}_f{floor_str}_{short_hash}",
         "session_id": str(session_id or ""),
-        "floor": floor,
+        "floor": floor_int,
         "filename": fname,
         "url": f"/api/ext/cg/{urllib.parse.quote(fname)}?v={ver}",
         "prompt": str(prompt or "")[:1200],
@@ -1211,11 +1229,16 @@ def start_floor_cg_job(
 
     full_prompt = ", ".join(p for p in (str(scene_prompt or "").strip().rstrip(",，"), CG_STYLE_SUFFIX) if p)
 
+    try:
+        norm_floor = max(0, int(floor)) if floor is not None and not isinstance(floor, bool) else 1
+    except (TypeError, ValueError):
+        norm_floor = 1
+
     job_record: dict[str, Any] = {
         "job_id": job_id,
         "kind": "floor_cg",
         "session_id": str(session_id or ""),
-        "floor": floor,
+        "floor": norm_floor,
         "prompt": str(scene_prompt or "").strip(),
         "seed": actual_seed,
         "width": int(width or 1280),
@@ -1256,7 +1279,7 @@ def start_floor_cg_job(
             cg_rec = save_floor_cg_bytes(
                 store_or_root,
                 session_id=str(session_id or ""),
-                floor=floor,
+                floor=norm_floor,
                 raw=res["bytes"],
                 prompt=str(scene_prompt or "").strip(),
                 seed=res["seed"],

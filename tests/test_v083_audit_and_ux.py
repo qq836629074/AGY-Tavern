@@ -147,8 +147,17 @@ class TestV083AuditAndUx(unittest.TestCase):
             self.assertEqual(len(store.get_session(sid)["key_facts"]), 0)
             p0, c0 = split_facts_by_tier([{"text": "星辰契约", "pinned": True, "importance": 5}], "星辰契约", max_pinned=0)
             self.assertEqual((p0, c0), ([], []))
-            qk, qq = quarantine_facts_for_timeline([{"text": "a", "floor": 1}], [], [], target_floor=2, max_total=0)
-            self.assertEqual((qk, qq), ([], []))
+            # Retention=0 on rewind/branch switch must NOT wipe existing facts or quarantine
+            qk, qq = quarantine_facts_for_timeline(
+                [{"text": "存量事实A", "floor": 1, "id": "f_a"}],
+                [{"text": "隔离区事实B", "floor": 5, "id": "f_b"}],
+                [],
+                target_floor=2,
+                max_total=0,
+            )
+            self.assertEqual(qk, [])
+            self.assertEqual({x["text"] for x in qq}, {"存量事实A", "隔离区事实B"})
+            self.assertEqual({x.get("id") for x in qq}, {"f_a", "f_b"})
 
             # 2) Retention=200, Inject=60 -> keeps 150 facts (>120) and injects 60 (>20)
             sess = store.get_session(sid)
@@ -328,7 +337,7 @@ class TestV083AuditAndUx(unittest.TestCase):
             rec = save_floor_cg_bytes(
                 store,
                 session_id=sid,
-                floor=1,
+                floor="3",
                 raw=png_1x1,
                 prompt="starlit tower interior, dramatic lighting",
                 seed=424242,
@@ -340,10 +349,21 @@ class TestV083AuditAndUx(unittest.TestCase):
             cgs = payload_after["active_session"]["floor_cgs"]
             self.assertEqual(len(cgs), 1)
             self.assertEqual(cgs[0]["id"], rec["id"])
-            self.assertEqual(cgs[0]["floor"], 1)
+            self.assertEqual(cgs[0]["floor"], 3)
+            self.assertIsInstance(cgs[0]["floor"], int)
             self.assertIn("/api/ext/cg/", cgs[0]["url"])
 
-            del_res = delete_floor_cg(store, cg_id=rec["id"])
+            # Cross-session delete must be rejected and leave file intact
+            bad_sid_res = delete_floor_cg(store, cg_id=rec["id"], filename=rec["filename"], session_id="other_session")
+            self.assertFalse(bad_sid_res["ok"])
+            self.assertEqual(len(list_floor_cgs(store, session_id=sid)), 1)
+
+            # Mismatched id + filename pair must NOT match (AND semantics, not OR)
+            mismatch_res = delete_floor_cg(store, cg_id=rec["id"], filename="wrong_other.png", session_id=sid)
+            self.assertFalse(mismatch_res["ok"])
+            self.assertEqual(len(list_floor_cgs(store, session_id=sid)), 1)
+
+            del_res = delete_floor_cg(store, cg_id=rec["id"], filename=rec["filename"], session_id=sid)
             self.assertTrue(del_res["ok"])
             self.assertEqual(del_res["deleted"], 1)
             self.assertEqual(list_floor_cgs(store, session_id=sid), [])
@@ -351,6 +371,72 @@ class TestV083AuditAndUx(unittest.TestCase):
             self.assertNotEqual(etag_after, etag_deleted)
             payload_deleted = web_ui.build_state_payload(store)
             self.assertEqual(payload_deleted["active_session"]["floor_cgs"], [])
+
+    def test_normalize_fact_invalid_fields_and_unified_inject_limit(self) -> None:
+        from core.direct_read import _collect_butterfly_effects
+        from core.memory import normalize_fact
+        from core.worldline import propose_worldline_diffs_llm
+
+        # Invalid importance / floor must not crash, and id must be preserved
+        nf1 = normalize_fact(
+            {"id": "fact_keep_1", "text": "星见答应同行", "importance": "high", "floor": None},
+            default_floor=7,
+        )
+        self.assertEqual(nf1["importance"], 4)
+        self.assertEqual(nf1["floor"], 7)
+        self.assertEqual(nf1["id"], "fact_keep_1")
+
+        nf2 = normalize_fact(
+            {"id": "fact_keep_2", "text": "夜空异变", "importance": None, "floor": "bad_floor"},
+            default_floor=3,
+        )
+        self.assertEqual(nf2["importance"], 4)
+        self.assertEqual(nf2["floor"], 3)
+        self.assertEqual(nf2["id"], "fact_keep_2")
+
+        with tempfile.TemporaryDirectory() as td:
+            store, sid = _make_temp_store(td)
+            # Batch update preserves fact id end-to-end
+            res = store.update_session_memory(
+                action="batch_update_facts",
+                facts_list=[{"id": "custom_id_99", "text": "誓约成立", "pinned": True, "importance": 5}],
+                session_id=sid,
+            )
+            self.assertEqual(res["key_facts"][0].get("id"), "custom_id_99")
+
+            # _collect_butterfly_effects honors key_facts_inject_limit (0, 3, >20)
+            sess = store.get_session(sid)
+            sess["key_facts"] = [{"text": f"蝴蝶事实_{i}", "floor": i} for i in range(30)]
+            sess["key_facts_inject_limit"] = 0
+            store.save_session(sess)
+            txt0 = _collect_butterfly_effects(store.get_session(sid), store=store)
+            self.assertNotIn("蝴蝶事实_", txt0)
+
+            sess["key_facts_inject_limit"] = 3
+            store.save_session(sess)
+            txt3 = _collect_butterfly_effects(store.get_session(sid), store=store)
+            self.assertIn("蝴蝶事实_29", txt3)
+            self.assertIn("蝴蝶事实_27", txt3)
+            self.assertNotIn("蝴蝶事实_26", txt3)
+
+            sess["key_facts_inject_limit"] = 25
+            store.save_session(sess)
+            txt25 = _collect_butterfly_effects(store.get_session(sid), store=store)
+            self.assertIn("蝴蝶事实_5", txt25)
+            self.assertNotIn("蝴蝶事实_4", txt25)
+
+            # propose_worldline_diffs_llm returns early when key_facts_inject_limit == 0
+            sess["key_facts_inject_limit"] = 0
+            store.save_session(sess)
+            diffs0, _ = propose_worldline_diffs_llm(
+                store,
+                {"api_key": "sk-test", "model": "mock"},
+                store.get_session(sid),
+                recent_facts=sess["key_facts"],
+                base_canon_entries=[{"uid": "u1", "content": "原著设定"}],
+                current_floor=10,
+            )
+            self.assertEqual(diffs0, [])
 
 
 if __name__ == "__main__":

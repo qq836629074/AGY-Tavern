@@ -211,8 +211,14 @@
     const hasSess = hasSessionsNow();
     const preset = QUICK_API_PRESETS[selectedPresetKey] || QUICK_API_PRESETS.zhipu_free;
 
+    const errActionBtns = quickApiStatus.kind === "err"
+      ? `<div class="ob-quick-actions" style="margin-top:8px;">
+          <button class="btn sm primary" type="button" onclick="obQuickSaveApi()" ${quickApiBusy ? "disabled" : ""}>🔄 重试连接</button>
+          <button class="btn sm" type="button" onclick="obJumpToTab('api')">🔧 前往完整 API 页面</button>
+        </div>`
+      : "";
     const statusHtml = quickApiStatus.text
-      ? `<div class="ob-callout ${quickApiStatus.kind === "ok" ? "ok" : (quickApiStatus.kind === "err" ? "warn" : "")}">${_esc(quickApiStatus.text)}</div>`
+      ? `<div class="ob-callout ${quickApiStatus.kind === "ok" ? "ok" : (quickApiStatus.kind === "err" ? "warn" : "")}"><div>${_esc(quickApiStatus.text)}</div>${errActionBtns}</div>`
       : "";
 
     const presetCardsHtml = `
@@ -881,6 +887,7 @@
       const diag = typeof window.diagnoseApiError === "function" ? window.diagnoseApiError(rawErr) : null;
       quickApiStatus = {
         kind: "err",
+        actionType: diag ? diag.actionType : "config",
         text: diag
           ? `❌ ${diag.title}：${diag.summary}`
           : `❌ 连接未通过：${rawErr}（请核对 Key 是否正确，或点「前往完整 API 页面」微调）`,

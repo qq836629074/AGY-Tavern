@@ -48,7 +48,7 @@
     if (/errno\s*110|timed?\s*out|超时|failed to fetch|networkerror|无法连接|aborted/i.test(raw)) {
       return "网络连接超时/断连（常见于海外接口未开代理或切后台断网；草稿已保留，可安全重试）";
     }
-    if (/json\s*解析|jsondecode|expecting\s*['",:]|unterminated string/i.test(raw)) {
+    if (/json\s*解析|jsondecode|expecting\s*(?:value|property\s+name|['",:])|unterminated string|invalid\s+json|failed\s+to\s+parse\s+json/i.test(raw)) {
       return "JSON 解析失败（输出疑似截断，建议调大 max_tokens 或切换非思考模型）";
     }
     return raw || "接口调用失败";

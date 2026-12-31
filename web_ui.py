@@ -2675,21 +2675,29 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                                     return
                             fresh_mem_cfg = store.get_memory_settings(fresh)
                             if st_out.get("ok"):
-                                if fresh_mem_cfg["auto_summary_on_act_end"] and new_sum and (ov.get("is_stale_recompute") or new_sum != ov["existing_summary"] or new_facts):
-                                    if ov.get("is_stale_recompute"):
-                                        fresh["memory_summary"] = new_sum
-                                    else:
-                                        cur_sum = str(fresh.get("memory_summary") or "").strip()
-                                        old_sum = str(ov["existing_summary"] or "").strip()
-                                        if cur_sum == old_sum or not cur_sum:
-                                            fresh["memory_summary"] = merge_summary_safely(old_sum, new_sum)
-                                        elif new_sum not in cur_sum:
-                                            fresh["memory_summary"] = merge_summary_safely(new_sum, cur_sum)
-                                    # Sync active head CoW snapshot so future World Tree rollbacks preserve the refreshed summary
-                                    cur_head_fresh = store.current_head(fresh)
-                                    if isinstance(cur_head_fresh, dict):
-                                        cur_head_fresh.pop("codex_ref", None)
-                                        cur_head_fresh["codex_snapshot"] = store._make_codex_snapshot(fresh)
+                                if fresh_mem_cfg["auto_summary_on_act_end"] and new_sum:
+                                    if ov.get("is_stale_recompute") or new_sum != ov["existing_summary"] or new_facts:
+                                        if ov.get("is_stale_recompute"):
+                                            fresh["memory_summary"] = new_sum
+                                        else:
+                                            cur_sum = str(fresh.get("memory_summary") or "").strip()
+                                            old_sum = str(ov["existing_summary"] or "").strip()
+                                            if cur_sum == old_sum or not cur_sum:
+                                                fresh["memory_summary"] = merge_summary_safely(old_sum, new_sum)
+                                            elif new_sum not in cur_sum:
+                                                fresh["memory_summary"] = merge_summary_safely(new_sum, cur_sum)
+                                        # Sync active head CoW snapshot so future World Tree rollbacks preserve the refreshed summary
+                                        cur_head_fresh = store.current_head(fresh)
+                                        if isinstance(cur_head_fresh, dict):
+                                            cur_head_fresh.pop("codex_ref", None)
+                                            cur_head_fresh["codex_snapshot"] = store._make_codex_snapshot(fresh)
+                                    fresh["last_auto_summary_floor"] = max(
+                                        int(fresh.get("last_auto_summary_floor", -1)), ov_floor
+                                    )
+                                    fresh["summary_stale"] = False
+                                    fail_map = fresh.get("auto_summary_failures")
+                                    if isinstance(fail_map, dict):
+                                        fail_map.pop(str(ov_floor), None)
                                 if new_facts and fresh_mem_cfg["auto_facts_on_act_end"]:
                                     kf = list(fresh.get("key_facts") or [])
                                     for ft in new_facts:
@@ -2704,13 +2712,6 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                                     fresh["key_facts"] = prune_key_facts(
                                         kf, max_total=int(fresh_mem_cfg["key_facts_retention_limit"])
                                     )
-                                fresh["last_auto_summary_floor"] = max(
-                                    int(fresh.get("last_auto_summary_floor", -1)), ov_floor
-                                )
-                                fresh["summary_stale"] = False
-                                fail_map = fresh.get("auto_summary_failures")
-                                if isinstance(fail_map, dict):
-                                    fail_map.pop(str(ov_floor), None)
                                 ov_usage = st_out.get("usage")
                                 if isinstance(ov_usage, dict) and ov_usage:
                                     store._record_role_usage_unlocked(
@@ -4489,10 +4490,15 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/ext/image/floor_cg":
                 raw_seed = body.get("seed")
                 seed_val = None if raw_seed in (None, "") else int(raw_seed)
+                raw_floor = body.get("floor", 1)
+                try:
+                    floor_val = max(0, int(raw_floor)) if raw_floor is not None and not isinstance(raw_floor, bool) else 1
+                except (TypeError, ValueError):
+                    floor_val = 1
                 res = start_floor_cg_job(
                     store,
                     session_id=str(body.get("session_id") or ""),
-                    floor=body.get("floor", 1),
+                    floor=floor_val,
                     scene_prompt=str(body.get("scene_prompt") or ""),
                     negative_prompt=str(body.get("negative_prompt") or ""),
                     width=int(body.get("width") or 1280),
@@ -4503,10 +4509,17 @@ class TavernRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/ext/image/floor_cg/delete":
+                req_sid = str(body.get("session_id") or "").strip()
+                if not req_sid:
+                    try:
+                        req_sid = str((store.get_config() or {}).get("active_session") or "").strip()
+                    except Exception:
+                        req_sid = ""
                 res = delete_floor_cg(
                     store,
                     cg_id=str(body.get("id") or body.get("cg_id") or ""),
                     filename=str(body.get("filename") or ""),
+                    session_id=req_sid,
                 )
                 _invalidate_live_cache()
                 self._send_json(res, status=200 if res.get("ok") else 404)

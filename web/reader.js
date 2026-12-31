@@ -229,8 +229,7 @@
       if (typeof bridge.setImmersiveStatusBar === "function") {
         const rv = $("readerView");
         const inReading = Boolean(rv && !rv.classList.contains("hidden"));
-        const menuOpen = Boolean(S.menuVisible || window.__agyOnlineMenuVisible);
-        bridge.setImmersiveStatusBar(Boolean(S.prefs.hideStatusBar && inReading && !menuOpen));
+        bridge.setImmersiveStatusBar(Boolean(S.prefs.hideStatusBar && inReading));
       }
     } catch (_) {}
   }

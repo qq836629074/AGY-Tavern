@@ -501,7 +501,7 @@ button, input, textarea { font-family: inherit; color: inherit; }
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: calc(7px + env(safe-area-inset-top, 0px)) calc(14px + env(safe-area-inset-right, 0px)) 7px calc(14px + env(safe-area-inset-left, 0px));
+  padding: calc(7px + var(--reader-safe-top, env(safe-area-inset-top, 0px))) calc(14px + env(safe-area-inset-right, 0px)) 7px calc(14px + env(safe-area-inset-left, 0px));
   background: var(--bg);
   border-bottom: 1px solid var(--border);
   font-size: 12.5px;
@@ -541,7 +541,7 @@ button, input, textarea { font-family: inherit; color: inherit; }
   top: 0;
   transform: translateY(-105%);
   border-bottom: 1px solid var(--border);
-  padding: calc(8px + env(safe-area-inset-top, 0px)) calc(12px + env(safe-area-inset-right, 0px)) 8px calc(12px + env(safe-area-inset-left, 0px));
+  padding: calc(8px + var(--reader-safe-top, env(safe-area-inset-top, 0px))) calc(12px + env(safe-area-inset-right, 0px)) 8px calc(12px + env(safe-area-inset-left, 0px));
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -551,7 +551,7 @@ button, input, textarea { font-family: inherit; color: inherit; }
   bottom: 0;
   transform: translateY(105%);
   border-top: 1px solid var(--border);
-  padding: 6px calc(12px + env(safe-area-inset-right, 0px)) calc(10px + env(safe-area-inset-bottom, 0px)) calc(12px + env(safe-area-inset-left, 0px));
+  padding: 6px calc(12px + env(safe-area-inset-right, 0px)) calc(8px + var(--reader-safe-bottom, env(safe-area-inset-bottom, 0px))) calc(12px + env(safe-area-inset-left, 0px));
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -676,11 +676,11 @@ button, input, textarea { font-family: inherit; color: inherit; }
   flex: 1;
   width: 100%;
   background: var(--bg);
-  padding: 12px calc(14px + env(safe-area-inset-right, 0px)) calc(92px + env(safe-area-inset-bottom, 0px)) calc(14px + env(safe-area-inset-left, 0px));
+  padding: 10px calc(14px + env(safe-area-inset-right, 0px)) calc(28px + var(--reader-safe-bottom, env(safe-area-inset-bottom, 0px))) calc(14px + env(safe-area-inset-left, 0px));
   overflow-x: clip;
 }
 .reader-scroll.theater-mode {
-  padding-bottom: calc(106px + var(--kb-offset, 0px) + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(106px + var(--kb-offset, 0px) + var(--reader-safe-bottom, env(safe-area-inset-bottom, 0px)));
   overflow-y: auto;
   overflow-x: clip;
 }
@@ -692,7 +692,7 @@ button, input, textarea { font-family: inherit; color: inherit; }
   transform: none;
 }
 .reader-scroll.theater-mode.dock-expanded {
-  padding-bottom: calc(196px + var(--kb-offset, 0px) + env(safe-area-inset-bottom, 0px));
+  padding-bottom: calc(196px + var(--kb-offset, 0px) + var(--reader-safe-bottom, env(safe-area-inset-bottom, 0px)));
 }
 .reader-article {
   width: 100%;
@@ -965,7 +965,7 @@ button, input, textarea { font-family: inherit; color: inherit; }
   min-height: 32px;
 }
 @media (min-width: 900px) and (hover: hover) {
-  .reader-scroll { padding: 18px 20px calc(92px + env(safe-area-inset-bottom, 0px)); }
+  .reader-scroll { padding: 16px 20px calc(36px + var(--reader-safe-bottom, env(safe-area-inset-bottom, 0px))); }
   .reader-article,
   .novel-footer-nav,
   .quick-choices,
@@ -1444,7 +1444,7 @@ button, input, textarea { font-family: inherit; color: inherit; }
   position: relative;
   flex: 1;
   min-height: 0;
-  padding: 10px 0;
+  padding: 8px 0 4px;
   overflow: hidden;
   touch-action: pan-y;
 }
@@ -1469,6 +1469,9 @@ button, input, textarea { font-family: inherit; color: inherit; }
   will-change: transform;
   transform: translate3d(0, 0, 0);
 }
+.reader-scroll.paged-mode .reader-article > :last-child {
+  margin-bottom: 0;
+}
 .reader-scroll.paged-mode.anim-slide .reader-article {
   transition: transform 0.24s cubic-bezier(0.22, 0.61, 0.36, 1);
 }
@@ -1477,94 +1480,6 @@ button, input, textarea { font-family: inherit; color: inherit; }
 }
 .reader-scroll.paged-mode.anim-cover .reader-article {
   transition: transform 0.22s cubic-bezier(0.2, 0.72, 0.28, 1);
-}
-/* Landscape / wide: Legado-style edge-to-edge full screen with tight top breathing room;
- * cutout avoidance is opt-in via :root.landscape-avoid-cutout. */
-@media (orientation: landscape) {
-  .status-strip {
-    padding: 6px 18px 6px 18px;
-  }
-  .float-top {
-    left: 0;
-    right: 0;
-    width: 100%;
-    padding: 8px 14px 8px 14px;
-  }
-  .float-bottom {
-    left: 0;
-    right: 0;
-    width: 100%;
-    padding: 6px 14px calc(8px + env(safe-area-inset-bottom, 0px)) 14px;
-  }
-  .more-popover {
-    top: 52px;
-    right: 14px;
-  }
-  .reader-scroll:not(.paged-mode):not(.theater-mode) {
-    padding-top: 10px;
-    padding-left: 20px;
-    padding-right: 20px;
-  }
-  .reader-scroll.paged-mode {
-    padding: 8px 0;
-  }
-  .reader-scroll.paged-mode .paged-viewport {
-    padding-left: var(--pager-pad-x, 16px);
-    padding-right: var(--pager-pad-x, 16px);
-  }
-  .pager-head {
-    padding: 5px 16px;
-  }
-  .pager-foot {
-    padding: 5px 16px calc(5px + env(safe-area-inset-bottom, 0px));
-  }
-
-  :root.landscape-avoid-cutout {
-    --cutout-l: max(env(safe-area-inset-left, 0px), var(--android-cutout-left, 0px));
-    --cutout-r: max(env(safe-area-inset-right, 0px), var(--android-cutout-right, 0px));
-  }
-  :root.landscape-avoid-cutout .status-strip {
-    padding-left: calc(18px + var(--cutout-l));
-    padding-right: calc(18px + var(--cutout-r));
-  }
-  :root.landscape-avoid-cutout .float-top {
-    padding-left: calc(14px + var(--cutout-l));
-    padding-right: calc(14px + var(--cutout-r));
-  }
-  :root.landscape-avoid-cutout .float-bottom {
-    padding-left: calc(14px + var(--cutout-l));
-    padding-right: calc(14px + var(--cutout-r));
-  }
-  :root.landscape-avoid-cutout .more-popover {
-    right: calc(14px + var(--cutout-r));
-  }
-  :root.landscape-avoid-cutout .reader-scroll:not(.paged-mode):not(.theater-mode) {
-    padding-left: calc(20px + var(--cutout-l));
-    padding-right: calc(20px + var(--cutout-r));
-  }
-  :root.landscape-avoid-cutout .reader-scroll.theater-mode {
-    padding-left: calc(16px + var(--cutout-l));
-    padding-right: calc(16px + var(--cutout-r));
-  }
-  :root.landscape-avoid-cutout .theater-dock,
-  :root.landscape-avoid-cutout .theater-dock.expanded {
-    padding-left: calc(12px + var(--cutout-l));
-    padding-right: calc(12px + var(--cutout-r));
-  }
-  :root.landscape-avoid-cutout .reader-scroll.paged-mode {
-    padding-left: var(--cutout-l);
-    padding-right: var(--cutout-r);
-  }
-  :root.landscape-avoid-cutout .pager-head,
-  :root.landscape-avoid-cutout .pager-foot {
-    padding-left: calc(16px + var(--cutout-l));
-    padding-right: calc(16px + var(--cutout-r));
-  }
-}
-@media (orientation: landscape) and (min-width: 600px) {
-  .reader-scroll:not(.paged-mode):not(.theater-mode) .reader-article {
-    max-width: 760px;
-  }
 }
 /* Landscape dual-page: subtle spine divider between left/right pages */
 .reader-view.pager-dual .reader-scroll.paged-mode .paged-viewport::after,
@@ -1624,7 +1539,7 @@ button, input, textarea { font-family: inherit; color: inherit; }
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: calc(6px + env(safe-area-inset-top, 0px)) 16px 6px;
+  padding: calc(5px + var(--reader-safe-top, env(safe-area-inset-top, 0px))) 16px 5px;
   background: var(--bg);
   border-bottom: 1px solid var(--border);
   font-size: 11.5px;
@@ -1652,7 +1567,7 @@ button, input, textarea { font-family: inherit; color: inherit; }
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 6px 16px calc(6px + env(safe-area-inset-bottom, 0px));
+  padding: 5px 16px calc(5px + var(--reader-safe-bottom, env(safe-area-inset-bottom, 0px)));
   background: var(--bg);
   border-top: 1px solid var(--border);
   font-size: 11.5px;
@@ -1670,6 +1585,97 @@ button, input, textarea { font-family: inherit; color: inherit; }
 .pager-foot-meta {
   flex-shrink: 0;
   font-variant-numeric: tabular-nums;
+}
+
+/* Landscape / wide: Legado-style edge-to-edge full screen with tight top/bottom breathing room;
+ * placed AFTER base .pager-head / .pager-foot so source order never overrides compact padding.
+ * cutout avoidance is opt-in via :root.landscape-avoid-cutout. */
+@media (orientation: landscape) {
+  .status-strip {
+    padding: 5px 18px 5px 18px;
+  }
+  .float-top {
+    left: 0;
+    right: 0;
+    width: 100%;
+    padding: 6px 14px 6px 14px;
+  }
+  .float-bottom {
+    left: 0;
+    right: 0;
+    width: 100%;
+    padding: 6px 14px calc(6px + var(--reader-safe-bottom, env(safe-area-inset-bottom, 0px))) 14px;
+  }
+  .more-popover {
+    top: 48px;
+    right: 14px;
+  }
+  .reader-scroll:not(.paged-mode):not(.theater-mode) {
+    padding-top: 8px;
+    padding-bottom: calc(20px + var(--reader-safe-bottom, env(safe-area-inset-bottom, 0px)));
+    padding-left: 20px;
+    padding-right: 20px;
+  }
+  .reader-scroll.paged-mode {
+    padding: 6px 0 2px;
+  }
+  .reader-scroll.paged-mode .paged-viewport {
+    padding-left: var(--pager-pad-x, 16px);
+    padding-right: var(--pager-pad-x, 16px);
+  }
+  .pager-head {
+    padding: 4px 16px;
+  }
+  .pager-foot {
+    padding: 4px 16px calc(4px + var(--reader-safe-bottom, env(safe-area-inset-bottom, 0px)));
+  }
+
+  :root.landscape-avoid-cutout {
+    --cutout-l: max(env(safe-area-inset-left, 0px), var(--android-cutout-left, 0px));
+    --cutout-r: max(env(safe-area-inset-right, 0px), var(--android-cutout-right, 0px));
+  }
+  :root.landscape-avoid-cutout .status-strip {
+    padding-left: calc(18px + var(--cutout-l));
+    padding-right: calc(18px + var(--cutout-r));
+  }
+  :root.landscape-avoid-cutout .float-top {
+    padding-left: calc(14px + var(--cutout-l));
+    padding-right: calc(14px + var(--cutout-r));
+  }
+  :root.landscape-avoid-cutout .float-bottom {
+    padding-left: calc(14px + var(--cutout-l));
+    padding-right: calc(14px + var(--cutout-r));
+  }
+  :root.landscape-avoid-cutout .more-popover {
+    right: calc(14px + var(--cutout-r));
+  }
+  :root.landscape-avoid-cutout .reader-scroll:not(.paged-mode):not(.theater-mode) {
+    padding-left: calc(20px + var(--cutout-l));
+    padding-right: calc(20px + var(--cutout-r));
+  }
+  :root.landscape-avoid-cutout .reader-scroll.theater-mode {
+    padding-left: calc(16px + var(--cutout-l));
+    padding-right: calc(16px + var(--cutout-r));
+  }
+  :root.landscape-avoid-cutout .theater-dock,
+  :root.landscape-avoid-cutout .theater-dock.expanded {
+    padding-left: calc(12px + var(--cutout-l));
+    padding-right: calc(12px + var(--cutout-r));
+  }
+  :root.landscape-avoid-cutout .reader-scroll.paged-mode {
+    padding-left: var(--cutout-l);
+    padding-right: var(--cutout-r);
+  }
+  :root.landscape-avoid-cutout .pager-head,
+  :root.landscape-avoid-cutout .pager-foot {
+    padding-left: calc(16px + var(--cutout-l));
+    padding-right: calc(16px + var(--cutout-r));
+  }
+}
+@media (orientation: landscape) and (min-width: 600px) {
+  .reader-scroll:not(.paged-mode):not(.theater-mode) .reader-article {
+    max-width: 760px;
+  }
 }
 
 /* ── Floating TTS Mini Control Bar & Reading Highlight ───────────────────── */

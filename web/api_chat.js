@@ -79,7 +79,7 @@ function diagnoseApiError(errMsg) {
       actionType: "retry",
     };
   }
-  if (/json\s*解析|jsondecode|expecting\s*['",:]|unterminated string|json.*截断/i.test(raw)) {
+  if (/json\s*解析|jsondecode|expecting\s*(?:value|property\s+name|['",:])|unterminated string|invalid\s+json|failed\s+to\s+parse\s+json|json.*截断/i.test(raw)) {
     return {
       code: "json",
       title: "JSON 解析失败（输出疑似截断）",

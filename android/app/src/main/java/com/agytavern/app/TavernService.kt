@@ -7,11 +7,13 @@ import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.content.res.AssetManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import com.chaquo.python.Python
 import com.chaquo.python.android.AndroidPlatform
 import java.io.File
@@ -41,8 +43,18 @@ class TavernService : Service() {
     override fun onCreate() {
         super.onCreate()
         instance = this
-        createNotificationChannel()
-        startForeground(NOTIF_ID, buildNotification("正在启动 AGY-Tavern 本地酒馆引擎..."))
+        try {
+            createNotificationChannel()
+            val notif = buildNotification("正在启动 AGY-Tavern 本地酒馆引擎...")
+            val fgType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+            } else {
+                0
+            }
+            ServiceCompat.startForeground(this, NOTIF_ID, notif, fgType)
+        } catch (t: Throwable) {
+            t.printStackTrace()
+        }
     }
 
     @JvmName("setGenerationActive")
@@ -141,8 +153,11 @@ class TavernService : Service() {
                     mod.callAttr("register_android_generation_service", this)
                 } catch (_: Throwable) {
                 }
-                val nm = getSystemService(NotificationManager::class.java)
-                nm.notify(NOTIF_ID, buildNotification("AGY-Tavern 运行中 · 127.0.0.1:$port"))
+                try {
+                    val nm = getSystemService(NotificationManager::class.java)
+                    nm?.notify(NOTIF_ID, buildNotification("AGY-Tavern 运行中 · 127.0.0.1:$port"))
+                } catch (_: Throwable) {
+                }
             } catch (e: Throwable) {
                 e.printStackTrace()
                 lastError = "${e.javaClass.simpleName}: ${e.message ?: "unknown error"}"

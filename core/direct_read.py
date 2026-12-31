@@ -1696,13 +1696,24 @@ def _build_default_book_anchor(scenario: dict[str, Any], session: dict[str, Any]
     return "\n".join(parts)[:500]
 
 
-def _collect_butterfly_effects(session: dict[str, Any]) -> str:
+def _collect_butterfly_effects(session: dict[str, Any], store: Any = None) -> str:
     """Summarize established player facts, character status/relationship changes, and summary."""
     lines: list[str] = []
     mem = session.get("memory") if isinstance(session.get("memory"), dict) else {}
     summary = str(session.get("memory_summary") or mem.get("summary") or "").strip()
     if summary:
         lines.append(f"- 剧情摘要：{summary[:500]}")
+    inject_limit = 20
+    if store is not None and hasattr(store, "get_memory_settings"):
+        try:
+            inject_limit = max(0, int(store.get_memory_settings(session).get("key_facts_inject_limit", 20)))
+        except Exception:
+            inject_limit = 20
+    elif isinstance(session, dict) and session.get("key_facts_inject_limit") is not None:
+        try:
+            inject_limit = max(0, int(session["key_facts_inject_limit"]))
+        except (TypeError, ValueError):
+            inject_limit = 20
     raw_facts = session.get("key_facts")
     if not isinstance(raw_facts, list) or not raw_facts:
         raw_facts = mem.get("facts") or []
@@ -1714,9 +1725,9 @@ def _collect_butterfly_effects(session: dict[str, Any]) -> str:
             ft = str(item or "").strip()
         if ft:
             facts.append(ft)
-    if facts:
+    if facts and inject_limit > 0:
         lines.append("- 已发生关键事实（必须严格遵守）：")
-        for f in facts[-20:]:
+        for f in facts[-inject_limit:]:
             lines.append(f"  * {f}")
     entities = session.get("entities") if isinstance(session.get("entities"), dict) else {}
     rel_lines: list[str] = []
@@ -2979,7 +2990,7 @@ def micro_distill_act(
     lore_index_txt = "\n".join(lore_index_lines[:60]) if lore_index_lines else "（暂无已有世界书词条）"
 
     # Collect player butterfly effects
-    butterfly_txt = _collect_butterfly_effects(session)
+    butterfly_txt = _collect_butterfly_effects(session, store=store)
 
     # Resolve active API profile
     api_mgr = LLMApiManager(store)

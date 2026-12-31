@@ -1212,8 +1212,22 @@ def propose_worldline_diffs_llm(
             f"- uid={uid} | 标题={title} | 关键词={','.join(keys)} | 设定={excerpt}"
         )
 
+    inject_limit = 20
+    if store is not None and hasattr(store, "get_memory_settings"):
+        try:
+            inject_limit = max(0, int(store.get_memory_settings(session).get("key_facts_inject_limit", 20)))
+        except Exception:
+            inject_limit = 20
+    elif isinstance(session, dict) and session.get("key_facts_inject_limit") is not None:
+        try:
+            inject_limit = max(0, int(session["key_facts_inject_limit"]))
+        except (TypeError, ValueError):
+            inject_limit = 20
+    if inject_limit <= 0:
+        return [], usage_out
+
     fact_lines: list[str] = []
-    for raw_f in recent_facts[-24:]:
+    for raw_f in recent_facts[-inject_limit:]:
         if isinstance(raw_f, dict):
             txt = str(raw_f.get("text") or "").strip()
             fl = _safe_int(raw_f.get("floor"), 0)

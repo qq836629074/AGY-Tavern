@@ -1769,6 +1769,7 @@ async function jumpTreeNode(nid) {
 }
 
 async function forkTreeNode(nid, floor) {
+  if (_guardStreamingSwitch()) return;
   const name = prompt(`从世界树节点 F${floor} 分叉出一条新世界线，请命名：`, `worldline_f${floor}`);
   if (!name) return;
   await api("/api/session/fork_node", { name, node_id: nid });
@@ -3501,8 +3502,8 @@ async function saveMemoryDistillSettingsCard(btnEl = null) {
   const autoOpening = Boolean(document.getElementById("cfgAutoOpeningAct")?.checked);
   const retentionRaw = document.getElementById("cfgFactsRetentionLimit")?.value ?? "120";
   const injectRaw = document.getElementById("cfgFactsInjectLimit")?.value ?? "20";
-  const retentionLimit = parseInt(String(retentionRaw).trim(), 10);
-  const injectLimit = parseInt(String(injectRaw).trim(), 10);
+  const retentionStr = String(retentionRaw).trim();
+  const injectStr = String(injectRaw).trim();
   const pfEnabled = Boolean(document.getElementById("cfgPfEnabled")?.checked);
   const pfAutoEnter = Boolean(document.getElementById("cfgPfAutoEnter")?.checked);
   const pfLookahead = parseInt(document.getElementById("cfgPfLookahead")?.value || "1", 10);
@@ -3510,8 +3511,12 @@ async function saveMemoryDistillSettingsCard(btnEl = null) {
   const pfCooldown = parseInt(document.getElementById("cfgPfCooldown")?.value || "30", 10);
 
   if (!Number.isFinite(keepRecent) || keepRecent < 1 || keepRecent > 10) return toast("保留末尾楼数需在 1～10 之间");
-  if (!Number.isFinite(retentionLimit) || retentionLimit < 0) return toast("关键事实保留上限需为 ≥ 0 的整数");
-  if (!Number.isFinite(injectLimit) || injectLimit < 0) return toast("每轮固定注入上限需为 ≥ 0 的整数");
+  if (!/^\d+$/.test(retentionStr)) return toast("关键事实保留上限需为 ≥ 0 的整数（不可含小数或字母）");
+  if (!/^\d+$/.test(injectStr)) return toast("每轮固定注入上限需为 ≥ 0 的整数（不可含小数或字母）");
+  const retentionLimit = Number(retentionStr);
+  const injectLimit = Number(injectStr);
+  if (!Number.isSafeInteger(retentionLimit) || retentionLimit < 0) return toast("关键事实保留上限需为 ≥ 0 的整数");
+  if (!Number.isSafeInteger(injectLimit) || injectLimit < 0) return toast("每轮固定注入上限需为 ≥ 0 的整数");
   if (!Number.isFinite(pfLookahead) || pfLookahead < 1 || pfLookahead > 3) return toast("提前预蒸幕数需在 1～3 之间");
   if (!Number.isFinite(pfInitial) || pfInitial < 1 || pfInitial > 5) return toast("首蒸幕数需在 1～5 之间");
   if (!Number.isFinite(pfCooldown) || pfCooldown < 10 || pfCooldown > 300) return toast("限流冷却秒数需在 10～300 之间");
@@ -4012,6 +4017,7 @@ async function deleteFloorCg(cgId, filename, opts = {}) {
     const res = await api("/api/ext/image/floor_cg/delete", {
       id: String(cgId || ""),
       filename: String(filename || ""),
+      session_id: (DATA && DATA.active_session && DATA.active_session.id) ? String(DATA.active_session.id) : "",
     });
     if (res && res.ok) {
       if (opts && opts.closeLightbox) closeFloorCgLightbox();
@@ -5015,6 +5021,7 @@ function toggleFactBatchMode(forceOpen) {
   const items = (Array.isArray(sess.key_facts) ? sess.key_facts : []).map(f => {
     if (typeof f === "string") return { text: f, pinned: false, importance: 4, aliases: [], floor: 0, node_id: "" };
     return {
+      ...(f.id !== undefined && f.id !== null && String(f.id).trim() ? { id: String(f.id).trim() } : {}),
       text: String(f.text || ""),
       pinned: Boolean(f.pinned),
       importance: Math.max(1, Math.min(5, Number(f.importance ?? 4) || 4)),
@@ -5083,7 +5090,12 @@ function factBatchDeleteOne(idx) {
   const fb = window._FACT_BATCH;
   if (!fb) return;
   fb.items.splice(idx, 1);
-  fb.selected.clear();
+  const nextSelected = new Set();
+  fb.selected.forEach(i => {
+    if (i < idx) nextSelected.add(i);
+    else if (i > idx) nextSelected.add(i - 1);
+  });
+  fb.selected = nextSelected;
   renderInspector();
 }
 
@@ -5103,6 +5115,7 @@ async function saveFactBatchChanges(btnEl) {
   try {
     const cleaned = fb.items
       .map(it => ({
+        ...(it.id !== undefined && it.id !== null && String(it.id).trim() ? { id: String(it.id).trim() } : {}),
         text: String(it.text || "").trim(),
         pinned: Boolean(it.pinned),
         importance: Math.max(1, Math.min(5, Number(it.importance ?? 4) || 4)),

@@ -4865,7 +4865,7 @@ class TavernStore:
 
             sess = self.get_session(session_id=session_id)
             mem_cfg_wl = self.get_memory_settings(sess)
-            wl_fact_cap = max(24, int(mem_cfg_wl["key_facts_inject_limit"])) if int(mem_cfg_wl["key_facts_retention_limit"]) > 0 else 0
+            wl_fact_cap = int(mem_cfg_wl["key_facts_inject_limit"]) if int(mem_cfg_wl["key_facts_retention_limit"]) > 0 else 0
             recent_facts = list(sess.get("key_facts") or [])[-wl_fact_cap:] if wl_fact_cap > 0 else []
             base_entries: list[dict[str, Any]] = []
             seen_bids: set[str] = set()

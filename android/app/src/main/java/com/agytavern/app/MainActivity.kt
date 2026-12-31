@@ -1,5 +1,6 @@
 package com.agytavern.app
 
+import android.Manifest
 import android.animation.AnimatorSet
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
@@ -8,6 +9,7 @@ import android.app.Activity
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Rect
@@ -122,7 +124,7 @@ class MainActivity : AppCompatActivity() {
             if (!::webView.isInitialized) return@post
             try {
                 webView.evaluateJavascript(
-                    "(function(){var s=document.documentElement&&document.documentElement.style;if(!s)return;s.setProperty('--android-cutout-left','${l}px');s.setProperty('--android-cutout-right','${r}px');s.setProperty('--android-safe-top','${t}px');})();",
+                    "(function(){var s=document.documentElement&&document.documentElement.style;if(!s)return;s.setProperty('--android-cutout-left','${l}px');s.setProperty('--android-cutout-right','${r}px');s.setProperty('--android-safe-top','${t}px');s.setProperty('--reader-safe-top','0px');s.setProperty('--reader-safe-bottom','0px');})();",
                     null
                 )
             } catch (_: Exception) {
@@ -417,6 +419,28 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        // Graceful silent degradation when user denies POST_NOTIFICATIONS.
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        try {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (granted) return
+            val prefs = companionPrefs()
+            if (prefs.getBoolean("asked_post_notifications", false)) return
+            prefs.edit().putBoolean("asked_post_notifications", true).apply()
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } catch (_: Throwable) {
+        }
+    }
+
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -703,6 +727,7 @@ class MainActivity : AppCompatActivity() {
             }
         })
 
+        requestNotificationPermissionIfNeeded()
         startTavernServiceAndLoad()
     }
 

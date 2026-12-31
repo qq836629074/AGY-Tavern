@@ -55,35 +55,49 @@ def tokenize(text: str) -> list[str]:
     return tokens
 
 
+def _safe_int(val: Any, default: int) -> int:
+    try:
+        if isinstance(val, bool):
+            return default
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
 def normalize_fact(raw: Any, default_floor: int = 0, default_node_id: str = "") -> dict[str, Any]:
-    """Normalize legacy string facts or structured fact dicts with importance/pin/aliases/node_id."""
+    """Normalize legacy string facts or structured fact dicts with importance/pin/aliases/node_id/id."""
+    safe_default_floor = _safe_int(default_floor, 0)
     if isinstance(raw, str):
         return {
             "text": raw.strip(),
             "importance": 4,
             "pinned": False,
             "aliases": [],
-            "floor": default_floor,
+            "floor": safe_default_floor,
             "node_id": default_node_id,
         }
     if isinstance(raw, dict):
         aliases = raw.get("aliases") or []
         if isinstance(aliases, str):
             aliases = [a.strip() for a in aliases.split(",") if a.strip()]
-        return {
+        out: dict[str, Any] = {
             "text": str(raw.get("text") or "").strip(),
-            "importance": max(1, min(5, int(raw.get("importance", 4)))),
+            "importance": max(1, min(5, _safe_int(raw.get("importance", 4), 4))),
             "pinned": bool(raw.get("pinned", False)),
             "aliases": [str(a).strip() for a in aliases if str(a).strip()],
-            "floor": int(raw.get("floor", default_floor)),
+            "floor": _safe_int(raw.get("floor", safe_default_floor), safe_default_floor),
             "node_id": str(raw.get("node_id") or default_node_id or "").strip(),
         }
+        raw_id = raw.get("id")
+        if raw_id is not None and str(raw_id).strip():
+            out["id"] = str(raw_id).strip()
+        return out
     return {
         "text": "",
         "importance": 3,
         "pinned": False,
         "aliases": [],
-        "floor": default_floor,
+        "floor": safe_default_floor,
         "node_id": default_node_id,
     }
 
@@ -104,6 +118,8 @@ def prune_key_facts_with_evicted(
             ex["importance"] = max(ex["importance"], f["importance"])
             ex["pinned"] = ex["pinned"] or f["pinned"]
             ex["aliases"] = list(dict.fromkeys(ex["aliases"] + f["aliases"]))
+            if not ex.get("id") and f.get("id"):
+                ex["id"] = f["id"]
             if not ex.get("node_id") and f.get("node_id"):
                 ex["node_id"] = f["node_id"]
             if f["floor"] > ex["floor"]:
@@ -271,9 +287,13 @@ def quarantine_facts_for_timeline(
     Facts originating from future floors or non-ancestor branches are moved to quarantine
     (never permanently lost, so switching back to that branch restores them cleanly).
     """
-    cap = max(0, int(max_total))
+    cap = max(0, _safe_int(max_total, 120))
     if cap <= 0:
-        return [], []
+        merged_raw = list(active_facts or []) + list(quarantined_facts or [])
+        if not merged_raw:
+            return [], []
+        preserved = prune_key_facts(merged_raw, max_total=max(240, len(merged_raw)))
+        return [], preserved
     valid_node_ids = {str(n.get("id") or "") for n in (active_chain or []) if n.get("id")}
     combined_cap = max(240, cap * 2)
     combined = prune_key_facts(list(active_facts or []) + list(quarantined_facts or []), max_total=combined_cap)
@@ -281,7 +301,7 @@ def quarantine_facts_for_timeline(
     quarantined: list[dict[str, Any]] = []
     for f in combined:
         nid = str(f.get("node_id") or "").strip()
-        fl = int(f.get("floor", 0))
+        fl = _safe_int(f.get("floor", 0), 0)
         if fl > target_floor:
             quarantined.append(f)
         elif nid and valid_node_ids and nid not in valid_node_ids:
