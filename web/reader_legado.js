@@ -16,6 +16,7 @@
     searchBooks: [],
     searchMeta: null,
     searchGroup: "",
+    searchExactOnly: false,
     searching: false,
     searchRunToken: 0,
     searchPaused: false,
@@ -80,6 +81,67 @@
 
   function normTitleKey(s) {
     return String(s || "").trim().toLowerCase().replace(/[\s\u3000《》<>「」『』【】\[\]()（）:：·\-—_]+/g, "");
+  }
+
+  function cleanAuthorDisplay(s) {
+    return String(s || "")
+      .trim()
+      .replace(/^(?:作者|著者|文|by)\s*[:：/／\-]?\s*/i, "")
+      .replace(/\s*(?:编著|原著|作品|著|撰)$/, "")
+      .trim();
+  }
+
+  function normAuthorKey(s) {
+    return normTitleKey(cleanAuthorDisplay(s));
+  }
+
+  function extractUrlHost(u) {
+    const raw = String(u || "").trim().split("#")[0].trim();
+    if (!raw) return "";
+    try {
+      const parsed = new URL(/^https?:\/\//i.test(raw) ? raw : ("https://" + raw));
+      return String(parsed.hostname || "").toLowerCase();
+    } catch (_) {
+      return raw.toLowerCase();
+    }
+  }
+
+  function diversifyCandidateSources(list) {
+    // Keep index 0 (user's chosen primary source) first; sort & round-robin the rest by distinct host
+    // so 4 mirrors of a broken site don't exhaust retries before other working hosts are tried.
+    if (!Array.isArray(list) || list.length <= 2) return list;
+    const first = list[0];
+    const rest = list.slice(1).sort((a, b) => {
+      const wDiff = Number(b.source_weight || 0) - Number(a.source_weight || 0);
+      if (wDiff !== 0) return wDiff;
+      const lDiff = (b.latest_chapter ? 1 : 0) - (a.latest_chapter ? 1 : 0);
+      return lDiff;
+    });
+    const buckets = new Map();
+    rest.forEach((s) => {
+      const host = String(s.source_host || extractUrlHost(s.book_url) || extractUrlHost(s.source_url) || "_").toLowerCase();
+      if (!buckets.has(host)) buckets.set(host, []);
+      buckets.get(host).push(s);
+    });
+    const out = [first];
+    const firstHost = String(first.source_host || extractUrlHost(first.book_url) || extractUrlHost(first.source_url) || "").toLowerCase();
+    const hostKeys = Array.from(buckets.keys()).sort((a, b) => {
+      if (a === firstHost && b !== firstHost) return 1;
+      if (b === firstHost && a !== firstHost) return -1;
+      return 0;
+    });
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const hk of hostKeys) {
+        const arr = buckets.get(hk);
+        if (arr && arr.length) {
+          out.push(arr.shift());
+          progressed = true;
+        }
+      }
+    }
+    return out;
   }
 
   function scoreSearchBookRelevance(book, keyword) {
@@ -352,6 +414,8 @@
       health_note: String(x.health_note || "").trim(),
       weight: Number(x.weight || 0),
       updated_at: Number(x.updated_at || 0),
+      login_url: String(x.login_url || "").trim(),
+      has_login_url: Boolean(x.has_login_url),
     };
   }
 
@@ -838,31 +902,68 @@
     );
   }
 
-  async function openSourceCookieSheet(src) {
+  async function openSourceCookieSheet(src, opts) {
+    const options = opts || {};
     let existing = "";
+    let resolvedLoginUrl = String(src.login_url || "").trim();
+    let hasExplicitLogin = Boolean(src.has_login_url);
+    let sourceUserAgent = "";
     try {
       const res = await apiGet("/api/legado/sources/cookie?source_url=" + encodeURIComponent(src.source_url));
       existing = String(res.cookie || "");
+      if (res.login_url) resolvedLoginUrl = String(res.login_url).trim();
+      if (res.has_explicit_login_url !== undefined) hasExplicitLogin = Boolean(res.has_explicit_login_url);
+      if (res.user_agent) sourceUserAgent = String(res.user_agent).trim();
     } catch (_) {}
+    if (!resolvedLoginUrl) {
+      const cleaned = String(src.source_url || "").split("#")[0].trim();
+      if (/^https?:\/\//i.test(cleaned)) resolvedLoginUrl = cleaned;
+      else if (cleaned && cleaned.includes(".") && !cleaned.includes(" ")) resolvedLoginUrl = "https://" + cleaned;
+    }
+    const canNativeLogin = Boolean(
+      window.AgyAndroid && typeof window.AgyAndroid.openSourceLoginWebView === "function"
+    );
+
     openSheet("🍪 配置书源 Cookie", (body) => {
       const ta = h("textarea", {
         cls: "legado-textarea",
+        id: "legadoCookieTextarea",
         placeholder: "粘贴从浏览器复制的 Cookie 字符串（如 sessionid=xxx; token=yyy）…",
         value: existing,
       });
+
+      const persistCookie = async (cookieVal, targetUrlOverride, closeAfter) => {
+        const cleanVal = String(cookieVal || "").trim();
+        await apiPost("/api/legado/sources/cookie", {
+          source_url: src.source_url,
+          target_url: String(targetUrlOverride || src.source_url).trim() || src.source_url,
+          cookie: cleanVal,
+        });
+        if (cleanVal) {
+          const pairs = cleanVal.split(";").map((x) => x.trim()).filter((x) => x.includes("=")).length;
+          showToast("✅ Cookie 已保存并自动注入该书源（" + (pairs ? (pairs + " 项") : "生效中") + "）", 3000);
+        } else {
+          showToast("已清除该书源 Cookie");
+        }
+        if (typeof options.onSaved === "function") {
+          options.onSaved(cleanVal);
+          return;
+        }
+        if (closeAfter) {
+          if (options.fromReaderSheet) closeSheet();
+          else openSourcesSheet("list");
+        }
+      };
+
       const saveBtn = h("button", {
         cls: "btn-primary",
         type: "button",
+        id: "legadoCookieSaveBtn",
         on: {
           click: async () => {
             saveBtn.disabled = true;
             try {
-              await apiPost("/api/legado/sources/cookie", {
-                source_url: src.source_url,
-                cookie: ta.value.trim(),
-              });
-              showToast(ta.value.trim() ? "Cookie 已保存并自动注入该书源请求" : "已清除该书源 Cookie");
-              openSourcesSheet("list");
+              await persistCookie(ta.value.trim(), src.source_url, true);
             } catch (err) {
               saveBtn.disabled = false;
               showToast("保存 Cookie 失败：" + err.message, 3200);
@@ -888,17 +989,95 @@
       const backBtn = h("button", {
         cls: "btn-outline",
         type: "button",
-        on: { click: () => openSourcesSheet("list") },
-      }, "← 返回书源列表");
-      body.append(
+        on: {
+          click: () => {
+            if (options.fromReaderSheet) closeSheet();
+            else openSourcesSheet("list");
+          },
+        },
+      }, options.fromReaderSheet ? "关闭" : "← 返回书源列表");
+
+      let nativeLoginBlock = null;
+      if (canNativeLogin) {
+        const loginUrlInput = h("input", {
+          cls: "field-input",
+          type: "url",
+          id: "legadoNativeLoginUrlInput",
+          value: resolvedLoginUrl,
+          placeholder: "输入登录页或书源主页 URL（https://…）",
+        });
+        const nativeLoginBtn = h("button", {
+          cls: "btn-primary",
+          type: "button",
+          id: "legadoNativeLoginBtn",
+          on: {
+            click: () => {
+              const target = String(loginUrlInput.value || "").trim();
+              if (!/^https?:\/\//i.test(target)) {
+                showToast("请先填写有效的 http:// 或 https:// 登录网址", 3000);
+                return;
+              }
+              nativeLoginBtn.disabled = true;
+              nativeLoginBtn.textContent = "⏳ 等待登录返回…";
+              window.__agyNativeLoginCookieResult = async (res) => {
+                nativeLoginBtn.disabled = false;
+                nativeLoginBtn.textContent = "🌐 去登录并自动提取";
+                if (!res || res.cancelled) return;
+                if (!res.ok) {
+                  showToast("登录提取失败：" + String(res.error || "未知错误"), 3400);
+                  return;
+                }
+                const extracted = String(res.cookie || "").trim();
+                if (!extracted) {
+                  showToast("未检测到 Cookie，请确认已在页面完成登录或验证后再点「提取并返回」", 3800);
+                  return;
+                }
+                ta.value = extracted;
+                try {
+                  await persistCookie(extracted, res.url || target, false);
+                } catch (err) {
+                  showToast("已抓取 Cookie 到文本框，但自动保存失败：" + err.message, 3600);
+                }
+              };
+              const launched = window.AgyAndroid.openSourceLoginWebView(
+                target,
+                String(src.source_url || ""),
+                String(src.source_name || "书源登录"),
+                sourceUserAgent
+              );
+              if (!launched) {
+                nativeLoginBtn.disabled = false;
+                nativeLoginBtn.textContent = "🌐 去登录并自动提取";
+                showToast("无法打开内置登录浏览器，请检查网址格式", 3200);
+              }
+            },
+          },
+        }, "🌐 去登录并自动提取");
+        nativeLoginBlock = h("div", { cls: "legado-login-box" },
+          h("div", { cls: "legado-login-box-title" }, hasExplicitLogin ? "📱 Android 一键登录过盾（已识别书源登录页）" : "📱 Android 内置浏览器登录 / 过人机验证"),
+          h("div", { cls: "entity-sub" }, "点击下方按钮将弹出内置浏览器；登完账号或过完验证后，点右上角「✓ 提取并返回」即可自动抓下 Cookie 并保存。"),
+          loginUrlInput,
+          h("div", { cls: "legado-row-inline" }, nativeLoginBtn)
+        );
+      }
+
+      body.append(...[
         h("div", { cls: "entity-item" },
-          h("div", { cls: "entity-head" }, h("span", null, src.source_name), h("span", { cls: "legado-badge " + src.health_level }, healthLabel(src.health_level))),
+          h("div", { cls: "entity-head" },
+            h("span", null, src.source_name || src.source_url),
+            src.health_level ? h("span", { cls: "legado-badge " + src.health_level }, healthLabel(src.health_level)) : null
+          ),
           h("div", { cls: "entity-sub" }, src.source_url)
         ),
-        h("div", { cls: "entity-sub" }, "提示：仅保存于本机 SQLite，且按书源域名严格隔离，不与其他书源串用。"),
+        nativeLoginBlock,
+        h("div", { cls: "entity-sub" },
+          canNativeLogin
+            ? "也可在下方手动查看/微调 Cookie（仅保存于本机 SQLite，按书源严格隔离）："
+            : "提示：Windows 网页端受浏览器同源策略限制，请从浏览器开发者工具复制 Cookie 粘贴到下方（Android 客户端支持内置浏览器一键登录自动提取）；仅存本机且按书源隔离。"
+        ),
         ta,
         h("div", { cls: "legado-row-inline" }, saveBtn, clearBtn, backBtn)
-      );
+      ].filter(Boolean));
     });
   }
 
@@ -1228,10 +1407,10 @@
               }, src.enabled ? "✓ 已启用" : "○ 已禁用");
 
               const cookieBtn = h("button", {
-                cls: "legado-btn-sm" + ((src.health_note || "").includes("Cookie") ? " primary" : ""),
+                cls: "legado-btn-sm" + ((src.has_login_url || (src.health_note || "").includes("Cookie")) ? " primary" : ""),
                 type: "button",
                 on: { click: () => openSourceCookieSheet(src) },
-              }, "🍪 Cookie");
+              }, src.has_login_url ? "🌐 登录/Cookie" : "🍪 Cookie");
 
               const debugBtn = h("button", {
                 cls: "legado-btn-sm",
@@ -1676,9 +1855,10 @@
     const kind = String(bookMeta.kind || "").trim();
     const intro = String(bookMeta.intro || "").trim();
 
-    // Deduplicate candidate sources while preserving user-selected source first
+    // Deduplicate candidate sources while preserving user-selected source first,
+    // then diversify remaining candidates across distinct domains so mirror duplicates don't waste retries.
     const seen = new Set();
-    const candidates = [];
+    const rawCandidates = [];
     (Array.isArray(candidateSources) ? candidateSources : []).forEach((s) => {
       if (!s) return;
       const su = String(s.source_url || s.origin || "").trim();
@@ -1687,16 +1867,20 @@
       const key = su + "::" + bu;
       if (seen.has(key)) return;
       seen.add(key);
-      candidates.push({
+      rawCandidates.push({
         source_url: su,
         source_name: String(s.source_name || s.originName || s.origin_name || su).trim(),
         book_url: bu,
         toc_url: String(s.toc_url || s.tocUrl || "").trim(),
         cover_url: String(s.cover_url || s.coverUrl || bookMeta.cover_url || bookMeta.coverUrl || "").trim(),
         kind: String(s.kind || bookMeta.kind || "").trim(),
+        latest_chapter: String(s.latest_chapter || s.lastChapter || s.latestChapter || "").trim(),
+        source_weight: Number(s.source_weight || 0),
+        source_host: String(s.source_host || extractUrlHost(bu) || extractUrlHost(su)).toLowerCase(),
         rawIdx: s.rawIdx,
       });
     });
+    const candidates = diversifyCandidateSources(rawCandidates);
 
     if (!candidates.length) {
       showToast("缺少可用书源信息，无法在线阅读", 3000);
@@ -1710,7 +1894,7 @@
       return true;
     }
 
-    const maxTry = Math.min(candidates.length, 6);
+    const maxTry = Math.min(candidates.length, 8);
     const triedErrors = [];
 
     for (let i = 0; i < maxTry; i++) {
@@ -1729,7 +1913,7 @@
             includeToc: true,
             refresh: false,
             prefetch: true,
-            timeoutMs: 11000,
+            timeoutMs: 18000,
           });
           if (ch && ch.ok !== false && String(ch.content || "").trim()) {
             if (typeof options.onSourcePicked === "function") options.onSourcePicked(cand);
@@ -1760,12 +1944,13 @@
           fetch_toc: true,
           temp_online: true,
           fast_start: true,
-        }, { timeoutMs: 11000 });
+        }, { timeoutMs: 18000 });
         const saved = normBook(addRes.book || cand);
         tempBookId = saved.book_id || "";
         const tocCount = Number(addRes.toc_count || saved.total_chapters || 0);
         if (!tempBookId || tocCount <= 0) {
-          triedErrors.push(cand.source_name + "：未解析到章节目录");
+          const tocReason = String(addRes.toc_error || "").trim();
+          triedErrors.push(cand.source_name + "：" + (tocReason ? ("目录获取失败（" + tocReason + "）") : "未解析到章节目录"));
           if (tempBookId && addRes.temp_online !== false) {
             await apiPost("/api/reader/shelf/delete", { book_id: tempBookId }, { timeoutMs: 6000 }).catch(() => {});
           }
@@ -1775,10 +1960,10 @@
           includeToc: true,
           refresh: false,
           prefetch: true,
-          timeoutMs: 11000,
+          timeoutMs: 18000,
         });
         if (!ch || ch.ok === false || !String(ch.content || "").trim()) {
-          triedErrors.push(cand.source_name + "：首章正文为空");
+          triedErrors.push(cand.source_name + "：首章正文为空（可能需要登录/过盾或书源规则失效）");
           clearBookMemCache(tempBookId);
           if (addRes.temp_online !== false) {
             await apiPost("/api/reader/shelf/delete", { book_id: tempBookId }).catch(() => {});
@@ -1806,9 +1991,10 @@
     // All candidate sources failed — bookshelf stays completely clean!
     showToast("当前候选书源均不可用，未加入书架", 3400);
     openSheet("⚠️ 暂无法直接在线阅读 · " + name, (body) => {
+      const primaryCand = candidates[0];
       body.append(
         h("div", { cls: "legado-callout warn" }, "已自动尝试 " + maxTry + " 个候选书源，均未能成功拉取目录或首章正文（放心，本书未加入你的书架）。"),
-        h("div", { cls: "entity-sub", style: { marginTop: "8px", whiteSpace: "pre-line" } }, triedErrors.slice(0, 6).join("\n")),
+        h("div", { cls: "entity-sub", style: { marginTop: "8px", whiteSpace: "pre-line" } }, triedErrors.slice(0, 8).join("\n")),
         h("div", { cls: "legado-row-inline", style: { marginTop: "12px", flexWrap: "wrap", gap: "8px" } },
           h("button", {
             cls: "legado-btn-sm primary",
@@ -1842,6 +2028,22 @@
               },
             },
           }, "🔄 搜索其他可用书源在线阅读"),
+          primaryCand ? h("button", {
+            cls: "legado-btn-sm",
+            type: "button",
+            on: {
+              click: () => openSourceCookieSheet(
+                { source_url: primaryCand.source_url, source_name: primaryCand.source_name },
+                {
+                  fromReaderSheet: true,
+                  onSaved: () => {
+                    closeSheet();
+                    startOnlineReadWithFallback(bookMeta, candidates, opts);
+                  },
+                }
+              ),
+            },
+          }, "🌐 登录 / 配 Cookie 重试") : null,
           h("button", { cls: "legado-btn-sm", type: "button", on: { click: () => closeSheet() } }, "关闭")
         )
       );
@@ -1993,20 +2195,49 @@
       const body = $("sheetBody");
       if (body) {
         clearEl(body);
+        const backups = Array.isArray(item.sources)
+          ? item.sources.filter((s) => s && (String(s.source_url || "") !== su || String(s.book_url || "") !== bu))
+          : [];
+        const nextBackup = backups[0] || null;
         body.append(
           h("div", { cls: "legado-source-note" }, "拉取书籍详情失败：" + err.message),
-          h("button", {
-            cls: "btn-primary",
-            type: "button",
-            on: {
-              click: async () => {
-                try {
-                  await addBookToShelf({ ...item, source_url: su, source_name: sourceName || item.source_name || su }, { fetchToc: false });
-                  closeSheet();
-                } catch (e2) { showToast("加入失败：" + e2.message, 3200); }
+          h("div", { cls: "legado-row-inline", style: { marginTop: "10px", flexWrap: "wrap", gap: "8px" } },
+            nextBackup ? h("button", {
+              cls: "btn-primary",
+              type: "button",
+              on: {
+                click: () => openBookDetailSheet({
+                  ...item,
+                  book_url: nextBackup.book_url,
+                  source_url: nextBackup.source_url,
+                  source_name: nextBackup.source_name,
+                  sources: backups,
+                }, nextBackup.source_url, nextBackup.source_name),
               },
-            },
-          }, "仍直接加入书架")
+            }, "🔄 换备用源预览（" + (nextBackup.source_name || "备用源") + "）") : null,
+            h("button", {
+              cls: "btn-outline",
+              type: "button",
+              on: {
+                click: () => openSourceCookieSheet(
+                  { source_url: su, source_name: sourceName || item.source_name || su },
+                  { fromReaderSheet: true, onSaved: () => openBookDetailSheet(item, su, sourceName) }
+                ),
+              },
+            }, "🌐 登录 / 配 Cookie"),
+            h("button", {
+              cls: "btn-outline",
+              type: "button",
+              on: {
+                click: async () => {
+                  try {
+                    await addBookToShelf({ ...item, source_url: su, source_name: sourceName || item.source_name || su }, { fetchToc: false });
+                    closeSheet();
+                  } catch (e2) { showToast("加入失败：" + e2.message, 3200); }
+                },
+              },
+            }, "仍直接加入书架")
+          )
         );
       }
     }
@@ -2022,8 +2253,9 @@
       cover_url: book.cover_url || book.coverUrl || "",
     };
     const name = String(book.name || book.title || "未命名").trim();
-    const author = String(book.author || "").trim();
+    const author = cleanAuthorDisplay(book.author || "") || String(book.author || "").trim();
     const intro = String(book.intro || "").trim();
+    const isExactMatch = Boolean(L.searchKeyword && normTitleKey(name) === normTitleKey(L.searchKeyword));
     const coverWrap = h("div", { cls: "legado-book-cover" });
     const covUrl = proxyCoverUrl(selectedSrc.cover_url || book.cover_url || book.coverUrl, selectedSrc.source_url);
     if (covUrl) {
@@ -2132,7 +2364,10 @@
       h("div", { cls: "legado-book-info" },
         h("div", { cls: "legado-book-title-row" },
           h("div", { cls: "legado-book-title", title: name }, name),
-          isAggregated ? h("span", { cls: "legado-badge accent" }, book.sources.length + " 源") : (selectedSrc.source_name ? h("span", { cls: "legado-badge" }, selectedSrc.source_name) : null)
+          h("div", { cls: "legado-row-inline", style: { flexShrink: "0" } },
+            isExactMatch ? h("span", { cls: "legado-badge exact" }, "🎯 完全匹配") : null,
+            isAggregated ? h("span", { cls: "legado-badge accent" }, book.sources.length + " 源") : (selectedSrc.source_name ? h("span", { cls: "legado-badge" }, selectedSrc.source_name) : null)
+          )
         ),
         h("div", { cls: "legado-book-meta" },
           author ? h("span", null, author) : null,
@@ -2156,10 +2391,10 @@
     L.discoverMode = "search";
     L.searching = true;
     L.searchPaused = false;
-    if (!append) { L.searchBooks = []; L.searchMeta = null; }
+    if (!append) { L.searchBooks = []; L.searchMeta = null; L.searchExactOnly = false; }
     const byKey = new Map();
     L.searchBooks.forEach((b) => {
-      const k = normTitleKey(b.name) + "::" + normTitleKey(b.author);
+      const k = normTitleKey(b.name) + "::" + normAuthorKey(b.author);
       byKey.set(k, b);
     });
     let offset = append && L.searchMeta ? Number(L.searchMeta.next_offset || 0) : 0;
@@ -2184,7 +2419,9 @@
     const mergeBatchBooks = (batch) => {
       if (!Array.isArray(batch) || !batch.length) return false;
       batch.forEach((b) => {
-        const k = normTitleKey(b.name) + "::" + normTitleKey(b.author);
+        const cleanAuth = cleanAuthorDisplay(b.author || "") || String(b.author || "").trim();
+        b.author = cleanAuth;
+        const k = normTitleKey(b.name) + "::" + normAuthorKey(cleanAuth);
         const existing = byKey.get(k);
         if (!existing) {
           byKey.set(k, b);
@@ -2197,9 +2434,11 @@
           const seenPair = new Set(existSources.map((s) => (s.source_url || "") + "::" + (s.book_url || "")));
           const newSources = Array.isArray(b.sources) ? b.sources : [];
           newSources.forEach((s) => {
+            if (!s || !s.book_url) return;
             const pair = (s.source_url || "") + "::" + (s.book_url || "");
             if (!seenPair.has(pair)) { seenPair.add(pair); existSources.push(s); }
           });
+          existSources.sort((a, c) => (Number(c.source_weight || 0) - Number(a.source_weight || 0)) || ((c.latest_chapter ? 1 : 0) - (a.latest_chapter ? 1 : 0)));
           existing.sources = existSources;
           existing.source_count = Math.max(Number(existing.source_count || 1), existSources.length);
         }
@@ -2209,6 +2448,7 @@
     };
     renderDiscoverPane();
     try {
+      const isAndroidClient = Boolean(window.AgyAndroid);
       while (runToken === L.searchRunToken && L.discoverActive && !L.searchPaused) {
         const isFirstBatch = offset === 0;
         const payload = {
@@ -2216,9 +2456,9 @@
           aggregate: true,
           page: 1,
           source_offset: offset,
-          max_sources: isFirstBatch ? 40 : 100,
-          max_workers: isFirstBatch ? 28 : 32,
-          per_source_timeout: isFirstBatch ? 3.5 : 4.0,
+          max_sources: isFirstBatch ? 40 : (isAndroidClient ? 80 : 100),
+          max_workers: isAndroidClient ? 18 : (isFirstBatch ? 28 : 32),
+          per_source_timeout: isFirstBatch ? 3.8 : 4.2,
         };
         if (L.searchGroup) payload.group = L.searchGroup;
         const ac = new AbortController();
@@ -2471,8 +2711,27 @@
         ));
         return;
       }
+      const exactMatches = L.searchKeyword
+        ? L.searchBooks.filter((b) => normTitleKey(b.name) === normTitleKey(L.searchKeyword))
+        : [];
+      const shownBooks = (L.searchExactOnly && exactMatches.length) ? exactMatches : L.searchBooks;
+      if (exactMatches.length && L.searchBooks.length > exactMatches.length) {
+        pane.append(h("div", { cls: "legado-row-inline", style: { marginBottom: "8px" } },
+          h("button", {
+            cls: "legado-cat-pill" + (!L.searchExactOnly ? " active" : ""),
+            type: "button",
+            on: { click: () => { L.searchExactOnly = false; renderDiscoverPane(); } },
+          }, "全部结果 (" + L.searchBooks.length + ")"),
+          h("button", {
+            cls: "legado-cat-pill" + (L.searchExactOnly ? " active" : ""),
+            type: "button",
+            id: "legadoExactOnlyBtn",
+            on: { click: () => { L.searchExactOnly = true; renderDiscoverPane(); } },
+          }, "🎯 仅看完全匹配 (" + exactMatches.length + ")")
+        ));
+      }
       const list = h("div", { cls: "legado-book-list", id: "legadoSearchResults" });
-      L.searchBooks.forEach((b) => list.append(renderResultBookCard(b)));
+      shownBooks.forEach((b) => list.append(renderResultBookCard(b)));
       pane.append(list);
       if (meta && meta.has_more && !L.searching) {
         pane.append(h("div", { cls: "legado-pager-bar" },
@@ -3319,7 +3578,8 @@
       const stopBtn = h("button", { cls: "legado-btn-sm danger hidden", type: "button" }, "⏹ 停止扫描");
       const list = h("div", { cls: "legado-source-list", id: "legadoSwitchList" });
       let swToken = 0;
-      const authorKey = normTitleKey(bk.author || "");
+      let swAbort = null;
+      const authorKey = normAuthorKey(bk.author || "");
 
       const isSheetAlive = () => Boolean(document.body.contains(list) && !$("sheetBackdrop").classList.contains("hidden"));
 
@@ -3336,8 +3596,8 @@
         seenKeys.add(dedupKey);
 
         const isSame = su === bk.origin && bu === bk.book_url;
-        const candAuthor = String(cand.author || "").trim();
-        const sameAuthor = Boolean(authorKey && candAuthor && normTitleKey(candAuthor) === authorKey);
+        const candAuthor = cleanAuthorDisplay(cand.author || "") || String(cand.author || "").trim();
+        const sameAuthor = Boolean(authorKey && candAuthor && normAuthorKey(candAuthor) === authorKey);
 
         const swBtn = h("button", {
           cls: "legado-btn-sm " + (isSame ? "ok" : "primary"),
@@ -3346,6 +3606,7 @@
           on: {
             click: async () => {
               swToken++;
+              if (swAbort) { try { swAbort.abort(); } catch (_) {} swAbort = null; }
               stopBtn.classList.add("hidden");
               swBtn.disabled = true;
               swBtn.textContent = "切换中…";
@@ -3393,7 +3654,6 @@
         return true;
       };
 
-      let swAbort = null;
       const runSearch = async () => {
         if (swAbort) { try { swAbort.abort(); } catch (_) {} swAbort = null; }
         const myToken = ++swToken;
@@ -3420,8 +3680,8 @@
               aggregate: false,
               page: 1,
               source_offset: offset,
-              max_sources: 120,
-              max_workers: 32,
+              max_sources: window.AgyAndroid ? 80 : 120,
+              max_workers: window.AgyAndroid ? 18 : 32,
               per_source_timeout: 4.0,
             }, (ev) => {
               if (myToken !== swToken || !isSheetAlive()) return;

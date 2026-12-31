@@ -28,9 +28,33 @@ except ImportError:  # pragma: no cover - allow standalone import in isolated te
 _FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 _FAKE_IP6_NET = ipaddress.ip_network("fc00::/7")
 _MAX_REDIRECTS = 5
-_DEFAULT_MAX_CONCURRENCY = 16 if (os.environ.get("ANDROID_ARGUMENT") or os.environ.get("CHAQUOPY")) else 48
+
+
+def _is_android_env() -> bool:
+    return bool(
+        os.environ.get("ANDROID_ARGUMENT")
+        or os.environ.get("CHAQUOPY")
+        or os.environ.get("AGY_TAVERN_ANDROID")
+        or "/data/user/" in os.environ.get("AGY_TAVERN_DATA_ROOT", "")
+        or "/data/data/" in os.environ.get("AGY_TAVERN_DATA_ROOT", "")
+    )
+
+
+_DEFAULT_MAX_CONCURRENCY = 24 if _is_android_env() else 48
 _GLOBAL_SEMAPHORE = threading.BoundedSemaphore(_DEFAULT_MAX_CONCURRENCY)
+_SEARCH_SEMAPHORE_LOCK = threading.Lock()
+_SEARCH_SEMAPHORE_OBJ: threading.BoundedSemaphore | None = None
 _IMAGE_SEMAPHORE = threading.BoundedSemaphore(8)
+
+
+def _get_search_semaphore() -> threading.BoundedSemaphore:
+    global _SEARCH_SEMAPHORE_OBJ
+    if _SEARCH_SEMAPHORE_OBJ is None:
+        with _SEARCH_SEMAPHORE_LOCK:
+            if _SEARCH_SEMAPHORE_OBJ is None:
+                cap = 18 if _is_android_env() else 36
+                _SEARCH_SEMAPHORE_OBJ = threading.BoundedSemaphore(cap)
+    return _SEARCH_SEMAPHORE_OBJ
 _RELAXED_SSL_LOCK = threading.Lock()
 _RELAXED_SSL_HOSTS: set[str] = set()
 
@@ -194,8 +218,40 @@ class SourceCookieJar:
 
     @staticmethod
     def _extract_domain(url: str) -> str:
-        parsed = urllib.parse.urlsplit(url)
+        raw = str(url or "").strip()
+        if not raw:
+            return ""
+        # Strip Legado comment fragments like https://example.com##note or #pb1101
+        raw = raw.split("#", 1)[0].strip()
+        if not raw:
+            return ""
+        if "://" not in raw and "." in raw and "/" not in raw.split("?", 1)[0]:
+            raw = "https://" + raw
+        elif "://" not in raw and "." in raw.split("/", 1)[0] and " " not in raw.split("/", 1)[0]:
+            raw = "https://" + raw
+        parsed = urllib.parse.urlsplit(raw)
         return (parsed.hostname or "").lower()
+
+    @staticmethod
+    def _registrable_root(domain: str) -> str:
+        parts = [p for p in (domain or "").lower().strip(".").split(".") if p]
+        if len(parts) <= 2:
+            return ".".join(parts)
+        multi_tlds = {
+            "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
+            "co.uk", "org.uk", "co.jp", "ne.jp", "com.hk", "com.tw", "org.tw",
+        }
+        tail2 = ".".join(parts[-2:])
+        if tail2 in multi_tlds and len(parts) >= 3:
+            return ".".join(parts[-3:])
+        return tail2
+
+    @classmethod
+    def from_db_snapshot(cls, db: ReaderDB | None) -> "SourceCookieJar":
+        """Load all persisted cookies once into a read-only in-memory jar (zero DB locks in worker threads)."""
+        jar = cls(db=db, source_url="")
+        jar._db = None
+        return jar
 
     def _load_from_db(self) -> None:
         if self._db is None:
@@ -248,7 +304,14 @@ class SourceCookieJar:
         except Exception:
             return
 
-    def set_cookies_from_headers(self, url: str, headers: Any, *, source_url: str | None = None) -> None:
+    def set_cookies_from_headers(
+        self,
+        url: str,
+        headers: Any,
+        *,
+        source_url: str | None = None,
+        persist: bool = True,
+    ) -> None:
         src = self._source_url if source_url is None else source_url
         domain = self._extract_domain(url)
         if not domain or headers is None:
@@ -278,10 +341,17 @@ class SourceCookieJar:
                     continue
                 bucket[name] = val.strip()
                 changed = True
-            if changed:
+            if changed and persist:
                 self._persist_domain(src, domain)
 
-    def set_cookie_string(self, url: str, cookie_str: str, *, source_url: str | None = None) -> None:
+    def set_cookie_string(
+        self,
+        url: str,
+        cookie_str: str,
+        *,
+        source_url: str | None = None,
+        persist: bool = True,
+    ) -> None:
         src = self._source_url if source_url is None else source_url
         domain = self._extract_domain(url)
         if not domain:
@@ -299,38 +369,71 @@ class SourceCookieJar:
                 if name.lower() in {"path", "domain", "expires", "max-age", "samesite", "secure", "httponly"}:
                     continue
                 bucket[name] = val.strip()
-            self._persist_domain(src, domain)
+            if persist:
+                self._persist_domain(src, domain)
 
     def remove_cookie(self, url: str, *, source_url: str | None = None) -> None:
         src = self._source_url if source_url is None else source_url
         domain = self._extract_domain(url)
-        if not domain:
-            return
         with self._lock:
-            self._store.pop((src, domain), None)
+            if domain:
+                self._store.pop((src, domain), None)
+            if src:
+                for key in list(self._store.keys()):
+                    if key[0] == src:
+                        self._store.pop(key, None)
             if self._db is not None:
                 try:
                     now_ms = int(time.time() * 1000)
-                    db_domain_key = f"{src.lower()}|{domain}" if src else domain
                     with self._db.transaction() as conn:
-                        conn.execute(
-                            "UPDATE source_cookies SET deleted_at = ?, updated_at = ? "
-                            "WHERE domain IN (?, ?) AND source_url = ?",
-                            (now_ms, now_ms, db_domain_key, domain, src),
-                        )
+                        if src:
+                            conn.execute(
+                                "UPDATE source_cookies SET deleted_at = ?, updated_at = ? "
+                                "WHERE source_url = ? AND deleted_at IS NULL",
+                                (now_ms, now_ms, src),
+                            )
+                        elif domain:
+                            conn.execute(
+                                "UPDATE source_cookies SET deleted_at = ?, updated_at = ? "
+                                "WHERE domain = ? AND source_url = '' AND deleted_at IS NULL",
+                                (now_ms, now_ms, domain),
+                            )
                 except Exception:
                     pass
 
     def get_cookie_header(self, url: str, *, source_url: str | None = None) -> str:
         src = self._source_url if source_url is None else source_url
         domain = self._extract_domain(url)
-        if not domain:
+        if not domain and not src:
             return ""
         with self._lock:
-            bucket = self._store.get((src, domain), {})
-            if not bucket:
+            merged: dict[str, str] = {}
+            if domain:
+                # 1) Same-source parent/sibling domain cookies (e.g. login.site.com -> www.site.com)
+                if src:
+                    target_root = self._registrable_root(domain)
+                    src_entries = [(d, b) for (s, d), b in self._store.items() if s == src and b]
+                    for stored_dom, b in src_entries:
+                        if stored_dom == domain:
+                            continue
+                        if (
+                            domain.endswith("." + stored_dom)
+                            or stored_dom.endswith("." + domain)
+                            or (target_root and self._registrable_root(stored_dom) == target_root)
+                        ):
+                            merged.update(b)
+                # 2) Exact (src, domain) takes highest precedence
+                exact = self._store.get((src, domain), {})
+                if exact:
+                    merged.update(exact)
+            elif src:
+                # Fallback when url has no valid hostname (e.g. custom source ID)
+                for (s, _d), b in self._store.items():
+                    if s == src and b:
+                        merged.update(b)
+            if not merged:
                 return ""
-            return "; ".join(f"{k}={v}" for k, v in bucket.items())
+            return "; ".join(f"{k}={v}" for k, v in merged.items())
 
     def export_dict(self) -> dict[str, dict[str, str]]:
         with self._lock:
@@ -629,19 +732,30 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         source_url: str,
         allow_fake_ip: bool = False,
         max_redirects: int = _MAX_REDIRECTS,
+        persist_cookies: bool = True,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         super().__init__()
         self._cookie_jar = cookie_jar
         self._source_url = source_url
         self._allow_fake_ip = allow_fake_ip
         self._max_redirects = max_redirects
+        self._persist_cookies = persist_cookies
+        self._cancel_event = cancel_event
         self._redirect_count = 0
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            raise NetworkFetchError("Request cancelled")
         self._redirect_count += 1
         if self._redirect_count > self._max_redirects:
             raise NetworkFetchError(f"Exceeded maximum redirects ({self._max_redirects})")
-        self._cookie_jar.set_cookies_from_headers(req.full_url, headers, source_url=self._source_url)
+        self._cookie_jar.set_cookies_from_headers(
+            req.full_url,
+            headers,
+            source_url=self._source_url,
+            persist=self._persist_cookies,
+        )
         validated = validate_public_url(newurl, allow_fake_ip=self._allow_fake_ip)
         new_req = super().redirect_request(req, fp, code, msg, headers, validated)
         if new_req is not None:
@@ -839,23 +953,40 @@ def fetch_url(
     webview_bridge: Any = None,
     concurrent_rate: str | None = None,
     allow_fake_ip: bool = True,
+    is_search: bool = False,
+    cookie_jar: SourceCookieJar | None = None,
+    cancel_event: threading.Event | None = None,
+    skip_challenge_webview: bool = False,
 ) -> FetchResult:
     """Safely fetch a URL with SSRF validation, isolated CookieJar, rate limiting, and decoding."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise NetworkFetchError("Request cancelled")
     req_obj = analyzed if isinstance(analyzed, AnalyzeUrl) else AnalyzeUrl(analyzed)
     target_url = validate_public_url(req_obj.url, allow_fake_ip=allow_fake_ip)
-    jar = SourceCookieJar(db=db, source_url=source_url)
+    jar = cookie_jar if cookie_jar is not None else SourceCookieJar(db=db, source_url=source_url)
+    persist_cookies = not is_search
 
-    _RATE_LIMITER.acquire(source_url, concurrent_rate)
+    if not is_search:
+        _RATE_LIMITER.acquire(source_url, concurrent_rate)
+    elif concurrent_rate:
+        # Avoid blocking bulk search threads for long rate-limit sleeps
+        max_calls, win_sec = _RATE_LIMITER.parse_rate(concurrent_rate)
+        if max_calls > 0 and 0.0 < win_sec <= 1.5:
+            _RATE_LIMITER.acquire(source_url, concurrent_rate)
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise NetworkFetchError("Request cancelled")
 
     if req_obj.use_webview and webview_bridge is not None:
         try:
+            wv_timeout = min(timeout, 6.0) if is_search else min(timeout, 30.0)
             wv_res = webview_bridge.fetch(
                 target_url,
                 headers=req_obj.headers,
                 web_js=req_obj.web_js,
                 source_regex=req_obj.source_regex,
-                timeout_sec=min(timeout, 30.0),
-                cookie_jar=jar,
+                timeout_sec=wv_timeout,
+                cookie_jar=jar if persist_cookies else None,
                 source_url=source_url,
                 allow_fake_ip=allow_fake_ip,
             )
@@ -898,6 +1029,8 @@ def fetch_url(
         cookie_jar=jar,
         source_url=source_url,
         allow_fake_ip=allow_fake_ip,
+        persist_cookies=persist_cookies,
+        cancel_event=cancel_event,
     )
 
     def _is_retryable_exc(exc: Exception) -> bool:
@@ -926,10 +1059,14 @@ def fetch_url(
         low = (body_text or "")[:4096].lower()
         return any(sig in low for sig in ("cloudflare", "cf-browser-verification", "just a moment", "ddos-guard", "verify you are human", "__cf_chl"))
 
-    acquired = _GLOBAL_SEMAPHORE.acquire(timeout=max(1.0, float(timeout)))
+    # Separate concurrency lanes so bulk multi-source search NEVER starves interactive book opening / reading!
+    sem = _get_search_semaphore() if is_search else _GLOBAL_SEMAPHORE
+    deadline = time.monotonic() + (max(1.5, float(timeout)) if is_search else max(4.0, float(timeout) * 2.5))
+    sem_wait = max(0.5, min(float(timeout), deadline - time.monotonic()))
+    acquired = sem.acquire(timeout=sem_wait)
     if not acquired:
         raise NetworkFetchError(f"Concurrency semaphore timed out fetching '{target_url}'")
-    max_attempts = 2 if req_obj.method == "GET" else 1
+    max_attempts = 0 if is_search else (2 if req_obj.method == "GET" else 1)
     host_key = (parsed_target.hostname or "").lower()
     with _RELAXED_SSL_LOCK:
         relaxed_ssl = host_key in _RELAXED_SSL_HOSTS
@@ -938,6 +1075,12 @@ def fetch_url(
         last_exc: Exception | None = None
         attempt = 0
         while attempt <= max_attempts:
+            if cancel_event is not None and cancel_event.is_set():
+                raise NetworkFetchError("Request cancelled")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.15:
+                raise NetworkFetchError(f"Request timed out fetching '{target_url}'")
+            req_timeout = min(float(timeout), max(0.8, remaining))
             request = urllib.request.Request(
                 target_url,
                 data=req_obj.body_bytes if req_obj.method != "GET" else None,
@@ -952,12 +1095,17 @@ def fetch_url(
             else:
                 opener = urllib.request.build_opener(redirect_handler)
             try:
-                with opener.open(request, timeout=timeout) as resp:
+                with opener.open(request, timeout=req_timeout) as resp:
                     final_url = resp.geturl() or target_url
                     status = getattr(resp, "status", resp.getcode())
                     resp_headers = dict(resp.headers.items())
                     resp_cookies = _extract_response_cookies(resp.headers)
-                    jar.set_cookies_from_headers(final_url, resp.headers, source_url=source_url)
+                    jar.set_cookies_from_headers(
+                        final_url,
+                        resp.headers,
+                        source_url=source_url,
+                        persist=persist_cookies,
+                    )
                     raw_bytes = _read_bounded_stream(
                         resp,
                         content_encoding=resp.headers.get("Content-Encoding", ""),
@@ -986,7 +1134,12 @@ def fetch_url(
                 resp_headers = dict(exc.headers.items()) if exc.headers else {}
                 resp_cookies = _extract_response_cookies(exc.headers) if exc.headers else {}
                 if exc.headers:
-                    jar.set_cookies_from_headers(final_url, exc.headers, source_url=source_url)
+                    jar.set_cookies_from_headers(
+                        final_url,
+                        exc.headers,
+                        source_url=source_url,
+                        persist=persist_cookies,
+                    )
                 raw_bytes = exc.read(min(max_bytes, 256 * 1024)) if hasattr(exc, "read") else b""
                 enc_hdr = (resp_headers.get("Content-Encoding") or resp_headers.get("content-encoding") or "").lower()
                 if raw_bytes:
@@ -996,7 +1149,12 @@ def fetch_url(
                         max_decompressed_bytes=min(max_decompressed_bytes, 2 * 1024 * 1024),
                     )
                 text, encoding = _decode_bytes(raw_bytes, resp_headers, req_obj.charset)
-                if webview_bridge is not None and _looks_like_challenge(code, text):
+                if (
+                    webview_bridge is not None
+                    and not is_search
+                    and not skip_challenge_webview
+                    and _looks_like_challenge(code, text)
+                ):
                     try:
                         wv_res = webview_bridge.fetch(
                             final_url,
@@ -1004,7 +1162,7 @@ def fetch_url(
                             web_js=req_obj.web_js,
                             source_regex=req_obj.source_regex,
                             timeout_sec=min(timeout, 20.0),
-                            cookie_jar=jar,
+                            cookie_jar=jar if persist_cookies else None,
                             source_url=source_url,
                             allow_fake_ip=allow_fake_ip,
                         )
@@ -1048,7 +1206,7 @@ def fetch_url(
                 raise NetworkFetchError(f"Failed to fetch '{target_url}': {exc}") from exc
         raise NetworkFetchError(f"Failed to fetch '{target_url}': {last_exc}") from last_exc
     finally:
-        _GLOBAL_SEMAPHORE.release()
+        sem.release()
 
 
 def fetch_image_proxy(

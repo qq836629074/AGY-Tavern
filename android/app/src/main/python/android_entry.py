@@ -158,6 +158,7 @@ def start_server(writable_root_str: str, preferred_port: int = 8765) -> int:
 
         writable_root = Path(writable_root_str).resolve()
         writable_root.mkdir(parents=True, exist_ok=True)
+        os.environ["AGY_TAVERN_ANDROID"] = "1"
         os.environ["AGY_TAVERN_DATA_ROOT"] = str(writable_root)
         try:
             import certifi  # type: ignore[import-not-found]

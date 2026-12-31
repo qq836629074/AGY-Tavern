@@ -26,6 +26,7 @@ import android.os.SystemClock
 import android.provider.MediaStore
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
+import android.text.TextUtils
 import android.util.Base64
 import android.view.ActionMode
 import android.view.Gravity
@@ -49,6 +50,7 @@ import android.webkit.WebViewClient
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
@@ -111,6 +113,10 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var lastCutoutLeftDp: Int = 0
     @Volatile private var lastCutoutRightDp: Int = 0
     @Volatile private var lastSafeTopDp: Int = 0
+    private var loginOverlayContainer: LinearLayout? = null
+    private var loginWebView: WebView? = null
+    private var loginSourceUrl: String = ""
+    private var loginInitialUrl: String = ""
 
     private fun isCurrentlyLandscape(): Boolean =
         resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
@@ -699,6 +705,14 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (loginOverlayContainer != null) {
+                    if (loginWebView?.canGoBack() == true) {
+                        loginWebView?.goBack()
+                    } else {
+                        closeSourceLoginOverlay(cancelled = true)
+                    }
+                    return
+                }
                 if (isVnFullscreen) {
                     webView.evaluateJavascript(
                         "if(typeof vnToggleFullscreen==='function') vnToggleFullscreen(false);",
@@ -1390,6 +1404,33 @@ class MainActivity : AppCompatActivity() {
         }
 
         @JavascriptInterface
+        fun supportsNativeCookieLogin(): Boolean = true
+
+        @JavascriptInterface
+        fun openSourceLoginWebView(
+            loginUrl: String,
+            sourceUrl: String,
+            sourceName: String,
+            customUserAgent: String
+        ): Boolean {
+            val cleanTarget = loginUrl.trim()
+            if (!cleanTarget.startsWith("http://", ignoreCase = true) &&
+                !cleanTarget.startsWith("https://", ignoreCase = true)
+            ) {
+                return false
+            }
+            mainHandler.post {
+                showSourceLoginOverlay(
+                    cleanTarget,
+                    sourceUrl.trim(),
+                    sourceName.trim(),
+                    customUserAgent.trim()
+                )
+            }
+            return true
+        }
+
+        @JavascriptInterface
         fun saveBase64File(filename: String, mimeType: String, base64Data: String): Boolean {
             return try {
                 val raw = base64Data.trim()
@@ -1731,7 +1772,318 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun cleanOriginUrlForCookie(raw: String): String {
+        val base = raw.trim().substringBefore('#').trim()
+        if (base.isEmpty()) return ""
+        if (base.startsWith("http://", ignoreCase = true) || base.startsWith("https://", ignoreCase = true)) {
+            return base
+        }
+        val hostPart = base.substringBefore('/')
+        return if (hostPart.contains('.') && !hostPart.contains(' ')) "https://$base" else ""
+    }
+
+    private fun collectMergedCookiesForUrls(urls: List<String>): String {
+        val merged = LinkedHashMap<String, String>()
+        try {
+            val cm = CookieManager.getInstance()
+            cm.flush()
+            val visited = LinkedHashSet<String>()
+            for (raw in urls) {
+                val u = cleanOriginUrlForCookie(raw)
+                if (u.isEmpty() || !visited.add(u)) continue
+                val cookieStr = cm.getCookie(u) ?: continue
+                for (part in cookieStr.split(';')) {
+                    val trimmed = part.trim()
+                    val eq = trimmed.indexOf('=')
+                    if (eq > 0) {
+                        val k = trimmed.substring(0, eq).trim()
+                        val v = trimmed.substring(eq + 1).trim()
+                        if (k.isNotEmpty()) {
+                            merged[k] = v
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    }
+
+    private fun dispatchLoginCookieResult(
+        ok: Boolean,
+        cancelled: Boolean,
+        sourceUrl: String,
+        currentUrl: String,
+        cookie: String,
+        error: String = ""
+    ) {
+        mainHandler.post {
+            if (!::webView.isInitialized) return@post
+            try {
+                val payload = JSONObject()
+                    .put("ok", ok)
+                    .put("cancelled", cancelled)
+                    .put("source_url", sourceUrl)
+                    .put("url", currentUrl)
+                    .put("cookie", cookie)
+                    .put("error", error)
+                    .toString()
+                webView.evaluateJavascript(
+                    "if(typeof window.__agyNativeLoginCookieResult==='function'){window.__agyNativeLoginCookieResult($payload);}",
+                    null
+                )
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun closeSourceLoginOverlay(cancelled: Boolean) {
+        val srcUrl = loginSourceUrl
+        val curUrl = loginWebView?.url ?: loginInitialUrl
+        try {
+            loginWebView?.apply {
+                stopLoading()
+                loadUrl("about:blank")
+                clearHistory()
+                removeAllViews()
+                destroy()
+            }
+        } catch (_: Throwable) {
+        }
+        loginWebView = null
+        loginOverlayContainer?.let { container ->
+            try {
+                if (::rootContainer.isInitialized) {
+                    rootContainer.removeView(container)
+                }
+            } catch (_: Exception) {
+            }
+        }
+        loginOverlayContainer = null
+        loginSourceUrl = ""
+        loginInitialUrl = ""
+        if (cancelled && srcUrl.isNotEmpty()) {
+            dispatchLoginCookieResult(
+                ok = false,
+                cancelled = true,
+                sourceUrl = srcUrl,
+                currentUrl = curUrl,
+                cookie = ""
+            )
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun showSourceLoginOverlay(
+        loginUrl: String,
+        sourceUrl: String,
+        sourceName: String,
+        customUserAgent: String
+    ) {
+        if (!::rootContainer.isInitialized) return
+        if (loginOverlayContainer != null) {
+            closeSourceLoginOverlay(cancelled = false)
+        }
+        loginSourceUrl = sourceUrl
+        loginInitialUrl = loginUrl
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0xFF10131C.toInt())
+            isClickable = true
+            isFocusable = true
+        }
+
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(0xFF171B28.toInt())
+            val padL = maxOf(dp(10f), dp(lastCutoutLeftDp.toFloat()))
+            val padR = maxOf(dp(10f), dp(lastCutoutRightDp.toFloat()))
+            setPadding(padL, dp(6f), padR, dp(6f))
+        }
+
+        val closeBtn = TextView(this).apply {
+            text = "✕ 关闭"
+            setTextColor(0xFFE2E6F3.toInt())
+            textSize = 13f
+            setPadding(dp(8f), dp(6f), dp(10f), dp(6f))
+            setOnClickListener { closeSourceLoginOverlay(cancelled = true) }
+        }
+
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(4f), 0, dp(6f), 0)
+        }
+        val titleView = TextView(this).apply {
+            text = sourceName.ifBlank { "书源登录" }
+            setTextColor(Color.WHITE)
+            textSize = 13.5f
+            setTypeface(null, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val urlView = TextView(this).apply {
+            text = loginUrl
+            setTextColor(0xFF9AA3BA.toInt())
+            textSize = 11f
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+        }
+        titleCol.addView(titleView)
+        titleCol.addView(urlView)
+
+        val refreshBtn = TextView(this).apply {
+            text = "↻"
+            setTextColor(0xFFE2E6F3.toInt())
+            textSize = 16f
+            setPadding(dp(8f), dp(4f), dp(8f), dp(4f))
+            setOnClickListener { loginWebView?.reload() }
+        }
+
+        val extractBg = GradientDrawable().apply {
+            setColor(0xFF7B61FF.toInt())
+            cornerRadius = dp(18f).toFloat()
+        }
+        val extractBtn = TextView(this).apply {
+            text = "✓ 提取并返回"
+            setTextColor(Color.WHITE)
+            textSize = 12.5f
+            setTypeface(null, Typeface.BOLD)
+            background = extractBg
+            setPadding(dp(12f), dp(7f), dp(12f), dp(7f))
+            setOnClickListener {
+                val curUrl = loginWebView?.url?.takeIf { it.isNotBlank() } ?: loginUrl
+                val mergedCookie = collectMergedCookiesForUrls(listOf(loginUrl, sourceUrl, curUrl))
+                closeSourceLoginOverlay(cancelled = false)
+                dispatchLoginCookieResult(
+                    ok = true,
+                    cancelled = false,
+                    sourceUrl = sourceUrl,
+                    currentUrl = curUrl,
+                    cookie = mergedCookie
+                )
+            }
+        }
+
+        topBar.addView(closeBtn)
+        topBar.addView(
+            titleCol,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        topBar.addView(refreshBtn)
+        topBar.addView(
+            extractBtn,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = dp(4f) }
+        )
+
+        val progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 15
+            visibility = View.VISIBLE
+        }
+
+        val divider = View(this).apply {
+            setBackgroundColor(0xFF282E42.toInt())
+        }
+
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        val wv = WebView(this).apply {
+            setBackgroundColor(Color.WHITE)
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                databaseEnabled = true
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                setSupportZoom(true)
+                builtInZoomControls = true
+                displayZoomControls = false
+                setSupportMultipleWindows(false)
+                javaScriptCanOpenWindowsAutomatically = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                userAgentString = customUserAgent.ifBlank {
+                    "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+                }
+            }
+            cm.setAcceptThirdPartyCookies(this, true)
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val uri = request?.url ?: return false
+                    val scheme = (uri.scheme ?: "").lowercase(Locale.ROOT)
+                    if (scheme == "http" || scheme == "https") {
+                        return false
+                    }
+                    // Block non-http schemes (intent://, tel:, app deep links) inside login WebView
+                    return true
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: android.graphics.Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    if (!url.isNullOrBlank()) {
+                        urlView.text = url
+                    }
+                    progressBar.visibility = View.VISIBLE
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    super.onPageFinished(view, url)
+                    if (!url.isNullOrBlank()) {
+                        urlView.text = url
+                    }
+                    flushCookiesSafely()
+                    progressBar.visibility = View.GONE
+                }
+            }
+            webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    progressBar.progress = newProgress.coerceIn(0, 100)
+                    progressBar.visibility = if (newProgress >= 100) View.GONE else View.VISIBLE
+                }
+            }
+        }
+
+        container.addView(
+            topBar,
+            LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        )
+        container.addView(
+            progressBar,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(2.5f))
+        )
+        container.addView(
+            divider,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 1)
+        )
+        container.addView(
+            wv,
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+        )
+
+        loginWebView = wv
+        loginOverlayContainer = container
+        rootContainer.addView(
+            container,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        wv.loadUrl(loginUrl)
+    }
+
     override fun onDestroy() {
+        closeSourceLoginOverlay(cancelled = false)
         pendingSplashDismissRunnable?.let { mainHandler.removeCallbacks(it) }
         pendingSplashDismissRunnable = null
         stopSplashAnimations()

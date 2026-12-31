@@ -847,7 +847,7 @@ def _eval_xpath_subset(node: Any, xpath: str) -> List[Any]:
             steps.append((axis, seg))
 
     current: List[Any] = [node]
-    for axis, seg in steps:
+    for step_idx, (axis, seg) in enumerate(steps):
         if seg == ".":
             continue
         if seg == "..":
@@ -951,6 +951,12 @@ def _eval_xpath_subset(node: Any, xpath: str) -> List[Any]:
                     if _node_matches_xpath_step(ch, tag, css_sel, text_contains, text_equals):
                         _push_unique(ch)
             else:
+                # JsoupXpath/Legado: leading `//tag` evaluated on a list item matches self-or-descendant
+                # (e.g. bookList="//ul/li", bookUrl="//li/a[1]/@href").
+                if step_idx == 0 and not explicit_axis and _node_matches_xpath_step(
+                    item, tag, css_sel, text_contains, text_equals
+                ):
+                    _push_unique(item)
                 for cand in _css_select(item, css_sel):
                     if (not text_contains and not text_equals) or _node_matches_xpath_step(
                         cand, tag, css_sel, text_contains, text_equals
@@ -1025,6 +1031,7 @@ class AnalyzeRule:
         js_runtime: Optional[LegadoJsRuntime] = None,
         source_ctx: Optional[Dict[str, Any]] = None,
         book_ctx: Optional[Dict[str, Any]] = None,
+        chapter_ctx: Optional[Dict[str, Any]] = None,
     ) -> None:
         self.content = content
         self.base_url = base_url or ""
@@ -1032,6 +1039,7 @@ class AnalyzeRule:
         self.js_runtime = js_runtime or LegadoJsRuntime()
         self.source_ctx = source_ctx or {}
         self.book_ctx = book_ctx or {}
+        self.chapter_ctx = chapter_ctx or {}
 
     def _extract_put_rules(self, rule: str) -> str:
         """提取 @put:{k: rule, ...} 并存入 self.variables。"""
@@ -1048,7 +1056,7 @@ class AnalyzeRule:
         return pattern.sub("", rule).strip()
 
     def _interpolate_templates(self, rule: str, *, result_override: Any = None, has_result_override: bool = False) -> str:
-        """替换 @get:{k} 与 {{...}} 模板插值。"""
+        """替换 @get:{k} 与 {{...}} 模板插值；若位于 ##regex 模式内则自动转义并在空值时返回 (?! ) 防止误删全文。"""
         rule = re.sub(
             r"@get:\{([^}]+)\}",
             lambda m: str(self.variables.get(m.group(1).strip(), "")),
@@ -1056,8 +1064,7 @@ class AnalyzeRule:
         )
         active_content = result_override if has_result_override else self.content
 
-        def _repl_brace(m: re.Match[str]) -> str:
-            expr = m.group(1).strip()
+        def _eval_expr(expr: str) -> str:
             if expr == "result" and has_result_override:
                 if isinstance(active_content, list):
                     if len(active_content) == 1:
@@ -1073,7 +1080,7 @@ class AnalyzeRule:
                 return "" if active_content is None else str(active_content)
             if expr in self.variables:
                 return str(self.variables[expr])
-            # Fast-path common book.* template expressions without spawning JS VM
+            # Fast-path common book.* and chapter.* template expressions without spawning JS VM
             if expr.startswith("book.") and isinstance(self.book_ctx, dict):
                 bkey = expr[5:].strip()
                 if bkey and re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", bkey):
@@ -1082,6 +1089,16 @@ class AnalyzeRule:
                     snake_key = re.sub(r"([A-Z])", r"_\1", bkey).lower()
                     if snake_key in self.book_ctx and self.book_ctx[snake_key] is not None:
                         return str(self.book_ctx[snake_key])
+            if expr.startswith("chapter.") and isinstance(self.chapter_ctx, dict):
+                ckey = expr[8:].strip()
+                if ckey and re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", ckey):
+                    if ckey in self.chapter_ctx and self.chapter_ctx[ckey] is not None:
+                        return str(self.chapter_ctx[ckey])
+                    if ckey == "title" and self.chapter_ctx.get("name"):
+                        return str(self.chapter_ctx["name"])
+                    if ckey == "name" and self.chapter_ctx.get("title"):
+                        return str(self.chapter_ctx["title"])
+                    return ""
             if expr.startswith("$.") or expr.startswith("@") or expr.startswith("//"):
                 if has_result_override:
                     sub_ar = AnalyzeRule(
@@ -1091,6 +1108,7 @@ class AnalyzeRule:
                         js_runtime=self.js_runtime,
                         source_ctx=self.source_ctx,
                         book_ctx=self.book_ctx,
+                        chapter_ctx=self.chapter_ctx,
                     )
                     return sub_ar.get_string(expr)
                 return self.get_string(expr)
@@ -1101,13 +1119,36 @@ class AnalyzeRule:
                     base_url=self.base_url,
                     source_ctx=self.source_ctx,
                     book_ctx=self.book_ctx,
+                    chapter_ctx=self.chapter_ctx,
                     variables=self.variables,
                 )
                 return "" if res is None else str(res)
             except (JsRuntimeError, JsSandboxViolation):
                 return ""
 
-        rule = re.sub(r"\{\{(.+?)\}\}", _repl_brace, rule)
+        def _repl_brace(m: re.Match[str]) -> str:
+            return _eval_expr(m.group(1).strip())
+
+        def _repl_brace_regex(m: re.Match[str]) -> str:
+            val = _eval_expr(m.group(1).strip()).strip()
+            # Guard: empty {{chapter.title}} in `##{{chapter.title}}.*|...` would become `.*` and erase the whole chapter!
+            return re.escape(val) if val else "(?!)"
+
+        # When rule has trailing `##regex[##rep[###]]`, interpolate regex pattern safely!
+        if "##" in rule and "{{" in rule and "}}" in rule:
+            core_part, pat_part, rep_part, first_only = _split_regex_replace(rule)
+            if pat_part and "{{" in pat_part:
+                core_out = re.sub(r"\{\{(.+?)\}\}", _repl_brace, core_part)
+                pat_out = re.sub(r"\{\{(.+?)\}\}", _repl_brace_regex, pat_part)
+                rep_out = re.sub(r"\{\{(.+?)\}\}", _repl_brace, rep_part) if rep_part else ""
+                if rep_out or first_only:
+                    rule = f"{core_out}##{pat_out}##{rep_out}{'###' if first_only else ''}"
+                else:
+                    rule = f"{core_out}##{pat_out}"
+            else:
+                rule = re.sub(r"\{\{(.+?)\}\}", _repl_brace, rule)
+        else:
+            rule = re.sub(r"\{\{(.+?)\}\}", _repl_brace, rule)
         # Also support Legado single-brace JSONPath interpolation e.g. {$.bookid}
         if "{$" in rule:
             def _repl_single_json(m: re.Match[str]) -> str:
@@ -1120,6 +1161,7 @@ class AnalyzeRule:
                         js_runtime=self.js_runtime,
                         source_ctx=self.source_ctx,
                         book_ctx=self.book_ctx,
+                        chapter_ctx=self.chapter_ctx,
                     )
                     return sub_ar.get_string(sub_rule)
                 return self.get_string(sub_rule)
@@ -1163,6 +1205,7 @@ class AnalyzeRule:
                     js_runtime=self.js_runtime,
                     source_ctx=self.source_ctx,
                     book_ctx=self.book_ctx,
+                    chapter_ctx=self.chapter_ctx,
                 )
                 return ar.get_string(sub_rule, is_url=is_url)
 
@@ -1174,6 +1217,7 @@ class AnalyzeRule:
                     js_runtime=self.js_runtime,
                     source_ctx=self.source_ctx,
                     book_ctx=self.book_ctx,
+                    chapter_ctx=self.chapter_ctx,
                 )
                 return ar.get_string_list(sub_rule, is_url=is_url)
 
@@ -1185,6 +1229,7 @@ class AnalyzeRule:
                     js_runtime=self.js_runtime,
                     source_ctx=self.source_ctx,
                     book_ctx=self.book_ctx,
+                    chapter_ctx=self.chapter_ctx,
                 )
                 return ar.get_elements(sub_rule)
 
@@ -1207,6 +1252,7 @@ class AnalyzeRule:
                     base_url=self.base_url,
                     source_ctx=self.source_ctx,
                     book_ctx=self.book_ctx,
+                    chapter_ctx=self.chapter_ctx,
                     variables=self.variables,
                     rule_eval=rule_fn,
                     string_list_eval=str_list_fn,

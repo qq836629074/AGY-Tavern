@@ -265,7 +265,7 @@ def _is_forbidden_js(code: str) -> str | None:
 
 
 _BATCH_DISALLOWED_BRIDGE_RE = re.compile(
-    r"\bjava\s*\.\s*(?:ajax|post|connect|head|webView|getString|getStringList|getElements|getElement|setContent|get\s*\(\s*['\"]?https?)"
+    r"\bjava\s*\.\s*(?:ajaxAll|ajax|post|connect|head|webView|getString|getStringList|getElements|getElement|setContent|get\s*\(\s*['\"]?https?)"
 )
 
 
@@ -385,13 +385,20 @@ class LegadoJsRuntime:
                 except Exception as exc:
                     out = {"ok": False, "error": str(exc)[:300]}
                 data = json.dumps(out, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                except OSError:
+                    return
 
-        bridge_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BridgeHandler)
+        class _QuietBridgeServer(http.server.ThreadingHTTPServer):
+            def handle_error(self, request, client_address):
+                return
+
+        bridge_server = _QuietBridgeServer(("127.0.0.1", 0), _BridgeHandler)
         bridge_port = bridge_server.server_address[1]
         threading.Thread(target=bridge_server.serve_forever, daemon=True).start()
         return bridge_server, bridge_port, bridge_token
@@ -408,6 +415,7 @@ class LegadoJsRuntime:
         state_vars: dict[str, Any],
         src_data: dict[str, Any],
         book_data: dict[str, Any],
+        chapter_data: dict[str, Any] | None = None,
         rule_eval: Callable[[str, bool], Any] | None = None,
         string_list_eval: Callable[[str, bool], list[str]] | None = None,
         elements_eval: Callable[[str], list[Any]] | None = None,
@@ -430,7 +438,7 @@ class LegadoJsRuntime:
 
         needs_net_bridge = bool(
             (self.net_fetcher or self.http_request or self.webview_fetcher)
-            and re.search(r"\bjava\s*\.\s*(?:ajax|post|connect|head|webView|get\s*\(\s*['\"]?https?)", code)
+            and re.search(r"\bjava\s*\.\s*(?:ajaxAll|ajax|post|connect|head|webView|get\s*\(\s*['\"]?https?)", code)
         )
         needs_rule_bridge = bool(
             (rule_eval or string_list_eval or elements_eval or content_setter)
@@ -487,6 +495,11 @@ class LegadoJsRuntime:
                 "origin": str(book_data.get("origin") or book_data.get("sourceUrl") or ""),
                 "originName": str(book_data.get("originName") or book_data.get("origin_name") or book_data.get("sourceName") or ""),
                 "variables": book_data.get("variables") if isinstance(book_data.get("variables"), dict) else {},
+            },
+            "chapter": {
+                "title": str((chapter_data or {}).get("title") or (chapter_data or {}).get("name") or ""),
+                "name": str((chapter_data or {}).get("name") or (chapter_data or {}).get("title") or ""),
+                "url": str((chapter_data or {}).get("url") or ""),
             },
             "cookieMap": cookie_map,
         }
@@ -630,6 +643,7 @@ class LegadoJsRuntime:
     putVariable: function(k, v){{ bookVars[String(k || "")] = v; return v; }},
     setReverseToc: function(){{}}
   }});
+  var chapter = Object.assign({{ title: "", name: "", url: "" }}, P.chapter || {{}});
   var cookie = {{
     getCookie: function(u, k){{ return getCookie(u, k); }},
     getKey: function(u, k){{ return getCookie(u, k); }},
@@ -651,6 +665,15 @@ class LegadoJsRuntime:
       var v = stateVars[String(k)]; return v == null ? "" : String(v);
     }},
     ajax: function(u){{ var r = syncBridge({{ kind: "ajax", method: "GET", url: String(u || "") }}); return r.body || ""; }},
+    ajaxAll: function(urls){{
+      var arr = Array.isArray(urls) ? urls : [urls];
+      var out = [];
+      for (var i = 0; i < Math.min(arr.length, 5); i++) {{
+        var r = syncBridge({{ kind: "ajax", method: "GET", url: String(arr[i] || "") }});
+        out.push(wrapResp(r));
+      }}
+      return out;
+    }},
     post: function(u, b, h){{ return wrapResp(syncBridge({{ kind: "http", method: "POST", url: String(u || ""), body: b == null ? "" : String(b), headers: h || {{}} }})); }},
     connect: function(u, h){{ return wrapResp(syncBridge({{ kind: "http", method: "GET", url: String(u || ""), headers: h || {{}} }})); }},
     head: function(u, h){{ return wrapResp(syncBridge({{ kind: "http", method: "HEAD", url: String(u || ""), headers: h || {{}} }})); }},
@@ -787,6 +810,7 @@ class LegadoJsRuntime:
         state_vars: dict[str, Any],
         src_data: dict[str, Any],
         book_data: dict[str, Any],
+        chapter_data: dict[str, Any] | None = None,
         rule_eval: Callable[[str, bool], Any] | None = None,
         string_list_eval: Callable[[str, bool], list[str]] | None = None,
         elements_eval: Callable[[str], list[Any]] | None = None,
@@ -811,7 +835,7 @@ class LegadoJsRuntime:
         # Spin up an ephemeral loopback HTTP bridge when the script invokes network or rule callback APIs
         needs_net_bridge = bool(
             (self.net_fetcher or self.http_request or self.webview_fetcher)
-            and re.search(r"\bjava\s*\.\s*(?:ajax|post|connect|head|webView|get\s*\(\s*['\"]?https?)", code)
+            and re.search(r"\bjava\s*\.\s*(?:ajaxAll|ajax|post|connect|head|webView|get\s*\(\s*['\"]?https?)", code)
         )
         needs_rule_bridge = bool(
             (rule_eval or string_list_eval or elements_eval or content_setter)
@@ -887,13 +911,20 @@ class LegadoJsRuntime:
                     except Exception as exc:
                         out = {"ok": False, "error": str(exc)[:300]}
                     data = json.dumps(out, ensure_ascii=False).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                    self.send_header("Content-Length", str(len(data)))
-                    self.end_headers()
-                    self.wfile.write(data)
+                    try:
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(data)))
+                        self.end_headers()
+                        self.wfile.write(data)
+                    except OSError:
+                        return
 
-            bridge_server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BridgeHandler)
+            class _QuietNodeBridgeServer(http.server.ThreadingHTTPServer):
+                def handle_error(self, request, client_address):
+                    return
+
+            bridge_server = _QuietNodeBridgeServer(("127.0.0.1", 0), _BridgeHandler)
             bridge_port = bridge_server.server_address[1]
             threading.Thread(target=bridge_server.serve_forever, daemon=True).start()
 
@@ -943,6 +974,11 @@ class LegadoJsRuntime:
                 "origin": str(book_data.get("origin") or book_data.get("sourceUrl") or ""),
                 "originName": str(book_data.get("originName") or book_data.get("origin_name") or book_data.get("sourceName") or ""),
                 "variables": book_data.get("variables") if isinstance(book_data.get("variables"), dict) else {},
+            },
+            "chapter": {
+                "title": str((chapter_data or {}).get("title") or (chapter_data or {}).get("name") or ""),
+                "name": str((chapter_data or {}).get("name") or (chapter_data or {}).get("title") or ""),
+                "url": str((chapter_data or {}).get("url") or ""),
             },
             "cookies": cookie_map,
         }
@@ -1136,6 +1172,14 @@ sandbox.java = {
     return (vars[String(k)] == null ? '' : String(vars[String(k)]));
   },
   ajax: (u) => { const r = syncBridgeReq({ kind: 'ajax', method: 'GET', url: String(u || '') }); return r.body || ''; },
+  ajaxAll: (urls) => {
+    const arr = Array.isArray(urls) ? urls : [urls];
+    const out = [];
+    for (let i = 0; i < Math.min(arr.length, 5); i++) {
+      out.push(wrapResp(syncBridgeReq({ kind: 'ajax', method: 'GET', url: String(arr[i] || '') })));
+    }
+    return out;
+  },
   post: (u, b, h) => wrapResp(syncBridgeReq({ kind: 'http', method: 'POST', url: String(u || ''), body: b == null ? '' : String(b), headers: h || {} })),
   connect: (u, h) => wrapResp(syncBridgeReq({ kind: 'http', method: 'GET', url: String(u || ''), headers: h || {} })),
   head: (u, h) => wrapResp(syncBridgeReq({ kind: 'http', method: 'HEAD', url: String(u || ''), headers: h || {} })),
@@ -1232,6 +1276,7 @@ sandbox.book = {
   putVariable: (k, v) => { bookVars[String(k)] = v == null ? '' : String(v); },
   setReverseToc: () => {},
 };
+sandbox.chapter = Object.assign({ title: '', name: '', url: '' }, input.chapter || {});
 
 try {
   const ctx = vm.createContext(sandbox);
@@ -1479,6 +1524,7 @@ if (process.env.AGY_NODE_DAEMON === '1') {
         variables: dict[str, Any] | None = None,
         source_ctx: dict[str, Any] | None = None,
         book_ctx: dict[str, Any] | None = None,
+        chapter_ctx: dict[str, Any] | None = None,
         rule_eval: Callable[[str, bool], Any] | None = None,
         string_list_eval: Callable[[str, bool], list[str]] | None = None,
         elements_eval: Callable[[str], list[Any]] | None = None,
@@ -1493,6 +1539,7 @@ if (process.env.AGY_NODE_DAEMON === '1') {
         state_vars: dict[str, Any] = variables if variables is not None else {}
         src_data: dict[str, Any] = source_ctx if source_ctx is not None else {}
         book_data: dict[str, Any] = book_ctx if book_ctx is not None else {}
+        chapter_data: dict[str, Any] = chapter_ctx if chapter_ctx is not None else {}
         code = _compose_with_js_lib(code, src_data)
 
         if quickjs is None:
@@ -1507,6 +1554,7 @@ if (process.env.AGY_NODE_DAEMON === '1') {
                     state_vars=state_vars,
                     src_data=src_data,
                     book_data=book_data,
+                    chapter_data=chapter_data,
                     rule_eval=rule_eval,
                     string_list_eval=string_list_eval,
                     elements_eval=elements_eval,
@@ -1523,6 +1571,7 @@ if (process.env.AGY_NODE_DAEMON === '1') {
                     state_vars=state_vars,
                     src_data=src_data,
                     book_data=book_data,
+                    chapter_data=chapter_data,
                     rule_eval=rule_eval,
                     string_list_eval=string_list_eval,
                     elements_eval=elements_eval,
@@ -1885,6 +1934,14 @@ if (process.env.AGY_NODE_DAEMON === '1') {
           getElement: function(r) {{ var arr = JSON.parse(__java_getElements(String(r))); return arr.length ? arr[0] : ''; }},
           setContent: __java_setContent,
           ajax: __java_ajax,
+          ajaxAll: function(urls) {{
+            var arr = Array.isArray(urls) ? urls : [urls];
+            var out = [];
+            for (var i = 0; i < Math.min(arr.length, 5); i++) {{
+              out.push(__wrapResp(__java_httpReq('GET', String(arr[i] || ''), '', '{{}}')));
+            }}
+            return out;
+          }},
           post: function(u, b, h) {{ return __wrapResp(__java_httpReq('POST', String(u), b == null ? '' : String(b), JSON.stringify(h || {{}}))); }},
           connect: function(u, h) {{ return __wrapResp(__java_httpReq('GET', String(u), '', JSON.stringify(h || {{}}))); }},
           head: function(u, h) {{ return __wrapResp(__java_httpReq('HEAD', String(u), '', JSON.stringify(h || {{}}))); }},
@@ -1932,6 +1989,11 @@ if (process.env.AGY_NODE_DAEMON === '1') {
           getVariable: __book_getVariable,
           putVariable: __book_putVariable,
           setReverseToc: __book_setReverseToc
+        }};
+        globalThis.chapter = {{
+          title: {json.dumps(str(chapter_data.get("title") or chapter_data.get("name") or ""), ensure_ascii=False)},
+          name: {json.dumps(str(chapter_data.get("name") or chapter_data.get("title") or ""), ensure_ascii=False)},
+          url: {json.dumps(str(chapter_data.get("url") or ""), ensure_ascii=False)}
         }};
         """
         try:

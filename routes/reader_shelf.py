@@ -721,7 +721,14 @@ def _fetch_online_chapter_coalesced(
     assert own_slot is not None
     try:
         engine = LegadoEngine(db=db)
-        result = engine.get_chapter_content(source, chapter_url, book_ctx=book, timeout=8.0, total_timeout=14.0)
+        result = engine.get_chapter_content(
+            source,
+            chapter_url,
+            book_ctx=book,
+            chapter_title=title,
+            timeout=8.0,
+            total_timeout=14.0,
+        )
         text = str(result.get("content") or "")
         raw_imgs = result.get("images")
         images = [str(u) for u in raw_imgs if u] if isinstance(raw_imgs, list) else []
@@ -1196,6 +1203,7 @@ def _handle_post_shelf_add(handler: Any, db: ReaderDB, body: dict[str, Any]) -> 
     }
     saved = db.upsert_book(record)
     toc_count = 0
+    toc_error = ""
     fast_start = bool(body.get("fast_start"))
     if bool(body.get("fetch_toc")) and origin != "local":
         try:
@@ -1203,7 +1211,7 @@ def _handle_post_shelf_add(handler: Any, db: ReaderDB, body: dict[str, Any]) -> 
                 db,
                 saved,
                 max_pages=2 if fast_start else 50,
-                timeout=7.5 if fast_start else 15.0,
+                timeout=10.0 if fast_start else 15.0,
             )
             toc_count = len(chapters)
             refreshed = db.get_book(book_id)
@@ -1228,9 +1236,18 @@ def _handle_post_shelf_add(handler: Any, db: ReaderDB, body: dict[str, Any]) -> 
                             pass
                     threading.Thread(target=_bg_expand_toc, daemon=True, name=f"toc-expand-{book_id[:8]}").start()
         except Exception as exc:
+            toc_error = str(exc)[:180]
             logger.warning("fetch_toc on add failed for %s: %s", book_id, exc)
     is_temp_final = bool(_parse_extra_json(saved).get("temp_online"))
-    handler._send_json({"ok": True, "book": saved, "toc_count": toc_count, "temp_online": is_temp_final})
+    handler._send_json(
+        {
+            "ok": True,
+            "book": saved,
+            "toc_count": toc_count,
+            "toc_error": toc_error,
+            "temp_online": is_temp_final,
+        }
+    )
     return True
 
 

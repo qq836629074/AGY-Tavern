@@ -232,7 +232,7 @@ def debug_book_source(
         t0 = time.monotonic()
         try:
             raw_content = engine.get_chapter_content(
-                source, chapter_url, book_ctx=None, max_pages=15
+                source, chapter_url, book_ctx=None, chapter_title=chapter_title, max_pages=15
             )
             elapsed = int((time.monotonic() - t0) * 1000)
             preview = _truncate_content(raw_content, _CONTENT_PREVIEW_LIMIT)

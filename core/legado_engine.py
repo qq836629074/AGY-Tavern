@@ -86,14 +86,24 @@ def parse_chinese_chapter_number(title: str) -> Optional[int]:
     return None
 
 
+def clean_author_display(author: str) -> str:
+    """去除常见书源污染前缀/后缀（如 `作者：`、`文/`、`著`），便于去重合并与展示。"""
+    s = str(author or "").strip()
+    if not s:
+        return ""
+    s = re.sub(r"^(?:作者|著者|文|by)\s*[:：/／\-]?\s*", "", s, flags=re.IGNORECASE)
+    s = re.sub(r"\s*(?:编著|原著|作品|著|撰)$", "", s)
+    return s.strip()
+
+
 def normalize_book_key(name: str, author: str = "") -> str:
-    """规范化书名与作者作为多源聚合键。"""
+    """规范化书名与作者作为多源聚合键（统一剥离 作者：/著 等噪声避免同一本书裂成多张卡片）。"""
     def _clean(s: str) -> str:
         s = re.sub(r"[《》〈〉【】\[\]\(\)（）\s·,，。.!！?？:：;；\"'‘’“”\-_]", "", s or "")
         return s.lower()
 
     n = _clean(name)
-    a = _clean(author)
+    a = _clean(clean_author_display(author))
     return f"{n}::{a}" if a else n
 
 
@@ -175,9 +185,37 @@ def _strip_html_to_text(html_text: str) -> tuple[str, List[str]]:
     return cleaned, images
 
 
-def _apply_source_replace_regex(text: str, replace_regex: str) -> str:
+def _apply_source_replace_regex(
+    text: str,
+    replace_regex: str,
+    *,
+    book_ctx: Optional[Dict[str, Any]] = None,
+    chapter_ctx: Optional[Dict[str, Any]] = None,
+) -> str:
     if not replace_regex or not replace_regex.strip():
         return text
+
+    def _resolve_tpl_in_regex(pat_str: str) -> str:
+        if "{{" not in pat_str or "}}" not in pat_str:
+            return pat_str
+        bctx = book_ctx or {}
+        cctx = chapter_ctx or {}
+
+        def _sub(m: re.Match[str]) -> str:
+            expr = m.group(1).strip()
+            val = ""
+            if expr.startswith("book."):
+                k = expr[5:].strip()
+                val = str(bctx.get(k) or "")
+            elif expr.startswith("chapter."):
+                k = expr[8:].strip()
+                val = str(cctx.get(k) or cctx.get("title") or cctx.get("name") or "") if k in ("title", "name") else str(cctx.get(k) or "")
+            val = val.strip()
+            # Never replace an unresolved template with empty string inside a regex (would turn `{{chapter.title}}.*` into `.*`)!
+            return re.escape(val) if val else "(?!)"
+
+        return re.sub(r"\{\{(.+?)\}\}", _sub, pat_str)
+
     for line in replace_regex.splitlines():
         line = line.strip()
         if not line:
@@ -185,7 +223,7 @@ def _apply_source_replace_regex(text: str, replace_regex: str) -> str:
         if "##" in line:
             body = line[2:] if line.startswith("##") else line
             parts = body.split("##", 1)
-            pat = parts[0]
+            pat = _resolve_tpl_in_regex(parts[0])
             if not pat:
                 continue
             rep = parts[1] if len(parts) > 1 else ""
@@ -206,6 +244,7 @@ class LegadoEngine:
         webview_bridge: Optional[WebViewBridge] = None,
         *,
         allow_fake_ip: bool = True,
+        cookie_jar: Optional[SourceCookieJar] = None,
     ) -> None:
         self.db = db
         if webview_bridge is not None:
@@ -218,22 +257,33 @@ class LegadoEngine:
             except Exception:
                 self.webview_bridge = None
         self.allow_fake_ip = allow_fake_ip
-        self.cookie_jar = SourceCookieJar(db=db)
+        self.cookie_jar = cookie_jar if cookie_jar is not None else SourceCookieJar(db=db)
         self._tls = threading.local()
 
         def _js_net_fetcher(url: str) -> str:
             active_src = self._active_source_url
+            is_search = bool(getattr(self._tls, "is_search", False))
+            t_out = float(getattr(self._tls, "active_timeout", 15.0) or 15.0)
+            c_ev = getattr(self._tls, "cancel_event", None)
             res = fetch_url(
                 AnalyzeUrl(url, base_url=active_src),
                 source_url=active_src,
-                db=self.db,
-                webview_bridge=self.webview_bridge,
+                db=None if is_search else self.db,
+                cookie_jar=self.cookie_jar if is_search else None,
+                timeout=t_out,
+                webview_bridge=None if is_search else self.webview_bridge,
                 allow_fake_ip=self.allow_fake_ip,
+                is_search=is_search,
+                cancel_event=c_ev,
+                skip_challenge_webview=is_search,
             )
             return res.text
 
         def _js_http_request(url: str, *, method: str = "GET", body: str = "", headers: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
             active_src = self._active_source_url
+            is_search = bool(getattr(self._tls, "is_search", False))
+            t_out = float(getattr(self._tls, "active_timeout", 15.0) or 15.0)
+            c_ev = getattr(self._tls, "cancel_event", None)
             opts: Dict[str, Any] = {"method": method}
             if body:
                 opts["body"] = body
@@ -243,9 +293,14 @@ class LegadoEngine:
             res = fetch_url(
                 analyzed,
                 source_url=active_src,
-                db=self.db,
-                webview_bridge=self.webview_bridge,
+                db=None if is_search else self.db,
+                cookie_jar=self.cookie_jar if is_search else None,
+                timeout=t_out,
+                webview_bridge=None if is_search else self.webview_bridge,
                 allow_fake_ip=self.allow_fake_ip,
+                is_search=is_search,
+                cancel_event=c_ev,
+                skip_challenge_webview=is_search,
             )
             return {
                 "body": res.text,
@@ -258,11 +313,14 @@ class LegadoEngine:
         def _js_webview_fetcher(html_s: str = "", url: str = "", web_js: str = "") -> str:
             if not url or self.webview_bridge is None:
                 return html_s
+            is_search = bool(getattr(self._tls, "is_search", False))
+            t_out = float(getattr(self._tls, "active_timeout", 12.0) or 12.0)
             active_src = self._active_source_url
             res = self.webview_bridge.fetch(
                 url,
                 web_js=web_js,
-                cookie_jar=self.cookie_jar,
+                timeout_sec=min(t_out, 6.0) if is_search else min(t_out, 20.0),
+                cookie_jar=None if is_search else self.cookie_jar,
                 source_url=active_src,
                 allow_fake_ip=self.allow_fake_ip,
             )
@@ -329,10 +387,18 @@ class LegadoEngine:
         base_url: str = "",
         source: Optional[Dict[str, Any]] = None,
         timeout: float = 15.0,
+        is_search: bool = False,
+        cancel_event: Optional[threading.Event] = None,
     ) -> FetchResult:
         src_url = str((source or {}).get("bookSourceUrl") or base_url or "")
         prev_src_url = self._active_source_url
+        prev_is_search = bool(getattr(self._tls, "is_search", False))
+        prev_timeout = getattr(self._tls, "active_timeout", 15.0)
+        prev_cancel = getattr(self._tls, "cancel_event", None)
         self._active_source_url = src_url
+        self._tls.is_search = bool(is_search)
+        self._tls.active_timeout = float(timeout)
+        self._tls.cancel_event = cancel_event
         try:
             effective_url_rule = url_rule
             if isinstance(url_rule, str) and (url_rule.strip().startswith("@js:") or url_rule.strip().lower().startswith("<js>")):
@@ -396,14 +462,21 @@ class LegadoEngine:
             return fetch_url(
                 analyzed,
                 source_url=src_url,
-                db=self.db,
+                db=None if is_search else self.db,
+                cookie_jar=self.cookie_jar if is_search else None,
                 timeout=timeout,
                 webview_bridge=self.webview_bridge,
                 concurrent_rate=str(conc_rate) if conc_rate else None,
                 allow_fake_ip=self.allow_fake_ip,
+                is_search=is_search,
+                cancel_event=cancel_event,
+                skip_challenge_webview=is_search,
             )
         finally:
             self._active_source_url = prev_src_url
+            self._tls.is_search = prev_is_search
+            self._tls.active_timeout = prev_timeout
+            self._tls.cancel_event = prev_cancel
 
     def _parse_book_list(
         self,
@@ -439,11 +512,15 @@ class LegadoEngine:
                 "origin": source.get("bookSourceUrl", ""),
                 "originName": source.get("bookSourceName", ""),
             }
-            book_url = er.get_string(rule.get("bookUrl", ""), is_url=True)
+            book_url_rule = str(rule.get("bookUrl", "") or "").strip()
+            book_url = er.get_string(book_url_rule, is_url=True)
+            # Filter out broken entries where bookUrl rule was defined yet resolved empty (unopenable dead cards)
+            if book_url_rule and not book_url:
+                continue
             books.append(
                 {
                     "name": name,
-                    "author": author,
+                    "author": clean_author_display(author) or author,
                     "kind": kind,
                     "intro": intro,
                     "coverUrl": cover_url,
@@ -463,12 +540,23 @@ class LegadoEngine:
         page: int = 1,
         *,
         timeout: float = 15.0,
+        is_search: bool = False,
+        cancel_event: Optional[threading.Event] = None,
     ) -> List[Dict[str, Any]]:
         search_url = source.get("searchUrl", "")
         if not search_url:
             return []
         base_url = source.get("bookSourceUrl", "")
-        resp = self._fetch(search_url, key=keyword, page=page, base_url=base_url, source=source, timeout=timeout)
+        resp = self._fetch(
+            search_url,
+            key=keyword,
+            page=page,
+            base_url=base_url,
+            source=source,
+            timeout=timeout,
+            is_search=is_search,
+            cancel_event=cancel_event,
+        )
 
         # bookUrlPattern 直达详情页支持
         pattern = source.get("bookUrlPattern", "")
@@ -484,7 +572,21 @@ class LegadoEngine:
         rule_search = source.get("ruleSearch") or {}
         if isinstance(rule_search, str):
             rule_search = json.loads(rule_search)
-        return self._parse_book_list(resp.text, resp.url or base_url, rule_search, source)
+        prev_is_search = bool(getattr(self._tls, "is_search", False))
+        prev_timeout = getattr(self._tls, "active_timeout", 15.0)
+        prev_cancel = getattr(self._tls, "cancel_event", None)
+        prev_src_url = self._active_source_url
+        self._tls.is_search = bool(is_search)
+        self._tls.active_timeout = float(timeout)
+        self._tls.cancel_event = cancel_event
+        self._active_source_url = str(base_url or "")
+        try:
+            return self._parse_book_list(resp.text, resp.url or base_url, rule_search, source)
+        finally:
+            self._tls.is_search = prev_is_search
+            self._tls.active_timeout = prev_timeout
+            self._tls.cancel_event = prev_cancel
+            self._active_source_url = prev_src_url
 
     def parse_explore_categories(self, source: Dict[str, Any]) -> List[Dict[str, Any]]:
         explore_raw = source.get("exploreUrl", "")
@@ -843,6 +945,7 @@ class LegadoEngine:
         chapter_url: str,
         *,
         book_ctx: Optional[Dict[str, Any]] = None,
+        chapter_title: str = "",
         max_pages: int = 10,
         timeout: float = 8.0,
         total_timeout: float = 14.0,
@@ -858,6 +961,7 @@ class LegadoEngine:
         final_url = chapter_url
         pages = 0
         deadline = time.monotonic() + max(2.0, float(total_timeout or 14.0))
+        ch_ctx = {"title": str(chapter_title or ""), "name": str(chapter_title or ""), "url": str(chapter_url or "")}
 
         while current_url and current_url not in visited and pages < max_pages:
             remaining = deadline - time.monotonic()
@@ -873,6 +977,7 @@ class LegadoEngine:
                     break
                 raise
             final_url = resp.url or current_url
+            ch_ctx["url"] = final_url
             content = apply_init_rule(
                 resp.text,
                 rule.get("init", ""),
@@ -880,6 +985,7 @@ class LegadoEngine:
                 js_runtime=self.js_runtime,
                 source_ctx=source,
                 book_ctx=book_ctx,
+                chapter_ctx=ch_ctx,
             )
             ar = AnalyzeRule(
                 content,
@@ -887,6 +993,7 @@ class LegadoEngine:
                 js_runtime=self.js_runtime,
                 source_ctx=source,
                 book_ctx=book_ctx,
+                chapter_ctx=ch_ctx,
             )
             raw_html = ar.get_string(rule.get("content", ""))
             text, imgs = _strip_html_to_text(raw_html)
@@ -909,7 +1016,12 @@ class LegadoEngine:
                 break
 
         cleaned = "\n\n".join(parts)
-        cleaned = _apply_source_replace_regex(cleaned, rule.get("replaceRegex", ""))
+        cleaned = _apply_source_replace_regex(
+            cleaned,
+            rule.get("replaceRegex", ""),
+            book_ctx=book_ctx,
+            chapter_ctx=ch_ctx,
+        )
         return {
             "url": final_url,
             "content": cleaned,
@@ -958,7 +1070,14 @@ class LegadoEngine:
                 if cancel_event.is_set():
                     raise TimeoutError("search cancelled")
                 try:
-                    return self.search_books(src, keyword, page, timeout=src_timeout)
+                    return self.search_books(
+                        src,
+                        keyword,
+                        page,
+                        timeout=src_timeout,
+                        is_search=True,
+                        cancel_event=cancel_event,
+                    )
                 except TypeError:
                     return self.search_books(src, keyword)
             finally:

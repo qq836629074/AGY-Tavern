@@ -345,6 +345,28 @@
   border-color: var(--border-strong);
 }
 
+.legado-badge.exact {
+  color: #34d399;
+  background: rgba(52, 211, 153, 0.14);
+  border-color: rgba(52, 211, 153, 0.42);
+}
+
+.legado-login-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--accent-soft);
+}
+
+.legado-login-box-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-strong);
+}
+
 /* Sources Manager inside Bottom Sheet */
 .legado-sheet-wide {
   max-height: 86vh;

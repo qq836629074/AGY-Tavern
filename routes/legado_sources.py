@@ -13,10 +13,11 @@ from urllib.parse import ParseResult
 from core.legado_demo_sources import get_demo_book_sources, seed_demo_sources_if_empty
 from core.legado_engine import (
     LegadoEngine,
+    clean_author_display,
     match_chapter_for_source_switch,
     normalize_book_key,
 )
-from core.legado_net import AnalyzeUrl, NetworkFetchError, SSRFError, SourceCookieJar, fetch_url
+from core.legado_net import AnalyzeUrl, NetworkFetchError, SSRFError, SourceCookieJar, _is_android_env, fetch_url
 from core.legado_rules import inspect_book_source
 from core.reader_db import ReaderDB, get_reader_db, now_ms
 from core.reader_migration import migrate_v07_reader_data
@@ -190,7 +191,98 @@ def _row_to_source_obj(row: dict[str, Any]) -> dict[str, Any]:
     return src
 
 
+def _clean_source_base_url(raw_url: str) -> str:
+    """Strip Legado comment suffixes (`#...`) and normalize schemeless domain names to https://."""
+    s = str(raw_url or "").strip()
+    if not s:
+        return ""
+    s = s.split("#", 1)[0].strip()
+    if not s:
+        return ""
+    if re.match(r"^https?://", s, flags=re.I):
+        return s
+    # Bare domain like `novel.html5.qq.com` or `www.example.com/`
+    host_part = s.split("/", 1)[0]
+    if "." in host_part and " " not in host_part and re.match(r"^[A-Za-z0-9._:-]+$", host_part):
+        return "https://" + s
+    return ""
+
+
+def _extract_origin_from_rule_url(raw_rule: Any) -> str:
+    text = str(raw_rule or "").strip()
+    if not text:
+        return ""
+    m = re.search(r"https?://[A-Za-z0-9._:-]+", text, flags=re.I)
+    return m.group(0) if m else ""
+
+
+def resolve_source_login_url(source_obj: dict[str, Any] | None, fallback_source_url: str = "") -> tuple[str, bool]:
+    """Resolve the best interactive login URL for a book source.
+
+    Returns (url, is_explicit_login_url):
+    - Uses `loginUrl` when it is a real HTTP(S) URL, JSON `{"url": "..."}`, or relative path `/login...`.
+    - Ignores placeholder JSON (`{"url": "null"}`) and JS login scripts (`function ...` / `var ...`).
+    - Falls back to cleaned `bookSourceUrl`, or origin extracted from `searchUrl`/`exploreUrl`.
+    """
+    src = source_obj if isinstance(source_obj, dict) else {}
+    base_url = _clean_source_base_url(str(src.get("bookSourceUrl") or fallback_source_url or ""))
+    if not base_url:
+        base_url = _extract_origin_from_rule_url(src.get("searchUrl")) or _extract_origin_from_rule_url(src.get("exploreUrl"))
+
+    raw_login = str(src.get("loginUrl") or "").strip()
+    if raw_login:
+        cand = raw_login
+        if cand.startswith("{") and cand.endswith("}"):
+            try:
+                obj = json.loads(cand)
+                if isinstance(obj, dict):
+                    cand = str(obj.get("url") or "").strip()
+            except Exception:
+                cand = ""
+        low = cand.lower()
+        # Reject null placeholders, multi-line JS snippets, and non-URL code
+        looks_like_js = (
+            "\n" in cand
+            or "\r" in cand
+            or ";" in cand.split("?", 1)[0]
+            or any(tok in low for tok in ("function ", "var ", "let ", "const ", "java.", "source."))
+        )
+        if cand and low not in ("null", "none", "undefined", "about:blank") and not looks_like_js:
+            if re.match(r"^https?://", cand, flags=re.I):
+                return (cand, True)
+            if cand.startswith("/") and base_url:
+                return (urllib.parse.urljoin(base_url, cand), True)
+    return (base_url, False)
+
+
+def _extract_source_user_agent(source_obj: dict[str, Any] | None) -> str:
+    if not isinstance(source_obj, dict):
+        return ""
+    h = source_obj.get("header")
+    if isinstance(h, dict):
+        for k, v in h.items():
+            if str(k).lower() == "user-agent" and str(v or "").strip():
+                return str(v).strip()
+        return ""
+    hs = str(h or "").strip()
+    if not hs or hs.startswith(("@js:", "<js>")):
+        return ""
+    if hs.startswith("{"):
+        try:
+            obj = json.loads(hs)
+            if isinstance(obj, dict):
+                for k, v in obj.items():
+                    if str(k).lower() == "user-agent" and str(v or "").strip():
+                        return str(v).strip()
+        except Exception:
+            return ""
+        return ""
+    return hs if "Mozilla/" in hs else ""
+
+
 def _serialize_source_row(row: dict[str, Any], include_raw: bool = False) -> dict[str, Any]:
+    raw_obj = _row_to_source_obj(row)
+    login_url, has_explicit_login = resolve_source_login_url(raw_obj, str(row.get("source_url") or ""))
     item: dict[str, Any] = {
         "source_url": row.get("source_url", ""),
         "source_name": row.get("source_name", ""),
@@ -203,9 +295,11 @@ def _serialize_source_row(row: dict[str, Any], include_raw: bool = False) -> dic
         "custom_order": int(row.get("custom_order") or 0),
         "weight": int(row.get("weight") or 0),
         "updated_at": int(row.get("updated_at") or 0),
+        "login_url": login_url,
+        "has_login_url": bool(has_explicit_login),
     }
     if include_raw:
-        item["raw"] = _row_to_source_obj(row)
+        item["raw"] = raw_obj
     return item
 
 
@@ -324,13 +418,20 @@ def _collect_source_urls(body: dict[str, Any]) -> list[str]:
 
 
 def _normalize_source_entry(s: dict[str, Any], fallback: dict[str, Any]) -> dict[str, Any]:
+    su = str(s.get("source_url") or s.get("sourceUrl") or s.get("origin") or fallback.get("source_url") or fallback.get("sourceUrl") or "").strip()
+    bu = str(s.get("book_url") or s.get("bookUrl") or fallback.get("book_url") or fallback.get("bookUrl") or "").strip()
+    w = s.get("source_weight")
+    if w is None:
+        w = fallback.get("source_weight", 0)
     return {
-        "source_url": s.get("source_url") or s.get("sourceUrl") or s.get("origin") or fallback.get("source_url") or fallback.get("sourceUrl") or "",
+        "source_url": su,
         "source_name": s.get("source_name") or s.get("sourceName") or s.get("originName") or fallback.get("source_name") or fallback.get("sourceName") or "",
-        "book_url": s.get("book_url") or s.get("bookUrl") or fallback.get("book_url") or fallback.get("bookUrl") or "",
+        "book_url": bu,
         "latest_chapter": s.get("latest_chapter") or s.get("lastChapter") or s.get("latestChapter") or "",
         "word_count": s.get("word_count") or s.get("wordCount") or fallback.get("word_count") or fallback.get("wordCount") or "",
         "cover_url": s.get("cover_url") or s.get("coverUrl") or fallback.get("cover_url") or fallback.get("coverUrl") or "",
+        "source_weight": _parse_int(w, 0),
+        "source_host": SourceCookieJar._extract_domain(bu) or SourceCookieJar._extract_domain(su),
     }
 
 
@@ -340,12 +441,15 @@ def _flatten_search_results(items: list[dict[str, Any]]) -> list[dict[str, Any]]
         if not isinstance(item, dict):
             continue
         name = str(item.get("name") or item.get("book_name") or "").strip()
-        author = str(item.get("author") or "").strip()
+        raw_author = str(item.get("author") or "").strip()
+        author = clean_author_display(raw_author) or raw_author
         raw_sub = item.get("sources") if isinstance(item.get("sources"), list) and item.get("sources") else [item]
         for s in raw_sub:
             if not isinstance(s, dict):
                 continue
             se = _normalize_source_entry(s, item)
+            if not se["book_url"]:
+                continue
             out.append({
                 "name": name,
                 "author": author,
@@ -357,6 +461,8 @@ def _flatten_search_results(items: list[dict[str, Any]]) -> list[dict[str, Any]]
                 "latest_chapter": se["latest_chapter"],
                 "word_count": se["word_count"],
                 "cover_url": se["cover_url"],
+                "source_weight": se["source_weight"],
+                "source_host": se["source_host"],
             })
     return out
 
@@ -400,12 +506,16 @@ def _aggregate_search_results(items: list[dict[str, Any]], keyword: str = "") ->
         if not isinstance(item, dict):
             continue
         name = str(item.get("name") or item.get("book_name") or "").strip()
-        author = str(item.get("author") or "").strip()
+        raw_author = str(item.get("author") or "").strip()
+        author = clean_author_display(raw_author) or raw_author
         key = normalize_book_key(name, author)
         if not key:
             key = f"{name}::{author}".lower()
         raw_sub = item.get("sources") if isinstance(item.get("sources"), list) and item.get("sources") else [item]
-        src_entries = [_normalize_source_entry(s, item) for s in raw_sub if isinstance(s, dict)]
+        src_entries = [
+            se for se in (_normalize_source_entry(s, item) for s in raw_sub if isinstance(s, dict))
+            if se.get("book_url")
+        ]
         if not src_entries:
             continue
         first_src = src_entries[0]
@@ -436,6 +546,14 @@ def _aggregate_search_results(items: list[dict[str, Any]], keyword: str = "") ->
                     existing_pairs.add(pair)
             entry["source_count"] = len(entry["sources"])
     out = list(grouped.values())
+    for e in out:
+        e["sources"].sort(
+            key=lambda s: (
+                int(s.get("source_weight") or 0),
+                1 if str(s.get("latest_chapter") or "").strip() else 0,
+            ),
+            reverse=True,
+        )
     if keyword:
         out.sort(
             key=lambda e: _search_relevance_score(
@@ -516,8 +634,14 @@ def handle_get(handler: Any, path: str, parsed: ParseResult) -> bool:
         if not source_url:
             return _send_json(handler, {"ok": False, "error": "missing source_url"}, status=400)
         db = _get_db(store)
+        row = _get_source_row(db, source_url)
+        src_obj = _row_to_source_obj(row) if row is not None else {}
+        login_url, has_explicit_login = resolve_source_login_url(src_obj, source_url)
+        user_agent = _extract_source_user_agent(src_obj)
         jar = SourceCookieJar(db=db, source_url=source_url)
         cookie_str = jar.get_cookie_header(source_url, source_url=source_url)
+        if not cookie_str and login_url:
+            cookie_str = jar.get_cookie_header(login_url, source_url=source_url)
         if not cookie_str:
             exported = jar.export_dict()
             for k, v in exported.items():
@@ -529,6 +653,10 @@ def handle_get(handler: Any, path: str, parsed: ParseResult) -> bool:
             {
                 "ok": True,
                 "source_url": source_url,
+                "source_name": str((row or {}).get("source_name") or src_obj.get("bookSourceName") or ""),
+                "login_url": login_url,
+                "has_explicit_login_url": bool(has_explicit_login),
+                "user_agent": user_agent,
                 "cookie": cookie_str,
                 "has_cookie": bool(cookie_str),
             },
@@ -950,7 +1078,8 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             target_rows = [_row_to_dict(r) for r in rows]
 
         sources_objs = [_row_to_source_obj(r) for r in target_rows]
-        engine = LegadoEngine(db=db)
+        cookie_snapshot = SourceCookieJar.from_db_snapshot(db)
+        engine = LegadoEngine(db=db, cookie_jar=cookie_snapshot)
         stats: dict[str, Any] = {}
         engine.search_multi_sources(
             sources_objs,
@@ -1019,12 +1148,21 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         target_url = str(body.get("target_url") or source_url).strip() or source_url
         cookie_str = str(body.get("cookie") or "").strip()
         db = _get_db(store)
+        row = _get_source_row(db, source_url)
+        src_obj = _row_to_source_obj(row) if row is not None else {}
+        login_url, _ = resolve_source_login_url(src_obj, source_url)
         jar = SourceCookieJar(db=db, source_url=source_url)
         if cookie_str:
-            jar.set_cookie_string(target_url, cookie_str, source_url=source_url)
+            save_targets: list[str] = []
+            for cand_u in (target_url, source_url, login_url):
+                dom = SourceCookieJar._extract_domain(cand_u)
+                if dom and cand_u not in save_targets:
+                    save_targets.append(cand_u)
+            for tu in save_targets:
+                jar.set_cookie_string(tu, cookie_str, source_url=source_url)
         else:
             jar.remove_cookie(target_url, source_url=source_url)
-        saved = jar.get_cookie_header(target_url, source_url=source_url)
+        saved = jar.get_cookie_header(target_url, source_url=source_url) or jar.get_cookie_header(source_url, source_url=source_url)
         return _send_json(
             handler,
             {
@@ -1176,7 +1314,8 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         if not keyword:
             return _send_json(handler, {"ok": False, "error": "missing keyword"}, status=400)
         page = max(1, _parse_int(body.get("page"), 1))
-        max_workers = max(1, min(40, _parse_int(body.get("max_workers"), 28)))
+        worker_cap = 20 if _is_android_env() else 40
+        max_workers = max(1, min(worker_cap, _parse_int(body.get("max_workers"), 18 if _is_android_env() else 28)))
         per_source_timeout = max(2.0, min(15.0, _parse_float(body.get("per_source_timeout"), 4.0)))
         max_sources = max(1, min(500, _parse_int(body.get("max_sources"), 120)))
         source_offset = max(0, _parse_int(body.get("source_offset"), 0))
@@ -1230,6 +1369,7 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             target_rows = [_row_to_dict(r) for r in rows]
 
         sources_objs = [_row_to_source_obj(r) for r in target_rows]
+        source_weights = {str(r.get("source_url") or ""): _parse_int(r.get("weight"), 0) for r in target_rows}
         exact_key = _norm_exact_title(exact_name)
         exact_author_key = _norm_exact_title(exact_author)
         next_offset = source_offset + len(target_rows)
@@ -1262,7 +1402,9 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
         }):
             return True
 
-        engine = LegadoEngine(db=db)
+        # Load persisted cookies ONCE on the request thread so search worker threads touch ZERO SQLite connections.
+        cookie_snapshot = SourceCookieJar.from_db_snapshot(db)
+        engine = LegadoEngine(db=db, cookie_jar=cookie_snapshot)
         cancel_event = threading.Event()
         hit_urls: list[str] = []
         err_urls: list[str] = []
@@ -1273,7 +1415,14 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             if cancel_event.is_set():
                 return []
             try:
-                return engine.search_books(src, keyword, page=page, timeout=per_source_timeout)
+                return engine.search_books(
+                    src,
+                    keyword,
+                    page=page,
+                    timeout=per_source_timeout,
+                    is_search=True,
+                    cancel_event=cancel_event,
+                )
             except TypeError:
                 return engine.search_books(src, keyword)
 
@@ -1289,13 +1438,17 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                     src = fmap[fut]
                     s_url = str(src.get("bookSourceUrl") or "")
                     s_name = str(src.get("bookSourceName") or s_url)
+                    s_weight = source_weights.get(s_url, 0)
                     checked += 1
                     err_msg = ""
                     res_list: list[dict[str, Any]] = []
                     try:
                         raw_res = fut.result(timeout=0.5)
                         if isinstance(raw_res, list):
-                            res_list = [it for it in raw_res if isinstance(it, dict)]
+                            for it in raw_res:
+                                if isinstance(it, dict):
+                                    it.setdefault("source_weight", s_weight)
+                                    res_list.append(it)
                     except Exception as exc:
                         err_msg = str(exc)[:180]
                         if s_url:
@@ -1429,7 +1582,8 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
             target_rows = [_row_to_dict(r) for r in rows]
 
         sources_objs = [_row_to_source_obj(r) for r in target_rows]
-        engine = LegadoEngine(db=db)
+        cookie_snapshot = SourceCookieJar.from_db_snapshot(db)
+        engine = LegadoEngine(db=db, cookie_jar=cookie_snapshot)
         search_stats: dict[str, Any] = {}
 
         try:
@@ -1681,6 +1835,7 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                     src,
                     matched_ch_url,
                     book_ctx=sw_book_ctx,
+                    chapter_title=matched_title,
                     max_pages=4,
                     timeout=6.0,
                     total_timeout=9.0,
