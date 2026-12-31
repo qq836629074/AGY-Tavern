@@ -3169,7 +3169,7 @@
           },
         },
       }, "+ 将本书加入书架") : null;
-      nav.append(
+      nav.append(...[
         h("div", { cls: "novel-pager-row" },
           h("button", { cls: "btn-outline", type: "button", disabled: !hasPrev, on: { click: () => { if (hasPrev) openOnlineBook(bk.book_id, ch.prev_index); } } }, "← 上一章"),
           h("button", { cls: "btn-outline", type: "button", disabled: !hasNext, on: { click: () => { if (hasNext) openOnlineBook(bk.book_id, ch.next_index); } } }, "下一章 →")
@@ -3180,8 +3180,8 @@
           data: { toolsAction: "open-isekai-setup", chapterIndex: String(Number(ch.index || 0)), chapterTitle: title },
         }, "✨ 从本章一键穿团"),
         promoteNavBtn,
-        h("button", { cls: "btn-outline", type: "button", data: { legadoAction: "open-switch-source" } }, "🔄 切换书源（当前：" + bk.origin_name + "）")
-      );
+        h("button", { cls: "btn-outline", type: "button", data: { legadoAction: "open-switch-source" } }, "🔄 切换书源（当前：" + bk.origin_name + "）"),
+      ].filter(Boolean));
       nav.classList.remove("hidden");
     }
     if ($("novelStatusStrip")) $("novelStatusStrip").classList.remove("hidden");
@@ -3478,6 +3478,7 @@
       let desc = false;
       const search = h("input", { cls: "field-input", type: "search", placeholder: "筛选章节标题…" });
       const orderBtn = h("button", { cls: "toc-order-btn", type: "button" }, "⇅ 正序");
+      const tocMetaSpan = h("span", { cls: "entity-sub" }, "共 " + toc.length + " 章 · 来源：" + bk.origin_name);
       const refreshBtn = h("button", {
         cls: "legado-btn-sm",
         type: "button",
@@ -3486,7 +3487,12 @@
             showToast("正在刷新最新目录…", 2400);
             try {
               const res = await apiGet("/api/reader/toc?book_id=" + encodeURIComponent(bk.book_id) + "&refresh=1");
-              L.onlineToc = Array.isArray(res.chapters) ? res.chapters : L.onlineToc;
+              const nextToc = Array.isArray(res.chapters) ? res.chapters : L.onlineToc;
+              clearBookMemCache(bk.book_id);
+              L.onlineToc = nextToc;
+              L.onlineTocBookId = bk.book_id;
+              bk.total_chapters = L.onlineToc.length;
+              tocMetaSpan.textContent = "共 " + L.onlineToc.length + " 章 · 来源：" + bk.origin_name;
               draw(search.value);
               showToast("目录已刷新（共 " + L.onlineToc.length + " 章）");
             } catch (err) {
@@ -3556,7 +3562,7 @@
       orderBtn.addEventListener("click", () => { desc = !desc; orderBtn.textContent = desc ? "⇅ 倒序" : "⇅ 正序"; draw(search.value); });
       search.addEventListener("input", (e) => draw(e.target.value));
       body.append(
-        h("div", { cls: "legado-row-between" }, h("span", { cls: "entity-sub" }, "共 " + toc.length + " 章 · 来源：" + bk.origin_name), h("div", { cls: "legado-row-inline" }, refreshBtn, orderBtn)),
+        h("div", { cls: "legado-row-between" }, tocMetaSpan, h("div", { cls: "legado-row-inline" }, refreshBtn, orderBtn)),
         search,
         list
       );

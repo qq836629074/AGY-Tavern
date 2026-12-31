@@ -499,13 +499,22 @@ class ReaderDB:
     # Chapters
     # ------------------------------------------------------------------
 
-    def upsert_chapters(self, book_id: str, chapters: list[dict[str, Any]]) -> int:
+    def upsert_chapters(
+        self,
+        book_id: str,
+        chapters: list[dict[str, Any]],
+        *,
+        prune_excess: bool = False,
+    ) -> int:
         if not chapters:
             return 0
         ts = now_ms()
         rows_to_write: list[tuple[Any, ...]] = []
+        max_index = -1
         for idx, ch in enumerate(chapters, start=0):
             chapter_index = int(ch.get("chapter_index", ch.get("index", idx)))
+            if chapter_index > max_index:
+                max_index = chapter_index
             rows_to_write.append(
                 (
                     book_id,
@@ -541,14 +550,17 @@ class ReaderDB:
                     update_time = excluded.update_time,
                     cached_path = CASE
                         WHEN excluded.cached_path != '' THEN excluded.cached_path
+                        WHEN excluded.chapter_url != '' AND chapters.chapter_url != '' AND chapters.chapter_url != excluded.chapter_url THEN ''
                         ELSE chapters.cached_path
                     END,
                     cached_bytes = CASE
                         WHEN excluded.cached_bytes > 0 THEN excluded.cached_bytes
+                        WHEN excluded.chapter_url != '' AND chapters.chapter_url != '' AND chapters.chapter_url != excluded.chapter_url THEN 0
                         ELSE chapters.cached_bytes
                     END,
                     last_accessed_at = CASE
                         WHEN excluded.last_accessed_at > 0 THEN excluded.last_accessed_at
+                        WHEN excluded.chapter_url != '' AND chapters.chapter_url != '' AND chapters.chapter_url != excluded.chapter_url THEN 0
                         ELSE chapters.last_accessed_at
                     END,
                     updated_at = excluded.updated_at,
@@ -556,6 +568,11 @@ class ReaderDB:
                 """,
                 rows_to_write,
             )
+            if prune_excess and max_index >= 0:
+                conn.execute(
+                    "DELETE FROM chapters WHERE book_id = ? AND chapter_index > ?",
+                    (book_id, max_index),
+                )
         return len(rows_to_write)
 
     def list_chapters(

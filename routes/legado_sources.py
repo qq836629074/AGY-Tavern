@@ -14,8 +14,10 @@ from core.legado_demo_sources import get_demo_book_sources, seed_demo_sources_if
 from core.legado_engine import (
     LegadoEngine,
     clean_author_display,
+    finalize_toc_chapters,
     match_chapter_for_source_switch,
     normalize_book_key,
+    source_toc_is_reverse,
 )
 from core.legado_net import AnalyzeUrl, NetworkFetchError, SSRFError, SourceCookieJar, _is_android_env, fetch_url
 from core.legado_rules import inspect_book_source
@@ -1773,6 +1775,8 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                 isinstance(raw_rule_info, dict) and str(raw_rule_info.get("tocUrl") or "").strip()
             )
             remaining_toc_urls: list[str] = []
+            sw_visited_urls: set[str] = set()
+            sw_is_rev = source_toc_is_reverse(src)
             if should_resolve_info:
                 try:
                     sw_info = engine.get_book_info(src, target_book_url, book_ctx=sw_book_ctx, timeout=8.0)
@@ -1789,9 +1793,10 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                 src,
                 target_toc_url,
                 book_ctx=sw_book_ctx,
-                max_pages=3,
-                timeout=8.0,
+                max_pages=50 if sw_is_rev else 7,
+                timeout=10.0 if sw_is_rev else 8.0,
                 remaining_out=remaining_toc_urls,
+                visited_out=sw_visited_urls,
             )
         except SSRFError as exc:
             return _send_json(handler, {"ok": False, "error": str(exc)}, status=403)
@@ -1910,13 +1915,27 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
 
         if remaining_toc_urls:
             # Complete remaining paginated TOC pages asynchronously so source switching returns instantly
+            _sw_seed = list(target_chapters)
+            _sw_rem = list(remaining_toc_urls)
+            _sw_vis = set(sw_visited_urls)
+
             def _bg_finish_switch_toc() -> None:
                 try:
                     bg_engine = LegadoEngine(db=db)
-                    full_chs = bg_engine.get_toc(src, target_toc_url, book_ctx=sw_book_ctx, max_pages=50, timeout=10.0)
-                    if full_chs and len(full_chs) > len(normalized_chapters):
+                    extra_chs = bg_engine.get_toc(
+                        src,
+                        "",
+                        book_ctx=sw_book_ctx,
+                        max_pages=43,
+                        timeout=10.0,
+                        initial_visited_urls=_sw_vis,
+                        initial_pending_urls=_sw_rem,
+                        skip_finalize=True,
+                    )
+                    if extra_chs:
+                        full_chs = finalize_toc_chapters(_sw_seed + extra_chs, reverse=sw_is_rev, partial=False)
                         cur_bk = db.get_book(book_id)
-                        if cur_bk and str(cur_bk.get("origin") or "") == target_source_url:
+                        if full_chs and cur_bk and str(cur_bk.get("origin") or "") == target_source_url:
                             full_norm = [
                                 {
                                     "chapter_index": idx,
@@ -1927,7 +1946,7 @@ def handle_post(handler: Any, path: str, parsed: ParseResult, body: dict[str, An
                                 }
                                 for idx, c in enumerate(full_chs)
                             ]
-                            db.upsert_chapters(book_id, full_norm)
+                            db.upsert_chapters(book_id, full_norm, prune_excess=True)
                             db.upsert_book(
                                 {
                                     **cur_bk,

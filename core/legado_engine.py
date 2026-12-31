@@ -107,6 +107,171 @@ def normalize_book_key(name: str, author: str = "") -> str:
     return f"{n}::{a}" if a else n
 
 
+def parse_toc_list_order(list_rule: str) -> tuple[str, bool]:
+    """解析 Legado ruleToc.chapterList 顶层前导 `-`（整体倒序）与 `+`（强制正序）标记。"""
+    r = str(list_rule or "").strip()
+    if r.startswith("-") and not r.startswith("->"):
+        return r[1:].strip(), True
+    if r.startswith("+") and not r.startswith("++"):
+        return r[1:].strip(), False
+    return r, False
+
+
+def source_toc_is_reverse(source: Optional[Dict[str, Any]]) -> bool:
+    """判断书源 ruleToc.chapterList 是否启用了前导 `-` 整体倒序。"""
+    if not isinstance(source, dict):
+        return False
+    rule = source.get("ruleToc") or {}
+    if isinstance(rule, str):
+        try:
+            rule = json.loads(rule)
+        except Exception:
+            rule = {}
+    if not isinstance(rule, dict):
+        return False
+    _, is_rev = parse_toc_list_order(str(rule.get("chapterList") or ""))
+    return is_rev
+
+
+_GENERIC_DUP_TITLES = frozenset(
+    {
+        "前言",
+        "序言",
+        "序章",
+        "楔子",
+        "引子",
+        "番外",
+        "感言",
+        "上架感言",
+        "完本感言",
+        "请假",
+        "请假条",
+        "通知",
+        "公告",
+        "后记",
+        "尾声",
+        "目录",
+        "正文",
+    }
+)
+
+
+def _normalize_chapter_dedup_key(ch: Dict[str, Any]) -> Optional[str]:
+    """为目录章节生成去重 URL 键（空 URL 或卷标题返回 None 避免误合并）。"""
+    raw_u = str(ch.get("url") or ch.get("chapter_url") or "").strip()
+    if not raw_u:
+        return None
+    if "," in raw_u and "{" in raw_u:
+        # Legado URL + JSON options (e.g. POST body carrying chapterId) — preserve verbatim
+        return raw_u
+    base_u = raw_u.split("#", 1)[0].strip()
+    if not base_u:
+        return None
+    m = re.match(r"^https?://([^/]+)(/.*)?$", base_u, flags=re.IGNORECASE)
+    if m:
+        return m.group(1).lower() + (m.group(2) or "/")
+    return base_u
+
+
+def _normalize_toc_title_key(title: str) -> str:
+    s = re.sub(r"[\s·,，。.!！?？:：;；\"'‘’“”\-_【】\[\]\(\)（）]", "", str(title or ""))
+    return s.lower()
+
+
+def finalize_toc_chapters(
+    chapters: List[Dict[str, Any]],
+    *,
+    reverse: bool = False,
+    partial: bool = False,
+) -> List[Dict[str, Any]]:
+    """对齐正版 Legado（BookChapterList.kt）的目录逆序去重与倒序翻转逻辑。
+
+    - 正序目录（reverse=False）：先翻转 -> 按 URL 去重保留先出现（即原列表最后一次出现）-> 翻转回来。
+      从而天然剔除笔趣阁/listmain/#list 顶部「最新章节」重复块及多页重复抓取的第 1 页，
+      同时把最新章节完好留在目录末尾。
+    - 倒序目录（reverse=True）：直接按 URL 去重保留降序列表靠前项 -> 最后整体翻转为正序。
+    - 额外安全兜底：
+      1) 若头部连续项的标题全部重复出现在末尾窗口（即使顶部最新章节块用了不同 URL 前缀），剔除顶部重复段；
+      2) 若处于分页快开未拉完尾页态（partial=True 且非倒序），顶部若出现明显降序高编号最新章预览紧接第 1~3 章，先剥离预览块。
+    """
+    if not chapters:
+        return []
+
+    work = list(chapters)
+    if not reverse:
+        work.reverse()
+
+    deduped: List[Dict[str, Any]] = []
+    seen_keys: Set[str] = set()
+    for ch in work:
+        key = _normalize_chapter_dedup_key(ch)
+        if key is not None:
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+        deduped.append(ch)
+
+    deduped.reverse()
+
+    # Guard 1: Trim leading "最新章节" preview block whose titles duplicate the real tail
+    # even when the top box uses slightly different URLs from the main chapter list.
+    n = len(deduped)
+    if n >= 20:
+        tail_len = min(30, n // 2)
+        tail_titles: Set[str] = set()
+        for ch in deduped[-tail_len:]:
+            if ch.get("is_volume"):
+                continue
+            raw_t = str(ch.get("title") or ch.get("name") or "").strip()
+            nt = _normalize_toc_title_key(raw_t)
+            if len(nt) >= 3 and raw_t not in _GENERIC_DUP_TITLES:
+                tail_titles.add(nt)
+        if tail_titles:
+            max_head = min(25, n // 3)
+            k = 0
+            while k < max_head:
+                ch = deduped[k]
+                if ch.get("is_volume"):
+                    break
+                raw_t = str(ch.get("title") or ch.get("name") or "").strip()
+                nt = _normalize_toc_title_key(raw_t)
+                if len(nt) >= 3 and raw_t not in _GENERIC_DUP_TITLES and nt in tail_titles:
+                    k += 1
+                else:
+                    break
+            if k > 0 and k < n:
+                next_raw = str(deduped[k].get("title") or deduped[k].get("name") or "").strip()
+                if _normalize_toc_title_key(next_raw) not in tail_titles:
+                    deduped = deduped[k:]
+
+    # Guard 2: When fast-loading only the first pages of a multi-page ascending TOC,
+    # the real tail pages haven't arrived yet; strip an obvious descending high-numbered
+    # "最新章节" preview header immediately preceding chapters 1, 2, 3.
+    if partial and not reverse and len(deduped) >= 12:
+        nums = [parse_chinese_chapter_number(str(c.get("title") or c.get("name") or "")) for c in deduped[:28]]
+        max_k = min(20, len(deduped) - 4)
+        for k in range(1, max_k + 1):
+            head_nums = nums[:k]
+            if any(x is None or x < 20 for x in head_nums):
+                break
+            if k >= 2 and not all(head_nums[i] > head_nums[i + 1] and (head_nums[i] - head_nums[i + 1]) <= 10 for i in range(k - 1)):
+                continue
+            m0, m1, m2 = nums[k], nums[k + 1], nums[k + 2]
+            if (
+                m0 is not None
+                and m1 is not None
+                and m2 is not None
+                and 1 <= m0 <= 5
+                and m0 < m1 < m2 <= 10
+                and (head_nums[-1] - m0) >= 20
+            ):
+                if k >= 2 or (k == 1 and head_nums[0] >= 30 and m0 == 1 and m1 == 2 and m2 == 3):
+                    deduped = deduped[k:]
+                    break
+
+    return deduped
+
+
 def _clean_chapter_title_for_match(title: str) -> str:
     s = re.sub(r"^第\s*[零〇一二两三四五六七八九十百千万\d]+\s*[章节回卷集部篇话]\s*", "", title or "")
     s = re.sub(r"[\s·,，。.!！?？:：;；\-_【】\[\]\(\)（）]", "", s)
@@ -721,13 +886,26 @@ class LegadoEngine:
         timeout: float = 15.0,
         prefetched: Optional[FetchResult] = None,
         remaining_out: Optional[List[str]] = None,
+        visited_out: Optional[Set[str]] = None,
+        initial_visited_urls: Optional[Set[str]] = None,
+        initial_pending_urls: Optional[List[str]] = None,
+        skip_finalize: bool = False,
     ) -> List[Dict[str, Any]]:
         rule = source.get("ruleToc") or {}
         if isinstance(rule, str):
             rule = json.loads(rule)
         base_url = source.get("bookSourceUrl", "")
-        visited: Set[str] = set()
-        pending_urls: List[str] = [toc_url] if toc_url else []
+        raw_list_rule = str(rule.get("chapterList") or "")
+        clean_list_rule, is_reverse_toc = parse_toc_list_order(raw_list_rule)
+
+        visited: Set[str] = set(initial_visited_urls or ())
+        pending_urls: List[str] = []
+        if toc_url and toc_url not in visited:
+            pending_urls.append(toc_url)
+        if initial_pending_urls:
+            for u in initial_pending_urls:
+                if u and u not in visited and u not in pending_urls:
+                    pending_urls.append(u)
         chapters: List[Dict[str, Any]] = []
         pages = 0
         ctx_map: Dict[str, Any] = dict(book_ctx or {})
@@ -778,8 +956,7 @@ class LegadoEngine:
                 raw_text, rule.get("init", ""), page_url, js_runtime=self.js_runtime, source_ctx=source, book_ctx=ctx_map
             )
             ar = AnalyzeRule(content, page_url, js_runtime=self.js_runtime, source_ctx=source, book_ctx=ctx_map)
-            list_rule = rule.get("chapterList", "")
-            elements = ar.get_elements(list_rule) if list_rule else []
+            elements = ar.get_elements(clean_list_rule) if clean_list_rule else []
             page_chs: List[Dict[str, Any]] = []
 
             # Fast batch path for pure `@js:` chapterUrl (e.g. 企鹅浏览 / API-POST sources):
@@ -935,9 +1112,18 @@ class LegadoEngine:
                     for nu in next_urls:
                         if nu and nu not in visited and nu not in pending_urls:
                             pending_urls.append(nu)
-        if remaining_out is not None and pending_urls:
-            remaining_out.extend([u for u in pending_urls if u and u not in visited])
-        return chapters
+        remaining_unvisited = [u for u in pending_urls if u and u not in visited]
+        if remaining_out is not None and remaining_unvisited:
+            remaining_out.extend(remaining_unvisited)
+        if visited_out is not None:
+            visited_out.update(visited)
+        if skip_finalize:
+            return chapters
+        return finalize_toc_chapters(
+            chapters,
+            reverse=is_reverse_toc,
+            partial=bool(remaining_unvisited),
+        )
 
     def get_chapter_content(
         self,

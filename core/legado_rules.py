@@ -1405,10 +1405,12 @@ class AnalyzeRule:
             if not r:
                 return []
 
-        # Reverse prefix
+        # Reverse (-) / explicit ascending (+) prefix
         reverse = False
         if r.startswith("-") and not r.startswith("->"):
             reverse = True
+            r = r[1:].strip()
+        elif r.startswith("+") and not r.startswith("++"):
             r = r[1:].strip()
 
         # Dispatch by rule prefix

@@ -22,7 +22,12 @@ import uuid
 
 from core.direct_read import _load_novel_chapters
 from core.legado_demo_sources import seed_demo_sources_if_empty
-from core.legado_engine import LegadoEngine
+from core.legado_engine import (
+    LegadoEngine,
+    _normalize_chapter_dedup_key,
+    finalize_toc_chapters,
+    source_toc_is_reverse,
+)
 from core.legado_net import NetworkFetchError, SSRFError, fetch_image_proxy
 from core.legado_replace import list_replace_rules, purify_text
 from core.reader_db import ReaderDB, get_reader_db, now_ms
@@ -109,8 +114,97 @@ def ensure_reader_db(store: Any) -> ReaderDB:
             seed_demo_sources_if_empty(db)
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning("seed_demo_sources_if_empty failed for %s: %s", key, exc)
+        try:
+            heal_duplicate_online_tocs(db)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("heal_duplicate_online_tocs failed for %s: %s", key, exc)
         _INITIALIZED_ROOTS.add(key)
     return db
+
+
+def heal_duplicate_online_tocs(db: ReaderDB) -> int:
+    """Auto-repair existing online books whose stored TOC had duplicate leading latest chapters."""
+    healed = 0
+    with db.transaction() as conn:
+        cand_rows = conn.execute(
+            """
+            SELECT b.book_id, b.dur_chapter_index
+            FROM books b
+            WHERE b.deleted_at IS NULL AND b.origin != 'local'
+              AND EXISTS (
+                  SELECT 1 FROM chapters c
+                  WHERE c.book_id = b.book_id
+                    AND c.deleted_at IS NULL
+                    AND c.chapter_url != ''
+                  GROUP BY c.chapter_url
+                  HAVING COUNT(*) > 1
+              )
+            """
+        ).fetchall()
+    for row in cand_rows:
+        bid = str(row["book_id"] or "")
+        if not bid:
+            continue
+        cur_idx = _parse_int(row["dur_chapter_index"], 0)
+        old_chs = db.list_chapters(bid)
+        if not old_chs:
+            continue
+        cleaned = finalize_toc_chapters(old_chs, reverse=False)
+        if not cleaned or len(cleaned) >= len(old_chs):
+            continue
+
+        # Remap reading progress: if cur_idx pointed at a removed leading duplicate,
+        # reset cleanly to index 0 (true Chapter 1); otherwise keep tracking the same chapter URL.
+        new_cur_idx = 0
+        if 0 < cur_idx < len(old_chs):
+            cur_key = _normalize_chapter_dedup_key(old_chs[cur_idx])
+            appears_later = bool(
+                cur_key
+                and any(_normalize_chapter_dedup_key(c) == cur_key for c in old_chs[cur_idx + 1 :])
+            )
+            if cur_key and not appears_later:
+                for i, c in enumerate(cleaned):
+                    if _normalize_chapter_dedup_key(c) == cur_key:
+                        new_cur_idx = i
+                        break
+
+        reindexed: list[dict[str, Any]] = []
+        for i, c in enumerate(cleaned):
+            reindexed.append(
+                {
+                    "chapter_index": i,
+                    "title": str(c.get("title") or f"第{i + 1}章"),
+                    "chapter_url": str(c.get("chapter_url") or c.get("url") or ""),
+                    "is_volume": 1 if c.get("is_volume") else 0,
+                    "update_time": str(c.get("update_time") or ""),
+                    "cached_path": "",
+                    "cached_bytes": 0,
+                    "last_accessed_at": 0,
+                }
+            )
+        latest_title = ""
+        for c in reversed(reindexed):
+            if not c.get("is_volume") and c.get("title"):
+                latest_title = str(c["title"])
+                break
+        if not latest_title and reindexed:
+            latest_title = str(reindexed[-1].get("title") or "")
+        cur_title = str(reindexed[new_cur_idx].get("title") or "") if 0 <= new_cur_idx < len(reindexed) else ""
+
+        with db.transaction() as conn:
+            conn.execute("DELETE FROM chapters WHERE book_id = ?", (bid,))
+            db.upsert_chapters(bid, reindexed)
+            conn.execute(
+                """
+                UPDATE books
+                SET total_chapters = ?, latest_chapter_title = ?,
+                    dur_chapter_index = ?, dur_chapter_title = ?, updated_at = ?
+                WHERE book_id = ? AND deleted_at IS NULL
+                """,
+                (len(reindexed), latest_title, new_cur_idx, cur_title, now_ms(), bid),
+            )
+        healed += 1
+    return healed
 
 
 def _load_source_dict(db: ReaderDB, source_url: str) -> dict[str, Any] | None:
@@ -225,6 +319,7 @@ def _refresh_online_toc(
     *,
     max_pages: int = 50,
     timeout: float = 15.0,
+    allow_bg_expand: bool = True,
 ) -> list[dict[str, Any]]:
     book_id = str(book.get("book_id") or "")
     origin = str(book.get("origin") or "")
@@ -309,8 +404,15 @@ def _refresh_online_toc(
     if need_info:
         toc_url = _resolve_via_book_info()
 
+    is_rev_toc = source_toc_is_reverse(source)
+    effective_max_pages = max(max_pages, 50) if is_rev_toc else max_pages
     remaining_toc_pages: list[str] = []
-    fast_first_pages = 3 if max_pages > 3 else max_pages
+    visited_toc_urls: set[str] = set()
+    # Never truncate reverse-ordered (`-` prefix) multi-page TOCs: page 1 holds the newest chapters!
+    if is_rev_toc or not allow_bg_expand:
+        fast_first_pages = effective_max_pages
+    else:
+        fast_first_pages = 7 if effective_max_pages > 7 else effective_max_pages
     raw_toc = engine.get_toc(
         source,
         toc_url,
@@ -318,6 +420,7 @@ def _refresh_online_toc(
         max_pages=fast_first_pages,
         timeout=timeout,
         remaining_out=remaining_toc_pages,
+        visited_out=visited_toc_urls,
     )
     # Fallback: if cached toc_url returned 0 chapters and we haven't tried get_book_info yet, retry via book_info
     if (not raw_toc) and (not need_info) and book_url:
@@ -325,6 +428,7 @@ def _refresh_online_toc(
         if retry_toc_url and retry_toc_url != toc_url:
             toc_url = retry_toc_url
             remaining_toc_pages.clear()
+            visited_toc_urls.clear()
             raw_toc = engine.get_toc(
                 source,
                 toc_url,
@@ -332,35 +436,41 @@ def _refresh_online_toc(
                 max_pages=fast_first_pages,
                 timeout=timeout,
                 remaining_out=remaining_toc_pages,
+                visited_out=visited_toc_urls,
             )
 
     normalized = _normalize_toc_items(raw_toc if isinstance(raw_toc, list) else [])
-    db.upsert_chapters(book_id, normalized)
+    db.upsert_chapters(book_id, normalized, prune_excess=True)
 
-    # Background completion for multi-page TOCs so first chapter opens immediately
-    if remaining_toc_pages and max_pages > fast_first_pages:
-        _bg_rem_first = list(remaining_toc_pages)
+    # Background completion for remaining multi-page TOCs (ascending only) so first chapter opens immediately
+    if remaining_toc_pages and allow_bg_expand and effective_max_pages > fast_first_pages:
+        _bg_rem_urls = list(remaining_toc_pages)
+        _bg_visited = set(visited_toc_urls)
         _bg_seed = list(raw_toc)
         _bg_ctx = dict(book_ctx)
-        _bg_budget = max(1, max_pages - fast_first_pages)
+        _bg_budget = max(1, effective_max_pages - fast_first_pages)
 
         def _complete_remaining_toc() -> None:
             try:
                 bg_engine = LegadoEngine(db=db)
-                extra_chs: list[dict[str, Any]] = []
-                seen_u: set[str] = set()
-                for start_u in _bg_rem_first:
-                    if not start_u or start_u in seen_u or _bg_budget <= 0:
-                        continue
-                    seen_u.add(start_u)
-                    part = bg_engine.get_toc(source, start_u, book_ctx=_bg_ctx, max_pages=_bg_budget, timeout=timeout)
-                    if part:
-                        extra_chs.extend(part)
-                    break
+                extra_chs = bg_engine.get_toc(
+                    source,
+                    "",
+                    book_ctx=_bg_ctx,
+                    max_pages=_bg_budget,
+                    timeout=timeout,
+                    initial_visited_urls=_bg_visited,
+                    initial_pending_urls=_bg_rem_urls,
+                    skip_finalize=True,
+                )
                 if extra_chs:
-                    full_norm = _normalize_toc_items(_bg_seed + extra_chs)
-                    if len(full_norm) > len(normalized):
-                        db.upsert_chapters(book_id, full_norm)
+                    cur_bk = db.get_book(book_id)
+                    if not cur_bk or str(cur_bk.get("origin") or "") != origin:
+                        return
+                    merged_chs = finalize_toc_chapters(_bg_seed + extra_chs, reverse=is_rev_toc, partial=False)
+                    full_norm = _normalize_toc_items(merged_chs)
+                    if full_norm:
+                        db.upsert_chapters(book_id, full_norm, prune_excess=True)
                         bg_latest = ""
                         for c_item in reversed(full_norm):
                             if not c_item.get("is_volume") and c_item.get("title"):
@@ -1210,31 +1320,14 @@ def _handle_post_shelf_add(handler: Any, db: ReaderDB, body: dict[str, Any]) -> 
             chapters = _refresh_online_toc(
                 db,
                 saved,
-                max_pages=2 if fast_start else 50,
+                max_pages=50,
                 timeout=10.0 if fast_start else 15.0,
+                allow_bg_expand=True,
             )
             toc_count = len(chapters)
             refreshed = db.get_book(book_id)
             if refreshed:
                 saved = refreshed
-            # When fast_start loaded the first 1-2 pages of a paginated TOC,
-            # silently expand the remaining TOC pages in background while user reads Chapter 1.
-            if fast_start and toc_count > 0:
-                src_obj = _load_source_dict(db, origin)
-                rt_rule = (src_obj or {}).get("ruleToc") or {}
-                if isinstance(rt_rule, str):
-                    try:
-                        rt_rule = json.loads(rt_rule)
-                    except Exception:
-                        rt_rule = {}
-                if isinstance(rt_rule, dict) and str(rt_rule.get("nextTocUrl") or "").strip():
-                    book_snap = dict(saved)
-                    def _bg_expand_toc() -> None:
-                        try:
-                            _refresh_online_toc(db, book_snap, max_pages=50, timeout=12.0)
-                        except Exception:
-                            pass
-                    threading.Thread(target=_bg_expand_toc, daemon=True, name=f"toc-expand-{book_id[:8]}").start()
         except Exception as exc:
             toc_error = str(exc)[:180]
             logger.warning("fetch_toc on add failed for %s: %s", book_id, exc)
